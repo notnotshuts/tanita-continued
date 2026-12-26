@@ -1,5 +1,5 @@
 use std::{
-    io::{self, Read},
+    io::{self, Read, Seek, SeekFrom},
     path::Path,
     process::{Command, Stdio},
 };
@@ -8,35 +8,70 @@ pub const FPS: usize = 24;
 pub const WIDTH: usize = 320;
 pub const HEIGHT: usize = 180;
 const FRAME: usize = WIDTH * HEIGHT * 4;
+fn sniff(header: [u8; 5]) -> io::Result<(&'static str, bool)> {
+    match &header {
+        [b'O', b'g', b'g', b'S', _] => Ok(("ogg", false)),
+        [b'R', b'I', b'F', b'F', _] => Ok(("wav", false)),
+        [b'x', b'O', b'g', b'g', b'S'] => Ok(("ogg", true)),
+        _ => Err(io::Error::other("expected WAV or Ogg")),
+    }
+}
 fn decode(path: &Path, video: bool) -> io::Result<Vec<u8>> {
-    let mut header = [0; 4];
-    std::fs::File::open(path)?.read_exact(&mut header)?;
-    let format = match &header {
-        b"OggS" => "ogg",
-        b"RIFF" => "wav",
-        _ => return Err(io::Error::other("expected WAV or Ogg")),
-    };
+    let mut file = std::fs::File::open(path)?;
+    let mut header = [0; 5];
+    file.read_exact(&mut header)?;
+    let (format, strip_x) = sniff(header)?;
+    let limit = if video { 256 << 20 } else { 64 << 20 };
     let mut cmd = Command::new("ffmpeg");
-    cmd.args([
-        "-nostdin",
-        "-v",
-        "error",
-        "-xerror",
-        "-protocol_whitelist",
-        "file",
-        "-f",
-        format,
-        "-i",
-    ])
-    .arg(path.canonicalize()?);
+    if strip_x {
+        file.seek(SeekFrom::Start(1))?;
+        cmd.args([
+            "-v",
+            "error",
+            "-xerror",
+            "-protocol_whitelist",
+            "pipe",
+            "-f",
+            format,
+            "-i",
+            "pipe:0",
+        ])
+        .stdin(Stdio::piped());
+    } else {
+        cmd.args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-xerror",
+            "-protocol_whitelist",
+            "file",
+            "-f",
+            format,
+            "-i",
+        ])
+        .arg(path.canonicalize()?);
+    }
     if video {
         cmd.args(["-an","-vf","fps=24,scale=320:180:force_original_aspect_ratio=decrease,pad=320:180:(ow-iw)/2:(oh-ih)/2","-pix_fmt","rgba","-f","rawvideo"]);
     } else {
         cmd.args(["-vn", "-ac", "2", "-ar", "48000", "-f", "f32le"]);
     }
     let mut child = cmd.arg("pipe:1").stdout(Stdio::piped()).spawn()?;
+    let feeder = if strip_x {
+        let mut stdin = child.stdin.take().unwrap();
+        Some(std::thread::spawn(move || {
+            let mut input = file.take(limit);
+            if let Err(err) = io::copy(&mut input, &mut stdin)
+                && err.kind() != io::ErrorKind::BrokenPipe
+            {
+                return Err(err);
+            }
+            Ok(())
+        }))
+    } else {
+        None
+    };
     let mut data = Vec::new();
-    let limit = if video { 256 << 20 } else { 64 << 20 };
     let read = child
         .stdout
         .take()
@@ -47,7 +82,14 @@ fn decode(path: &Path, video: bool) -> io::Result<Vec<u8>> {
         let _ = child.kill();
     }
     let status = child.wait()?;
+    let feed = feeder.map(|h| {
+        h.join()
+            .unwrap_or_else(|_| Err(io::Error::other("feeder panicked")))
+    });
     read?;
+    if let Some(res) = feed {
+        res?;
+    }
     if !status.success() || data.is_empty() || data.len() as u64 > limit {
         return Err(io::Error::other("FFmpeg stream invalid or too large"));
     }
@@ -158,6 +200,10 @@ fn mix() {
     m.mix(&mut out);
     assert_eq!(out, [[1., -0.5], [0.5, 0.5], [0., 0.]]);
     assert_eq!(Clock(24000).frame(24), 12);
+    assert_eq!(sniff(*b"OggS\0").unwrap(), ("ogg", false));
+    assert_eq!(sniff(*b"RIFF\0").unwrap(), ("wav", false));
+    assert_eq!(sniff(*b"xOggS").unwrap(), ("ogg", true));
+    assert!(sniff(*b"NOPE!").is_err());
 }
 #[cfg(feature = "playback")]
 pub mod player;

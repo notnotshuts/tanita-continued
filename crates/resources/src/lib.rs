@@ -100,6 +100,33 @@ pub fn texture(bytes: &[u8]) -> Result<Texture> {
     Ok(Texture { pixels, bounds })
 }
 
+pub fn wav(mut bytes: Vec<u8>) -> Result<Vec<u8>> {
+    require(bytes.len() >= 12 && bytes.len() <= MAX_BYTES && bytes.get(8..12) == Some(b"WAVE"))?;
+    if bytes.starts_with(b"RIFF") {
+        return Ok(bytes);
+    }
+    let data_off = u32::from_le_bytes(bytes[0..4].try_into().unwrap())
+        .checked_add(4)
+        .ok_or_else(|| invalid("wav offset overflow"))? as usize;
+    let riff_len = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+    require(
+        data_off <= bytes.len()
+            && riff_len.checked_add(8) == Some(bytes.len())
+            && bytes.get(12..16) == Some(b"fmt "),
+    )?;
+    bytes[0..4].copy_from_slice(b"RIFF");
+    Ok(bytes)
+}
+pub fn ogg(bytes: Vec<u8>) -> Result<Vec<u8>> {
+    require(bytes.len() <= MAX_BYTES)?;
+    if bytes.starts_with(b"OggS\0") {
+        Ok(bytes)
+    } else if bytes.starts_with(b"xOggS\0") {
+        Ok(bytes[1..].to_vec())
+    } else {
+        Err(invalid("format does not match resource type"))
+    }
+}
 pub enum Asset {
     Sprite(Texture),
     Points(Vec<[f32; 2]>),
@@ -111,11 +138,13 @@ pub fn parse(kind: u32, bytes: Vec<u8>) -> Result<Asset> {
     match kind {
         1 if bytes.starts_with(b"DDS ") => Ok(Asset::Sprite(texture(&bytes)?)),
         2 if bytes.starts_with(b"\x89PNG") => Ok(Asset::Sprite(texture(&bytes)?)),
-        3 if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WAVE") => {
-            Ok(Asset::Wave(bytes))
+        3 => Ok(Asset::Wave(wav(bytes)?)),
+        4 if bytes.starts_with(b"OggS\0") || bytes.starts_with(b"xOggS\0") => {
+            Ok(Asset::Ogg(ogg(bytes)?))
         }
         4 | 5 => Ok(Asset::Points(points(&bytes)?)),
-        6 if bytes.starts_with(b"OggS\0") => Ok(Asset::Ogg(bytes)),
+        6 if bytes.starts_with(b"RGN0") => Ok(Asset::Points(points(&bytes)?)),
+        6 => Ok(Asset::Ogg(ogg(bytes)?)),
         _ => Err(invalid("format does not match resource type")),
     }
 }

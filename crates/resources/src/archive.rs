@@ -96,6 +96,41 @@ impl Index {
         self.files.values()
     }
 }
+fn rle_decode(input: &[u8], expected: usize) -> Result<Vec<u8>> {
+    require(!input.is_empty() && expected <= MAX_BYTES)?;
+    let magic = input[0];
+    let mut i = 1;
+    let mut out = Vec::with_capacity(expected);
+    while i < input.len() {
+        let v = input[i];
+        i += 1;
+        if v != magic {
+            require(out.len() < expected)?;
+            out.push(v);
+            continue;
+        }
+        let b = *input.get(i).ok_or_else(|| invalid("truncated RLE"))?;
+        i += 1;
+        if b == magic {
+            require(out.len() < expected)?;
+            out.push(magic);
+            continue;
+        }
+        let c = *input.get(i).ok_or_else(|| invalid("truncated RLE"))?;
+        i += 1;
+        let count = if c > 0x80 {
+            usize::from(c & 0x7f)
+        } else {
+            let lo = *input.get(i).ok_or_else(|| invalid("truncated RLE"))?;
+            i += 1;
+            (usize::from(c) << 8) | usize::from(lo)
+        };
+        require(count > 0 && out.len().checked_add(count).is_some_and(|n| n <= expected))?;
+        out.resize(out.len() + count, b);
+    }
+    require(out.len() == expected)?;
+    Ok(out)
+}
 impl Entry {
     pub fn decode(&self, input: &[u8]) -> Result<Vec<u8>> {
         let size = self.unpacked as usize;
@@ -105,14 +140,24 @@ impl Entry {
         if self.packed == self.unpacked {
             return Ok(input.to_vec());
         }
-        require(input.len() >= 11)?;
-        let dict = u32::from_le_bytes(input[2..6].try_into().unwrap());
-        require(dict <= 1 << 24)?;
-        let mut decoder =
-            lzma_rust2::LzmaReader::new_with_props(&input[6..], size as u64, input[1], dict, None)?;
-        let mut output = vec![0; size];
-        decoder.read_exact(&mut output)?;
-        Ok(output)
+        if input.len() >= 11 && input[1] < 225 && input[6] == 0 {
+            let dict = u32::from_le_bytes(input[2..6].try_into().unwrap());
+            if dict <= 1 << 24
+                && let Ok(mut decoder) = lzma_rust2::LzmaReader::new_with_props(
+                    &input[6..],
+                    size as u64,
+                    input[1],
+                    dict,
+                    None,
+                )
+            {
+                let mut output = vec![0; size];
+                if decoder.read_exact(&mut output).is_ok() {
+                    return Ok(output);
+                }
+            }
+        }
+        rle_decode(input, size)
     }
 }
 pub struct Archive {
