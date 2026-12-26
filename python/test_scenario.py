@@ -160,3 +160,156 @@ except ValueError:
     assert t.session.pending_sprites == 1
 else:
     raise AssertionError("unvalidated texture")
+
+# T13: Variable-speed Path kinematics (forward, reversed, mid-flight reverse, zero speed, enable_hack, relative_movement, rotation)
+import math
+vp = t.Path()
+vp.extend([t.vec2(0, 0), t.vec2(10, 0), t.vec2(30, 0)])
+vp.key_points["end"] = t.KeyPoint(2, 40)
+vp.key_points["start"] = t.KeyPoint(0, 10)
+actor_v = t.GameObject()
+vp.relative_movement = False
+vp.attach(actor_v)
+vp.update(2/3)
+assert abs(actor_v.position.x - 10) < 1e-4
+d1 = actor_v.position.x
+vp.update(2/3)
+assert abs(actor_v.position.x - 30) < 1e-4 and not vp.is_playing and vp.key_points["end"].reached
+assert d1 < 30 - d1
+
+# Frame-rate independence: 10 x 0.1 vs 1 x 1.0
+a_step = t.GameObject()
+a_bulk = t.GameObject()
+vp.reversed = False
+vp.attach(a_step)
+for _ in range(10):
+    vp.update(0.1)
+vp.attach(a_bulk)
+vp.update(1.0)
+assert abs(a_step.position.x - a_bulk.position.x) < 1e-4
+
+# Reversed traversal and rotation flip
+vp.relative_rotation = False
+vp.reversed = False
+vp.attach(actor_v)
+vp.update(0.1)
+rot_fwd = actor_v.rotation
+vp.reversed = True
+vp.attach(actor_v)
+vp.update(2/3)
+assert abs(actor_v.position.x - 10) < 1e-4
+assert abs(abs(actor_v.rotation - rot_fwd) - math.pi) < 1e-4
+vp.update(2/3)
+assert abs(actor_v.position.x - 0) < 1e-4 and vp.key_points["start"].reached and not vp.is_playing
+
+# Mid-flight reversal continuity
+vp.reversed = False
+vp.attach(actor_v)
+vp.update(0.5)
+mid_x = actor_v.position.x
+vp.reversed = True
+assert actor_v.position.x == mid_x
+vp.update(0.0)
+assert actor_v.position.x == mid_x
+vp.update(10.0)
+assert abs(actor_v.position.x - 0) < 1e-4 and not vp.is_playing
+
+# Deceleration to 0 and acceleration from 0 with overshoot dt
+for v_start, v_end, rev in [(40, 0, False), (0, 40, False), (40, 0, True), (0, 40, True)]:
+    zp = t.Path()
+    zp.extend([t.vec2(0, 0), t.vec2(20, 0)])
+    zp.key_points["s"] = t.KeyPoint(0, v_start)
+    zp.key_points["e"] = t.KeyPoint(1, v_end)
+    zp.relative_movement = False
+    zp.reversed = rev
+    zo = t.GameObject()
+    zp.attach(zo)
+    zp.update(5.0)
+    assert not zp.is_playing
+    expect_x = 0.0 if rev else 20.0
+    assert abs(zo.position.x - expect_x) < 1e-4
+    assert (zp.key_points["s"].reached if rev else zp.key_points["e"].reached)
+
+# enable_hack pauses at intermediate vertex
+hp = t.Path()
+hp.extend([t.vec2(0, 0), t.vec2(10, 0), t.vec2(30, 0)])
+hp.key_points["s"] = t.KeyPoint(0, 20)
+hp.key_points["m"] = t.KeyPoint(1, 20)
+hp.key_points["e"] = t.KeyPoint(2, 20)
+hp.relative_movement = False
+hp.enable_hack = True
+ho = t.GameObject()
+hp.attach(ho)
+hp.update(5.0)
+assert hp.is_playing and hp.key_points["m"].reached and abs(ho.position.x - 10) < 1e-4
+hp.update(5.0)
+assert not hp.is_playing and hp.key_points["e"].reached and abs(ho.position.x - 30) < 1e-4
+
+# relative_movement = True forward and reversed
+rp = t.Path()
+rp.extend([t.vec2(10, 5), t.vec2(30, 5)])
+rp.key_points["s"] = t.KeyPoint(0, 40)
+rp.key_points["e"] = t.KeyPoint(1, 40)
+ro = t.GameObject()
+ro.position = t.vec2(100, 50)
+rp.attach(ro)
+rp.update(1.0)
+assert abs(ro.position.x - 120) < 1e-4 and abs(ro.position.y - 50) < 1e-4
+ro.position = t.vec2(100, 50)
+rp.reversed = True
+rp.attach(ro)
+assert abs(ro.position.x - 120) < 1e-4 and abs(ro.position.y - 50) < 1e-4
+rp.update(1.0)
+assert abs(ro.position.x - 100) < 1e-4 and abs(ro.position.y - 50) < 1e-4
+
+# T13: Thin obstacles (< 4 px) in PathFindRegion
+def _hits_rect(p, x0, x1, y0, y1):
+    for a, b in zip(p, p[1:]):
+        for k in range(1, 20):
+            f = k / 20
+            x, y = a.x + (b.x - a.x) * f, a.y + (b.y - a.y) * f
+            if x0 < x < x1 and y0 < y < y1:
+                return True
+    return False
+
+def _make_walk():
+    w = t.PathFindRegion()
+    w.extend([t.vec2(0, 0), t.vec2(40, 0), t.vec2(40, 40), t.vec2(0, 40)])
+    return w
+
+def _rect_rgn(x0, y0, x1, y1):
+    r = t.Region()
+    r.extend([t.vec2(x0, y0), t.vec2(x1, y0), t.vec2(x1, y1), t.vec2(x0, y1)])
+    return r
+
+w1 = _make_walk()
+w1.block_regions["thin"] = _rect_rgn(18, 0, 19, 24)
+p1 = w1.find_path(t.vec2(4, 4), t.vec2(36, 4))
+assert len(p1) >= 2 and max(p.y for p in p1) >= 24 and not _hits_rect(p1, 18, 19, 0, 24)
+
+w2 = _make_walk()
+w2.block_regions["full"] = _rect_rgn(18, 0, 19, 40)
+assert len(w2.find_path(t.vec2(4, 4), t.vec2(36, 4))) == 0
+
+w3 = _make_walk()
+w3.block_regions["near"] = _rect_rgn(17.5, 0, 18.5, 24)
+p3 = w3.find_path(t.vec2(4, 4), t.vec2(19.5, 4))
+assert len(p3) >= 2 and max(p.y for p in p3) >= 24 and not _hits_rect(p3, 17.5, 18.5, 0, 24)
+
+wu = t.PathFindRegion()
+wu.extend([
+    t.vec2(0, 0), t.vec2(19, 0), t.vec2(19, 24), t.vec2(20, 24),
+    t.vec2(20, 0), t.vec2(40, 0), t.vec2(40, 40), t.vec2(0, 40),
+])
+pu = wu.find_path(t.vec2(4, 4), t.vec2(36, 4))
+assert len(pu) >= 2 and max(p.y for p in pu) >= 24 and not _hits_rect(pu, 19, 20, 0, 24)
+
+wd = _make_walk()
+diamond = t.Region()
+diamond.extend([t.vec2(18, 0), t.vec2(19, 4), t.vec2(18, 8), t.vec2(17, 4)])
+wd.block_regions["diamond"] = diamond
+pd = wd.find_path(t.vec2(4, 4), t.vec2(36, 4))
+assert len(pd) >= 2 and not any(
+    diamond.is_point_inside(t.vec2(a.x + (b.x - a.x) * (k / 40), a.y + (b.y - a.y) * (k / 40)))
+    for a, b in zip(pd, pd[1:]) for k in range(1, 40)
+)
