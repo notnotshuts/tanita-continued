@@ -6,3 +6,4 @@ from .States import TimerState
 
 messages = Messages()
 timer = Timer()
+from .Settings import Settings

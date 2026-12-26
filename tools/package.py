@@ -1,0 +1,53 @@
+"""Build a local binary-only test bundle. Run from the workspace root."""
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+import zipfile
+
+out = Path("target/release")
+packages = json.loads(subprocess.check_output(
+    ["cargo", "metadata", "--locked", "--format-version", "1", "--all-features"]
+))["packages"]
+deps = sorted((p for p in packages if p["source"]), key=lambda p: (p["name"], p["version"]))
+archive = out / f"tanita2-rs-{sys.platform}.zip"
+notices = []
+missing = []
+extra = json.loads(Path("docs/notices/sources.json").read_text())
+with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED, strict_timestamps=False) as z:
+    for name in ["tanita", "studio", "beacon"]:
+        binary = out / (name + (".exe" if sys.platform == "win32" else ""))
+        z.write(binary, binary.name)
+    for name in ["LICENSE", "docs/LICENSE.upstream", "docs/STUDIO.md", "docs/RUN.md",
+                 "demo/lens.rgn", "demo/signal.ogv", "demo/switch.wav",
+                 "demo/orbit.json", "demo/assets/coral.dds"]:
+        z.write(name)
+    for pkg in deps:
+        key = pkg["name"] + "-" + pkg["version"]
+        root = Path(pkg["manifest_path"]).parent
+        files = [f for f in root.iterdir() if f.is_file() and f.name.lower().startswith(
+            ("license", "copying", "licence", "copyright", "notice", "unlicense"))]
+        if pkg["name"] == "epaint_default_fonts":
+            files.extend((root/"fonts").glob("*.txt"))
+        if key in extra:
+            name, source = extra[key]
+            files.append(Path("docs/notices") / name)
+            notices.append(f"Notice for {key} | {source}")
+        if pkg["name"] == "sdl2-sys":
+            files.append(root / "SDL" / "LICENSE.txt")
+        if not files:
+            missing.append(key)
+        for f in files:
+            if f.suffix.lower() not in ("", ".md", ".txt", ".rst", ".apache", ".mit", ".apache2", ".0", ".0_with_llvm-exception"):
+                raise ValueError(f"review notice file {f.name}")
+            z.write(f, "licenses/"+key+"/"+f.name)
+        notices.append(f"{key} | {pkg['license']} | https://crates.io/crates/{pkg['name']}/{pkg['version']}")
+    z.writestr("DEPENDENCIES.txt", "\n".join(notices)+"\n")
+    z.writestr("REVIEW.txt", "Internal test build. License files to review:\n"+"\n".join(missing)+"\n")
+print(f"{archive}: {len(deps)} dependencies, {len(missing)} need manual notice review")
+with zipfile.ZipFile(archive) as z:
+    if z.testzip() is not None or any(n.endswith((".rs", ".py", ".map", ".toml", ".cpp", "AGENTS.md")) for n in z.namelist()):
+        raise RuntimeError("archive validation failed")
+checksum = hashlib.file_digest(archive.open("rb"), "sha256").hexdigest()
+archive.with_suffix(".sha256").write_text(f"{checksum}  {archive.name}\n")

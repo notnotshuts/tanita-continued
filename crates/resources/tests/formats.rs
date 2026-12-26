@@ -90,3 +90,13 @@ fn streams() {
         Ok(Asset::Points(_))
     ));
 }
+
+#[test]
+fn original_sdk_without_end_marker() {
+    let encoded = include_bytes!("data/legacy.lzma1");
+    let index = Index::parse(TOC).unwrap();
+    let mut entry = index.entry(id(1)).unwrap().clone();
+    entry.packed = encoded.len() as u32;
+    let expected = Archive::open("tests/data").unwrap().load(id(2)).unwrap();
+    assert_eq!(entry.decode(encoded).unwrap(), expected);
+}

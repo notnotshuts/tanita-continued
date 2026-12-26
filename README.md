@@ -26,3 +26,9 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 `TANITA_SCALE=2 cargo run -p beacon` задаёт внутреннее разрешение 1920×1080. A и D дублируют стрелки. Методика в [PERFORMANCE](docs/PERFORMANCE.md).
 
 `cargo run -p studio -- demo/orbit.json` открывает [редактор](docs/STUDIO.md). Для новой сцены укажите новый путь JSON.
+
+## Состояние поставки
+
+Проект находится на стадии проверяемого прототипа. Реализована часть оригинального API. Матрица содержит результаты для конкретных форматов и платформ. Для запуска команд из корня установите Rust stable, Python 3.12 с заголовками, FFmpeg и, для звука, SDL2 development. Читайте [SDK](docs/SDK.md), [проверку безопасности](docs/SECURITY.md) и [условия поставки](docs/LICENSES.md).
+
+Внутреннюю сборку создают команды `cargo build --release --locked --bins` и `python3 tools/package.py`. Для Linux со звуком добавьте к первой команде `--features beacon/audio`. В архив включены только программы, собственные данные и уведомления. Публикация не автоматизирована.

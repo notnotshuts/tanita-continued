@@ -1,0 +1,94 @@
+{
+  "block2-0.5.1": [
+    "e353f37b12aefbb9.txt",
+    "https://raw.githubusercontent.com/madsmtm/objc2/4fc083f1c6d6784577e38b0ee8dbd344481e2fd2/LICENSE.txt"
+  ],
+  "clipboard-win-5.5.1": [
+    "c9bff75738922193.txt",
+    "https://raw.githubusercontent.com/DoumanAsh/clipboard-win/f5c82a7986ab40b61fc11969cdc10a243e73c175/LICENSE"
+  ],
+  "ecolor-0.31.1": [
+    "95ca92f5f8ea5231.txt",
+    "https://raw.githubusercontent.com/emilk/egui/1669e52a7ccfc3489c1b0999b9ed48894a0b3887/LICENSE-MIT"
+  ],
+  "egui-0.31.1": [
+    "95ca92f5f8ea5231.txt",
+    "https://raw.githubusercontent.com/emilk/egui/1669e52a7ccfc3489c1b0999b9ed48894a0b3887/LICENSE-MIT"
+  ],
+  "egui-miniquad-0.16.0": [
+    "4d3d0714ee420be7.txt",
+    "https://raw.githubusercontent.com/not-fl3/egui-miniquad/2c6528c6064003e0085dce323619201e15046b68/LICENSE-MIT"
+  ],
+  "emath-0.31.1": [
+    "95ca92f5f8ea5231.txt",
+    "https://raw.githubusercontent.com/emilk/egui/1669e52a7ccfc3489c1b0999b9ed48894a0b3887/LICENSE-MIT"
+  ],
+  "epaint-0.31.1": [
+    "95ca92f5f8ea5231.txt",
+    "https://raw.githubusercontent.com/emilk/egui/1669e52a7ccfc3489c1b0999b9ed48894a0b3887/LICENSE-MIT"
+  ],
+  "epaint_default_fonts-0.31.1": [
+    "95ca92f5f8ea5231.txt",
+    "https://raw.githubusercontent.com/emilk/egui/1669e52a7ccfc3489c1b0999b9ed48894a0b3887/LICENSE-MIT"
+  ],
+  "jni-0.22.5": [
+    "fea1d5bf3dd71605.txt",
+    "https://raw.githubusercontent.com/jni-rs/jni-rs/f396f5a9d21583e62df38d78bb66b705167bdde3/LICENSE-MIT"
+  ],
+  "jni-macros-0.22.5": [
+    "fea1d5bf3dd71605.txt",
+    "https://raw.githubusercontent.com/jni-rs/jni-rs/f396f5a9d21583e62df38d78bb66b705167bdde3/LICENSE-MIT"
+  ],
+  "jni-sys-macros-0.4.1": [
+    "1d85bd754b04ceec.txt",
+    "https://raw.githubusercontent.com/jni-rs/jni-sys/64d77b7a5f119d7b55b4e2c169a4668067ff59e6/LICENSE-MIT"
+  ],
+  "ndk-context-0.1.1": [
+    "508a77d2e7b51d98.txt",
+    "https://raw.githubusercontent.com/rust-windowing/android-ndk-rs/10f2ba388fca20f7349996ebae26ccda7a6fda5c/LICENSE-MIT"
+  ],
+  "ndk-sys-0.2.2": [
+    "508a77d2e7b51d98.txt",
+    "https://raw.githubusercontent.com/rust-windowing/android-ndk-rs/7c4da9eb7a3e7cc3b446579b30aed3c260fb61b2/LICENSE-MIT"
+  ],
+  "objc-sys-0.3.5": [
+    "e353f37b12aefbb9.txt",
+    "https://raw.githubusercontent.com/madsmtm/objc2/4fc083f1c6d6784577e38b0ee8dbd344481e2fd2/LICENSE.txt"
+  ],
+  "objc2-0.5.3": [
+    "e353f37b12aefbb9.txt",
+    "https://raw.githubusercontent.com/madsmtm/objc2/5237cbf081d04ef75a1f6a207b4018e7c1ae7438/LICENSE.txt"
+  ],
+  "objc2-app-kit-0.2.2": [
+    "e353f37b12aefbb9.txt",
+    "https://raw.githubusercontent.com/madsmtm/objc2/e282618be4c3a3b9542957e0c8540e9588472ce8/LICENSE.txt"
+  ],
+  "objc2-core-data-0.2.2": [
+    "e353f37b12aefbb9.txt",
+    "https://raw.githubusercontent.com/madsmtm/objc2/e282618be4c3a3b9542957e0c8540e9588472ce8/LICENSE.txt"
+  ],
+  "objc2-core-image-0.2.2": [
+    "e353f37b12aefbb9.txt",
+    "https://raw.githubusercontent.com/madsmtm/objc2/e282618be4c3a3b9542957e0c8540e9588472ce8/LICENSE.txt"
+  ],
+  "objc2-foundation-0.2.2": [
+    "e353f37b12aefbb9.txt",
+    "https://raw.githubusercontent.com/madsmtm/objc2/e282618be4c3a3b9542957e0c8540e9588472ce8/LICENSE.txt"
+  ],
+  "objc2-metal-0.2.2": [
+    "e353f37b12aefbb9.txt",
+    "https://raw.githubusercontent.com/madsmtm/objc2/e282618be4c3a3b9542957e0c8540e9588472ce8/LICENSE.txt"
+  ],
+  "objc2-quartz-core-0.2.2": [
+    "e353f37b12aefbb9.txt",
+    "https://raw.githubusercontent.com/madsmtm/objc2/e282618be4c3a3b9542957e0c8540e9588472ce8/LICENSE.txt"
+  ],
+  "profiling-1.0.18": [
+    "c8167fdeeed46d3f.txt",
+    "https://raw.githubusercontent.com/aclysma/profiling/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-MIT"
+  ],
+  "sdl2-sys-0.38.1": [
+    "df7af208e28b219a.txt",
+    "https://raw.githubusercontent.com/rust-sdl2/rust-sdl2/4b633a5ced3231a59557d2f0bbe62048eb3bebd1/LICENSE"
+  ]
+}

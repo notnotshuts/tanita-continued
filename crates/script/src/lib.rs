@@ -1,7 +1,7 @@
 use game::{Game, Region, vec2};
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyModule};
 use std::time::Duration;
-#[pyclass(name = "vec2", module = "Tanita2", get_all, set_all)]
+#[pyclass(name = "vec2", module = "Tanita2", get_all, set_all, from_py_object)]
 #[derive(Clone, Copy, PartialEq)]
 struct Vector {
     x: f32,
@@ -127,12 +127,25 @@ fn _points(path: &str) -> PyResult<Vec<Vector>> {
         .map(|[x, y]| Vector { x, y })
         .collect())
 }
+#[pyfunction]
+fn _texture<'py>(
+    py: Python<'py>,
+    path: &str,
+) -> PyResult<(u32, u32, Bound<'py, pyo3::types::PyBytes>)> {
+    let pixels = resources::texture(&resources::direct(path)?)?.pixels;
+    Ok((
+        pixels.width(),
+        pixels.height(),
+        pyo3::types::PyBytes::new(py, &pixels),
+    ))
+}
 #[pymodule(name = "Tanita2")]
 pub fn tanita2(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Vector>()?;
     m.add_class::<Session>()?;
     m.add_function(wrap_pyfunction!(_inside, m)?)?;
     m.add_function(wrap_pyfunction!(_points, m)?)?;
+    m.add_function(wrap_pyfunction!(_texture, m)?)?;
     let code = std::ffi::CString::new(include_str!("../../../python/api.py")).unwrap();
     m.py().run(&code, Some(&m.dict()), None)
 }

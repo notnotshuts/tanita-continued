@@ -28,3 +28,15 @@ resourceManager.h задаёт DDS=1, PNG=2, WAV=3, RGN=4, PTH=5, OGG=6. Вет�
 
 ## T06 · Расхождения Python
 [EXPORTS](EXPORTS.md) построен tools/inventory.py по файлам регистраций версии T00. Найдены 199 мест регистрации, включая 21 тип. Скрипт ищет объявления по строкам и не доказывает полноту макросов и перегрузок. GameObject_.cpp:14 экспортирует имя RESOURCE_TYPE_PNG со значением DDS=1. Lib/World/Core/Location.py ожидает Tanita2.Location, а отдельной регистрации в этом дереве не найдено. Аналогично TextObject и TextRenderObject. В AnimatedObject_.cpp:147–161 link проверяется до on_update исходного состояния. Строки 43–48 State_.cpp инициализируют обработчики пустой функцией даже при параметрах конструктора. В порте параметры применяются.
+
+## T10 · Проверка кодера из оригинала
+
+Полная сборка Win32 по-прежнему недоступна. Удалось скомпилировать неизменённые LzmaEnc.c и LzFind.c из клона с адаптером tools/legacy_fixture.c на Linux. Кодер 2008 года, public domain по LzmaEnc.h. Параметры из lzmalib.cpp, уровень 9, словарь 16 МиБ, без завершающего маркера. На 32 байтах синтетической геометрии сформирован блок 22 байта. Rust-тест original_sdk_without_end_marker восстановил все 32 байта. Воспроизведение из корня проекта:
+
+```sh
+E=../tanita-upstream/tanita2_engine
+gcc -I"$E/include" tools/legacy_fixture.c "$E/lib/liblzma/LzmaEnc.c" "$E/lib/liblzma/LzFind.c" -o target/refenc
+tail -c32 crates/resources/tests/data/Resource1.pak | target/refenc | cmp - crates/resources/tests/data/legacy.lzma1
+```
+
+Path_.cpp задаёт слабую ссылку на объект и интерполирует скорости ключей на основе расстояний. Python-порт сохраняет слабую ссылку и порядок движения, использует ступенчатые скорости. Для геометрии препятствий меньше шага сетки нужны дополнительные проверки.

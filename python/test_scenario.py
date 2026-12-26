@@ -66,3 +66,66 @@ engine.on_reload()
 assert actor.parent is None
 engine.on_cleanup()
 assert engine.location is None
+
+walk = t.PathFindRegion()
+walk.extend([t.vec2(0,0),t.vec2(40,0),t.vec2(40,40),t.vec2(0,40)])
+barrier = t.Region()
+barrier.extend([t.vec2(14,0),t.vec2(22,0),t.vec2(22,24),t.vec2(14,24)])
+walk.block_regions["wall"] = barrier
+path = walk.find_path(t.vec2(4,4),t.vec2(36,4))
+assert max(p.y for p in path) >= 24
+assert all(walk.is_point_inside(p) for p in path)
+path.key_points["start"] = t.KeyPoint(0, 40)
+path.key_points["end"] = t.KeyPoint(len(path)-1, 40)
+target = t.GameObject()
+path.relative_movement = False
+path.attach(target)
+path.update(0.1)
+path.stop()
+pos = target.position
+path.update(1)
+assert pos == target.position
+path.play()
+path.update(20)
+assert target.position == t.vec2(36,4) and path.key_points["end"].reached
+path.reversed = True
+path.attach(target)
+path.update(20)
+assert target.position == t.vec2(4,4)
+path.attach(target)
+del target
+gc.collect()
+path.update(1)
+assert not path.is_playing
+
+from Core import Settings
+from tempfile import TemporaryDirectory
+from pathlib import Path
+with TemporaryDirectory() as d:
+    name = Path(d) / "settings.json"
+    cfg = Settings(name)
+    cfg.steady_data["sound_volume"] = 25
+    cfg.save()
+    assert Settings(name).steady_data["sound_volume"] == 25
+    name.write_bytes(b"corrupt")
+    try:
+        cfg.load()
+    except ValueError:
+        assert cfg.steady_data["sound_volume"] == 25
+    else:
+        raise AssertionError("corrupt settings accepted")
+log = t._PythonLogger()
+log.traceback("line")
+assert log.engine_traceback() == "line\n" and not log.engine_traceback()
+
+import Core
+root = Path(Core.__file__).resolve().parents[2] / "demo"
+zone = t.Region()
+zone.load(t.ResourceId(str(root/"lens.rgn"), t.ResourceType.RESOURCE_TYPE_RGN))
+assert len(zone) == 4 and zone.is_point_inside(t.vec2(312, 410))
+layer = t.LayerImage()
+layer.load_image(str(root/"assets/coral.dds"))
+assert layer.sequence.bounding_box == t.vec2(4,4)
+assert layer.update(0) == bytes([255,0,0,255])*16
+layer._release()
+assert layer.sequence is None

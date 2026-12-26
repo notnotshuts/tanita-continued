@@ -60,7 +60,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let step = config.step()?;
     let root = std::env::var_os("TANITA_DATA")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../demo"));
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()?
+                .parent()
+                .map(|p| p.join("demo"))
+                .filter(|p| p.is_dir())
+        })
+        .unwrap_or_else(|| PathBuf::from("demo"));
     let area = game::Region(
         resources::points(&resources::direct(root.join("lens.rgn"))?)?
             .into_iter()

@@ -160,7 +160,7 @@ class PointContainer(GameObject, list):
     def load(self, path):
         if isinstance(path, ResourceId):
             path = path.path
-        self.extend(vec2(x, y) for x, y in _points(path))
+        self.extend(_points(path))
 
 
 class Region(PointContainer):
@@ -260,3 +260,209 @@ class Location(GameObject):
 
     def on_update(self, dt):
         self.update(dt)
+
+
+class KeyPoint:
+    def __init__(self, index=0, speed=0.0):
+        self.index, self.speed = index, speed
+        self._reached = False
+
+    @property
+    def reached(self):
+        return self._reached
+
+
+class KeyPointList(tanita2_dict):
+    def __setitem__(self, name, key):
+        if not isinstance(key, KeyPoint):
+            raise TypeError("expected KeyPoint")
+        super().__setitem__(name, key)
+
+
+class Path(PointContainer):
+    def __init__(self):
+        super().__init__()
+        self._keys = KeyPointList()
+        self.affect_position = self.affect_rotation = True
+        self.relative_movement = self.relative_rotation = True
+        self.reversed = False
+        self.detach()
+
+    @property
+    def key_points(self):
+        return self._keys
+
+    @property
+    def is_playing(self):
+        return self._playing
+
+    def stop(self):
+        self._playing = False
+
+    def play(self):
+        if self._target and self._target() is not None:
+            self._playing = True
+
+    def detach(self):
+        self.stop()
+        self._target = None
+
+    def attach(self, obj):
+        self.detach()
+        if obj is None or not self:
+            return
+        self._route = list(reversed(self)) if self.reversed else list(self)
+        self._target = _weakref.ref(obj)
+        self._segment = 0
+        self._distance = 0.0
+        self._angle = None
+        self._offset = obj.position - self[0]
+        self._speeds = {}
+        for key in self._keys.values():
+            if not 0 <= key.index < len(self) or not _math.isfinite(key.speed) or key.speed < 0:
+                raise ValueError("invalid path key point")
+            self._speeds[key.index] = key.speed
+            key._reached = key.index == (len(self)-1 if self.reversed else 0)
+        if self.affect_position:
+            obj.position = (self._offset + self._route[0] if self.relative_movement
+                            else self._world(self._route[0]))
+        self.play()
+
+    def update(self, dt):
+        obj = self._target() if self._target else None
+        if obj is None:
+            self.detach()
+        if not self._playing:
+            return
+        if not _math.isfinite(dt) or dt < 0:
+            raise ValueError("invalid path step")
+        for key in self._keys.values():
+            key._reached = False
+        while self._segment + 1 < len(self._route):
+            i = self._segment
+            a, b = self._route[i:i+2]
+            delta = b-a
+            length = _math.hypot(delta.x, delta.y)
+            index = len(self._route)-1-i if self.reversed else i
+            speed = self._speeds.get(max((j for j in self._speeds if j <= index), default=-1), 0)
+            if not speed and length:
+                return
+            used = min(dt, (length-self._distance)/speed) if length else 0
+            self._distance += used*speed
+            dt -= used
+            if length:
+                p = a + delta*(self._distance/length)
+                if self.affect_position:
+                    obj.position = self._offset + p if self.relative_movement else self._world(p)
+                if self.affect_rotation:
+                    angle = _math.atan2(delta.y, delta.x)
+                    if self._angle is None:
+                        self._angle = obj.rotation-angle
+                    obj.rotation = angle + (self._angle if self.relative_rotation else 0)
+            if self._distance + 1e-6 < length:
+                return
+            self._segment += 1
+            self._distance = 0
+            for key in self._keys.values():
+                if key.index == index + (-1 if self.reversed else 1):
+                    key._reached = True
+            if dt <= 0:
+                break
+        if self._segment+1 >= len(self._route):
+            self.detach()
+
+
+class PathFindRegion(Region):
+    def __init__(self):
+        super().__init__()
+        self.block_regions = tanita2_dict()
+
+    def is_point_inside(self, p):
+        return super().is_point_inside(p) and not any(
+            region.is_point_inside(p) for region in self.block_regions.values())
+
+    def find_path(self, a, b):
+        from collections import deque
+        result = Path()
+        if not self.is_point_inside(a) or not self.is_point_inside(b):
+            return result
+        step = 4
+        goal = (round((b.x-a.x)/step), round((b.y-a.y)/step))
+        def point(cell):
+            return a + vec2(cell[0]*step, cell[1]*step)
+        todo = deque([(0,0)])
+        prev = {(0,0): None}
+        while todo and len(prev) <= 65536:
+            cell = todo.popleft()
+            if cell == goal:
+                result.push(b)
+                while cell != (0,0):
+                    cell = prev[cell]
+                    result.push(point(cell))
+                if len(result) == 1:
+                    result.push(a)
+                result.reverse()
+                break
+            for dx, dy in [(1,0),(-1,0),(0,1),(0,-1)]:
+                nxt = (cell[0]+dx,cell[1]+dy)
+                if nxt not in prev and (nxt == goal or self.is_point_inside(point(nxt))):
+                    prev[nxt] = cell
+                    todo.append(nxt)
+        return result
+
+
+class _PythonLogger:
+    def __init__(self):
+        import logging
+        self._log = logging.getLogger("Tanita2")
+        self._trace = []
+
+    def write(self, data):
+        self._log.info("%s", data)
+
+    def write_warning(self, data):
+        self._log.warning("%s", data)
+
+    def write_debug(self, data):
+        self._log.debug("%s", data)
+
+    def write_error(self, data):
+        self._log.error("%s", data)
+
+    def separator(self):
+        self.write("-" * 60)
+
+    def traceback(self, data):
+        self._trace.append(str(data))
+        self._log.debug("%s", data)
+
+    def engine_traceback(self):
+        value = "".join(self._trace)
+        self._trace.clear()
+        return value + "\n" if value else ""
+
+
+class LayerImage(GameObject):
+    def __init__(self):
+        super().__init__()
+        self.sequence = None
+
+    def load_image(self, path, compressed=True):
+        if isinstance(path, ResourceId):
+            path = path.path
+        self.direct_load_image(path, compressed)
+
+    def direct_load_image(self, path, compressed=True):
+        w, h, rgba = _texture(path)
+        self.sequence = Sequence(path, (rgba,))
+        self.sequence.bounding_box = vec2(w, h)
+        self.sequence.position = self.absolute_position
+
+    def update(self, dt):
+        if self.sequence is not None:
+            self.sequence.position = self.absolute_position
+            return self.sequence.render(dt)
+
+    def _release(self):
+        self.sequence = None
+        super()._release()
