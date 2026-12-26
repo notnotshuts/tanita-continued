@@ -16,3 +16,5 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 `cargo run -p scene --example harbor` запускает сцену. Добавьте `-- frame.png` для сохранения контрольного кадра.
 
 `cargo run -p game --example keeper` запускает квест. Нажмите на линзу, затем на маяк. Клавиши ← и → дублируют эти действия. R начинает заново. Для воспроизведения теста добавьте `-- --replay`.
+
+`sh crates/media/test-clip.sh` генерирует и проигрывает двухсекундный тест. Установите FFmpeg и SDL2 с библиотекой для линковки. Для среды без аудиоустройства задайте `SDL_AUDIODRIVER=dummy`.
