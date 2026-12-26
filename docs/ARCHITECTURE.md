@@ -18,3 +18,6 @@ media::audio и Video::open запускают FFmpeg для локальных 
 
 ## Python API
 script::install регистрирует Tanita2 во встроенном CPython. cdylib экспортирует PyInit_Tanita2. PyO3 реализует Session и vec2. python/api.py добавляет объектную модель, обратные ссылки weakref и обработчики состояний. python/engine.py управляет активной локацией.
+
+## Beacon
+beacon передаёт координаты и dt сценарию demo/quest.py. Тот управляет Rust Session и читает события. Отрисовка использует тот же Game, mixer обрабатывает звуковой эффект. Видео радара следует времени симуляции. demo/assets.py создаёт RGN0, WAV и Ogg Theora.

@@ -20,3 +20,5 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 `sh crates/media/test-clip.sh` генерирует и проигрывает двухсекундный тест. Установите FFmpeg и SDL2 с библиотекой для линковки. Для среды без аудиоустройства задайте `SDL_AUDIODRIVER=dummy`.
 
 Для встроенного Python нужен CPython с заголовками. `cargo test -p script` проверяет сценарий. Для отдельного импорта на Linux выполните `cargo build -p script`, `ln -sf libscript.so target/debug/Tanita2.so` и `PYTHONPATH=target/debug python3 python/test_scenario.py`. Каталог экспортов находится в [EXPORTS](docs/EXPORTS.md).
+
+`cargo run -p beacon --features audio` запускает Beacon с SDL2. Без `--features audio` доступен беззвучный режим. Нужны FFmpeg и CPython. Выберите линзу, затем башню. R перезапускает квест. Для проверки добавьте `-- --replay`. `TANITA_DATA` задаёт путь к каталогу demo.
