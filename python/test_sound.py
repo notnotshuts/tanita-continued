@@ -88,15 +88,28 @@ def test_voice():
     assert any(abs(v) > 1e-4 for v in t.mix_audio(200))
     st.rewind()
     assert not st.is_playing
-    ogv = str(Path(__file__).resolve().parents[1] / "demo/signal.ogv")
-    s_obj.add_streaming_sound("og", ogv)
-    og = s_obj.sounds["og"]
-    og.volume = 100
-    og.nonpositionable = True
-    og.prolonged = True
-    og.looped = True
-    og.play()
-    assert len(t.mix_audio(512)) == 1024
+    import subprocess
+    from tempfile import TemporaryDirectory
+
+    with TemporaryDirectory() as tmp:
+        ogg_path = Path(tmp) / "clip.ogg"
+        xogg_path = Path(tmp) / "xclip.ogg"
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-i", clip, "-c:a", "libvorbis", str(ogg_path)],
+            check=True,
+        )
+        xogg_path.write_bytes(b"x" + ogg_path.read_bytes())
+        for key, path in (("og", ogg_path), ("xog", xogg_path)):
+            s_obj.add_streaming_sound(key, str(path))
+            og = s_obj.sounds[key]
+            og.volume = 100
+            og.nonpositionable = True
+            og.prolonged = True
+            og.looped = True
+            og.play()
+            pcm = t.mix_audio(512)
+            assert len(pcm) == 1024 and any(abs(v) > 1e-4 for v in pcm)
+            og.rewind()
     s_obj._release()
 
 

@@ -24,4 +24,6 @@ T14. Совместимость с реальными архивами `TOC`/`PA
 
 T15. Архивные ресурсы в Python (`mount_archive`, `ResourceId` по имени/хешу, DDS `bounds`), чистый Rust WAV PCM-декодер, `TextRenderObject`, `add_sound_sequence`, `add_video_sound_sequence`, `objects_dict_with_nodes`, эффекты и системные функции (`show_cursor`, `setCursorAcceleration`, `save_screenshot`) — проверены; **152/184** статических имён (остальные 32 — поля экземпляров).
 
-T16. Потоковое аудио `StreamVoice` (ленивый FFmpeg, поддержка `xOggS`, пауза/цикл/завершение без зомби-процессов), общий GPU-адаптер `scene::SpriteBatch` (сортировка слоёв + LRU-кеш) и модули `Core/{Point,Regions,Cursor,Location}` — проверены. Далее T17 — ускорение fuzz-теста, пересборка release-пакета и финальная сквозная проверка.
+T16. Потоковое аудио `StreamVoice` (ленивый FFmpeg, поддержка `xOggS`, пауза/цикл/завершение без зомби-процессов), общий GPU-адаптер `scene::SpriteBatch` (сортировка слоёв + LRU-кеш) и модули `Core/{Point,Regions,Cursor,Location}` — проверены.
+
+T17. Ускорение `mutation_fuzz` (1.48–1.67 с), пересборка и проверка распакованного Linux release-пакета (`tanita`, `beacon --replay` с `lens.png`, `studio demo/orbit.json`, SHA-256), чистый тест потоковых `Ogg`/`xOggS` и повторная сверка 16 821/16 821 реальных записей `TOC`/`PAK` — выполнены. Для публичного выпуска и запуска оригинальных игр остаются: аудит 12 лицензий, 2 предупреждения RustSec, нативные прогоны Windows/macOS и миграция Python 2.4 `.pyc` скриптов.

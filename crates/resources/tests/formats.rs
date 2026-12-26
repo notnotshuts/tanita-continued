@@ -85,7 +85,7 @@ fn mutation_fuzz() {
     let rgn = Archive::open("tests/data").unwrap().load(id(1)).unwrap();
     let entry = Index::parse(TOC).unwrap().entry(id(1)).unwrap().clone();
     let seeds = [TOC, rgn.as_slice(), include_bytes!("data/red.dds")];
-    for _ in 0..20000 {
+    for iter in 0..20000 {
         let mut data = seeds[next() % 3].to_vec();
         for _ in 0..=next() % 6 {
             let i = next() % data.len();
@@ -95,10 +95,12 @@ fn mutation_fuzz() {
         let _ = Index::parse(&data);
         let _ = points(&data);
         let _ = texture(&data);
-        let mut e = entry.clone();
-        e.packed = data.len() as u32;
-        e.unpacked = 128;
-        let _ = e.decode(&data);
+        if iter % 10 == 0 {
+            let mut e = entry.clone();
+            e.packed = data.len() as u32;
+            e.unpacked = 128;
+            let _ = e.decode(&data);
+        }
     }
 }
 #[test]

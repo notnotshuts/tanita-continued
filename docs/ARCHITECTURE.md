@@ -48,3 +48,6 @@ LayerImage и AnimatedObject передают кадры через Sequence.ren
 
 ## T16 · Потоковое аудио, SpriteBatch и Core
 `media::StreamVoice` буферизует до 48 000 стереокадров из FFmpeg по требованию (`add_streaming_sound` и `.ogg`/`.ogm` в `add_music`). `scene::SpriteBatch` принимает pyo3-независимые `SpriteCmd`, сортирует стабильно по `layer` и кеширует текстуры по `(key, size)` в LRU. В `python/Core` добавлены `Point`, `Regions`, `Cursor` и `Location`.
+
+## T17 · Сборка и проверка
+`mutation_fuzz` запускает `Entry::decode` на каждой 10-й итерации (1.5 с). Release-архив `tanita2-rs-linux.zip` проверен по SHA-256 и после распаковки (`tanita`, `beacon --replay`, `studio`).

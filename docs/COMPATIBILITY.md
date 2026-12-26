@@ -8,7 +8,7 @@
 |Сцена|T2|Проверена своя сцена на OpenGL, сравнение D3D9 отсутствует.|
 |Игровое ядро|T2|Протестирован собственный сценарий, API legacy пока отсутствует.|
 |Медиа|T2|Проверены короткие WAV и Theora/Vorbis через SDL dummy, а также реальные `xOggS` (Vorbis 167.46 с и Theora/Vorbis 240 кадров) через `pipe:0` в FFmpeg.|
-|Python 3|Core|Перенесены Messages, Timer, TimerState и Settings (JSON). Location и engine.py сокращены до жизненного цикла. Остальные части World и CommonClasses не перенесены.|
+|Python 3|Core|Перенесены `Messages`, `Timer`, `TimerState`, `Settings` (JSON), `Point`, `Regions` (`Region`/`ZRegion`/`BlockRegion`/`WalkRegion`), `Cursor` и `Location`. Модули `World` и `CommonClasses` не перенесены.|
 |Python API|T2|Статически обнаружены 152 из 184 имён без операторов и конструкторов (все 32 отсутствующих — экземплярные поля в `__init__`). Сигнатуры и эффекты шейдеров верифицированы частично.|
 |Beacon|T2|Оригинальный квест проходит на Linux, форма событий сравнена с прямым вызовом Rust.|
 |Модернизация|T2|harbor собран для wasm32-unknown-unknown, Beacon проверен при TANITA_SCALE=4.|
@@ -19,5 +19,5 @@
 |Windows x86_64 GNU|Кросс-проверка|cargo check прошёл для Studio, tanita и примера harbor. Линковка и запуск не проверялись.|
 |macOS|Матрица CI|Нет результатов запусков.|
 |LayerImage|Загрузка с диска|В Python проверены прямой путь DDS, RGBA и освобождение. Проверена постановка в очередь Session.|
-|Sound|Boost.Python|Найдены все зарегистрированные имена Sound. Проверены WAV, проценты, циклы, пауза, позиционирование, панорама и изменение скорости. Побитовое сравнение с оригиналом не проводилось.|
-|Sequence|T12|Проверены нумерованные PNG, переход кадров, трансформации, отражение и проверка границ. Вывод GPU проверен в Beacon на анимированной линзе.|
+|Sound|Boost.Python|Найдены все зарегистрированные имена `Sound`. Проверены WAV (прямой и архивный PCM), потоковые `WAV`/`Ogg`/`xOggS` (`StreamVoice`), проценты, циклы, пауза, позиционирование, панорама и pitch.|
+|Sequence/Text|T12–T16|Проверены DDS `bounds`, дедупликация кадров, `layer`, звуковые/видео-секции, `TextRenderObject` с выравниванием и общий GPU-батчер `scene::SpriteBatch`.|
