@@ -25,3 +25,6 @@ resourceLoaders/resourcePackLoader.cpp читает Data/Resource.toc, зате�
 resourceManager.h задаёт DDS=1, PNG=2, WAV=3, RGN=4, PTH=5, OGG=6. Ветка пакетов создаёт DDS либо простой поток WAV/RGN/PTH. Прямой загрузчик и конвертеры отдельные. resourceClasses/resourceDds.cpp использует DXT3. PointContainer_.cpp и include/deprecated/PointContainer_.h задают RGN0, u32 count и пары float32 x,y.
 
 При разных размерах ../lib/lzmalib/lzmalib.cpp пропускает байт, берёт пять байтов свойств и поток LZMA1 с известным размером без обязательного маркера конца. Кодер ставит словарь 16 МиБ. Декодер C++ вычитает только пять байтов при сдвиге на шесть. В Rust ограничить вход фактическим срезом.
+
+## T06 · Расхождения Python
+[EXPORTS](EXPORTS.md) построен tools/inventory.py по файлам регистраций версии T00. Найдены 199 мест регистрации, включая 21 тип. Скрипт ищет объявления по строкам и не доказывает полноту макросов и перегрузок. GameObject_.cpp:14 экспортирует имя RESOURCE_TYPE_PNG со значением DDS=1. Lib/World/Core/Location.py ожидает Tanita2.Location, а отдельной регистрации в этом дереве не найдено. Аналогично TextObject и TextRenderObject. В AnimatedObject_.cpp:147–161 link проверяется до on_update исходного состояния. Строки 43–48 State_.cpp инициализируют обработчики пустой функцией даже при параметрах конструктора. В порте параметры применяются.

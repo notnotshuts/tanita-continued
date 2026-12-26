@@ -15,3 +15,6 @@ game::Game накапливает Duration, обновляется каждые 
 
 ## Медиа
 media::audio и Video::open запускают FFmpeg для локальных WAV/Ogg. Mixer смешивает до 64 стереоканалов с группами Effect/Music/Video. Clock отсчитывает воспроизведённые семплы по очереди SDL2. Плеер привязывает видео и индикатор времени к этой шкале.
+
+## Python API
+script::install регистрирует Tanita2 во встроенном CPython. cdylib экспортирует PyInit_Tanita2. PyO3 реализует Session и vec2. python/api.py добавляет объектную модель, обратные ссылки weakref и обработчики состояний. python/engine.py управляет активной локацией.

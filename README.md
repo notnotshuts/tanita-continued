@@ -18,3 +18,5 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 `cargo run -p game --example keeper` запускает квест. Нажмите на линзу, затем на маяк. Клавиши ← и → дублируют эти действия. R начинает заново. Для воспроизведения теста добавьте `-- --replay`.
 
 `sh crates/media/test-clip.sh` генерирует и проигрывает двухсекундный тест. Установите FFmpeg и SDL2 с библиотекой для линковки. Для среды без аудиоустройства задайте `SDL_AUDIODRIVER=dummy`.
+
+Для встроенного Python нужен CPython с заголовками. `cargo test -p script` проверяет сценарий. Для отдельного импорта на Linux выполните `cargo build -p script`, `ln -sf libscript.so target/debug/Tanita2.so` и `PYTHONPATH=target/debug python3 python/test_scenario.py`. Каталог экспортов находится в [EXPORTS](docs/EXPORTS.md).
