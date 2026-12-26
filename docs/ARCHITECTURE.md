@@ -42,3 +42,6 @@ LayerImage и AnimatedObject передают кадры через Sequence.ren
 
 ## T14 · Совместимость с реальными архивами и медиа
 `Entry::decode` в `crates/resources/src/archive.rs` поддерживает как LZMA1, так и безопасный `rle_decode` (`rlelib`). `resources::{wav, ogg, parse}` нормализуют упакованные WAV (`data_off-4` → `RIFF`), снимают ведущий `'x'` у `xOggS\0` и распознают `RGN0` при `kind=6`. Утилита `crates/resources/examples/inspect.rs` последовательно проверяет все записи каталога `Data/`. В `crates/media/src/lib.rs` `sniff` распознаёт `xOggS` и передаёт поток в FFmpeg через `pipe:0` из фонового потока с лимитом чтения.
+
+## T15 · Архивные ресурсы Python и TextRenderObject
+`Session` владеет необязательным `resources::Archive` (`mount_archive`/`unmount_archive`), флагами курсора и запросом скриншота. Python-слой разрешает строковые и числовые `ResourceId` через `_archive_points`, `_archive_texture` и `_load_archive_sound` (с откатом `4→5→6` и чистым Rust-декодером PCM WAV). `Sequence` дедуплицирует кадры, учитывает DDS `bounds`, `layer` и звуковые события кадров/видео; `TextRenderObject` рисует глифы с метриками и выравниванием.

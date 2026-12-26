@@ -97,6 +97,9 @@ fn decode(path: &Path, video: bool) -> io::Result<Vec<u8>> {
 }
 pub fn audio(path: &Path) -> io::Result<Vec<f32>> {
     let bytes = decode(path, false)?;
+    bytes_to_stereo_f32(bytes)
+}
+fn bytes_to_stereo_f32(bytes: Vec<u8>) -> io::Result<Vec<f32>> {
     if !bytes.len().is_multiple_of(8) {
         return Err(io::Error::other("partial stereo sample"));
     }
@@ -106,6 +109,143 @@ pub fn audio(path: &Path) -> io::Result<Vec<f32>> {
         .iter()
         .map(|b| f32::from_le_bytes(*b))
         .collect())
+}
+fn decode_wav_pcm(bytes: &[u8]) -> Option<io::Result<Vec<f32>>> {
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut off = 12;
+    let mut fmt = None;
+    let mut pcm_data = None;
+    while off + 8 <= bytes.len() {
+        let id = &bytes[off..off + 4];
+        let size = u32::from_le_bytes(bytes[off + 4..off + 8].try_into().ok()?) as usize;
+        let start = off + 8;
+        let end = start.checked_add(size)?;
+        if end > bytes.len() {
+            return Some(Err(io::Error::other("truncated WAV chunk")));
+        }
+        if id == b"fmt " && size >= 16 {
+            let tag = u16::from_le_bytes([bytes[start], bytes[start + 1]]);
+            let ch = u16::from_le_bytes([bytes[start + 2], bytes[start + 3]]);
+            let sr = u32::from_le_bytes(bytes[start + 4..start + 8].try_into().ok()?);
+            let bps = u16::from_le_bytes([bytes[start + 14], bytes[start + 15]]);
+            if tag != 1 {
+                return None;
+            }
+            fmt = Some((ch, sr, bps));
+        } else if id == b"data" {
+            pcm_data = Some(&bytes[start..end]);
+        }
+        off = end.checked_add(size & 1)?;
+    }
+    let (ch, sr, bps) = fmt?;
+    let data = pcm_data?;
+    if !matches!(ch, 1 | 2) || !matches!(bps, 8 | 16) || !(1..=384_000).contains(&sr) {
+        return None;
+    }
+    let step = usize::from(ch) * usize::from(bps / 8);
+    if data.is_empty() || !data.len().is_multiple_of(step) {
+        return Some(Err(io::Error::other("invalid WAV PCM data length")));
+    }
+    let in_frames = data.len() / step;
+    let out_frames = ((in_frames as u64)
+        .checked_mul(RATE as u64)?
+        .checked_add(u64::from(sr) - 1)?
+        / u64::from(sr)) as usize;
+    if out_frames == 0 || out_frames.checked_mul(8).is_none_or(|b| b > (64 << 20)) {
+        return Some(Err(io::Error::other("decoded WAV too large or empty")));
+    }
+    let sample = |frame: usize, c: usize| -> f32 {
+        let idx = frame * step + c.min(usize::from(ch) - 1) * usize::from(bps / 8);
+        if bps == 8 {
+            (data[idx] as f32 - 128.) / 128.
+        } else {
+            i16::from_le_bytes([data[idx], data[idx + 1]]) as f32 / 32768.
+        }
+    };
+    let ratio = f64::from(sr) / RATE as f64;
+    let mut out = Vec::with_capacity(out_frames * 2);
+    for i in 0..out_frames {
+        let pos = i as f64 * ratio;
+        let a = (pos as usize).min(in_frames - 1);
+        let b = (a + 1).min(in_frames - 1);
+        let frac = pos.fract() as f32;
+        for c in 0..2 {
+            let s0 = sample(a, c);
+            let s1 = sample(b, c);
+            out.push(s0 + (s1 - s0) * frac);
+        }
+    }
+    Some(Ok(out))
+}
+pub fn audio_from_bytes(bytes: &[u8]) -> io::Result<Vec<f32>> {
+    if let Some(res) = decode_wav_pcm(bytes) {
+        return res;
+    }
+    if bytes.len() < 5 {
+        return Err(io::Error::other("expected WAV or Ogg"));
+    }
+    let (format, strip_x) = sniff(bytes[..5].try_into().unwrap())?;
+    let payload = if strip_x { &bytes[1..] } else { bytes };
+    let limit: u64 = 64 << 20;
+    if payload.len() as u64 > limit {
+        return Err(io::Error::other("audio buffer too large"));
+    }
+    let mut child = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-xerror",
+            "-protocol_whitelist",
+            "pipe",
+            "-f",
+            format,
+            "-i",
+            "pipe:0",
+            "-vn",
+            "-ac",
+            "2",
+            "-ar",
+            "48000",
+            "-f",
+            "f32le",
+            "pipe:1",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let owned = payload.to_vec();
+    let mut stdin = child.stdin.take().unwrap();
+    let feeder = std::thread::spawn(move || {
+        use std::io::Write;
+        if let Err(err) = stdin.write_all(&owned)
+            && err.kind() != io::ErrorKind::BrokenPipe
+        {
+            return Err(err);
+        }
+        Ok(())
+    });
+    let mut data = Vec::new();
+    let read = child
+        .stdout
+        .take()
+        .unwrap()
+        .take(limit + 1)
+        .read_to_end(&mut data);
+    if read.is_err() || data.len() as u64 > limit {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    let feed = feeder
+        .join()
+        .unwrap_or_else(|_| Err(io::Error::other("feeder panicked")));
+    read?;
+    feed?;
+    if !status.success() || data.is_empty() || data.len() as u64 > limit {
+        return Err(io::Error::other("FFmpeg stream invalid or too large"));
+    }
+    bytes_to_stereo_f32(data)
 }
 pub struct Video(Vec<u8>);
 impl Video {
@@ -204,6 +344,28 @@ fn mix() {
     assert_eq!(sniff(*b"RIFF\0").unwrap(), ("wav", false));
     assert_eq!(sniff(*b"xOggS").unwrap(), ("ogg", true));
     assert!(sniff(*b"NOPE!").is_err());
+    // Synthetic 16-bit mono 24 kHz WAV -> 48 kHz stereo PCM.
+    let mut wav = Vec::new();
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&40u32.to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&24000u32.to_le_bytes());
+    wav.extend_from_slice(&48000u32.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&4u32.to_le_bytes());
+    wav.extend_from_slice(&0i16.to_le_bytes());
+    wav.extend_from_slice(&16384i16.to_le_bytes());
+    let pcm = audio_from_bytes(&wav).unwrap();
+    assert_eq!(pcm.len(), 8);
+    assert!(
+        (pcm[0] - 0.).abs() < 1e-5 && (pcm[2] - 0.25).abs() < 1e-5 && (pcm[4] - 0.5).abs() < 1e-5
+    );
+    assert_eq!(pcm[2], pcm[3]);
 }
 #[cfg(feature = "playback")]
 pub mod player;

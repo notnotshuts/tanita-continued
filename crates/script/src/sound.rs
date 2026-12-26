@@ -18,9 +18,7 @@ pub struct Sound {
     pan: i32,
 }
 
-#[pyfunction]
-pub fn _load_sound(py: Python<'_>, path: PathBuf, music: bool) -> PyResult<Sound> {
-    let samples = py.detach(|| media::audio(&path))?;
+pub(crate) fn from_samples(py: Python<'_>, samples: Vec<f32>, music: bool) -> PyResult<Sound> {
     Ok(Sound {
         voice: media::Voice::new(samples, 0.)?,
         position: Py::new(py, Vector { x: 0., y: 0. })?,
@@ -31,6 +29,26 @@ pub fn _load_sound(py: Python<'_>, path: PathBuf, music: bool) -> PyResult<Sound
         volume: 0,
         pan: 0,
     })
+}
+
+#[pyfunction]
+pub fn _load_sound(py: Python<'_>, path: PathBuf, music: bool) -> PyResult<Sound> {
+    let samples = py.detach(|| media::audio(&path))?;
+    from_samples(py, samples, music)
+}
+
+#[pyfunction]
+pub fn _load_archive_sound(
+    py: Python<'_>,
+    session: &Session,
+    directory: u32,
+    frame: Option<u32>,
+    music: bool,
+) -> PyResult<Sound> {
+    let bytes = session.load_archive(directory, frame, 3)?;
+    let wav = resources::wav(bytes)?;
+    let samples = py.detach(|| media::audio_from_bytes(&wav))?;
+    from_samples(py, samples, music)
 }
 
 #[pymethods]

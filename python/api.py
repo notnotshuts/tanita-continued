@@ -15,6 +15,11 @@ def mix_audio(frames):
 pause = session.pause
 resume = session.resume
 quit_game = session.quit_game
+mount_archive = session.mount_archive
+unmount_archive = session.unmount_archive
+show_cursor = session.show_cursor
+setCursorAcceleration = session.set_cursor_acceleration
+save_screenshot = session.save_screenshot
 
 
 def set_sound_volume(value):
@@ -43,8 +48,28 @@ class ResourceType(_IntEnum):
 
 class ResourceId:
     def __init__(self, path, kind):
+        if isinstance(path, bool):
+            raise TypeError("invalid ResourceId path")
+        if isinstance(path, int) and not 0 <= path <= 0xffffffff:
+            raise ValueError("ResourceId hash out of range")
         self.path = path
         self.kind = ResourceType(kind)
+
+
+def _resolve_dir_hash(path):
+    if isinstance(path, int) and not isinstance(path, bool):
+        if not 0 <= path <= 0xffffffff:
+            raise ValueError("ResourceId hash out of range")
+        return path
+    return _hash(str(path))
+
+
+def _is_archive_id(rid):
+    if not isinstance(rid, ResourceId):
+        return False
+    if isinstance(rid.path, int) and not isinstance(rid.path, bool):
+        return True
+    return not _Path(rid.path).exists()
 
 
 class State:
@@ -107,6 +132,11 @@ class objects_dict(tanita2_dict):
             del self[key]
 
 
+class objects_dict_with_nodes(objects_dict):
+    def __setitem__(self, key, obj):
+        super().__setitem__(key, obj)
+
+
 class GameObject:
     def __init__(self):
         self._parent = None
@@ -115,6 +145,55 @@ class GameObject:
         self.position = vec2(0, 0)
         self.scale = vec2(1, 1)
         self.rotation = 0
+        self._effect = None
+        self._effect_enabled = False
+        self._effect_technique = "Render"
+        self._effect_params = {}
+
+    @property
+    def enable_effect(self):
+        return self._effect_enabled
+
+    @enable_effect.setter
+    def enable_effect(self, value):
+        self._effect_enabled = bool(value)
+
+    def load_effect(self, path, default_technique="Render"):
+        self._effect = str(path.path if isinstance(path, ResourceId) else path)
+        self._effect_technique = str(default_technique)
+        self._effect_params.clear()
+
+    def set_effect_technique(self, technique):
+        self._effect_technique = str(technique)
+
+    def set_effect_float(self, name, value):
+        v = float(value)
+        if not _math.isfinite(v):
+            raise ValueError("effect float must be finite")
+        self._effect_params[str(name)] = v
+
+    def set_effect_int(self, name, value):
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise TypeError("expected int")
+        self._effect_params[str(name)] = value
+
+    def set_effect_matrix(self, name, value):
+        self._effect_params[str(name)] = tuple(value)
+
+    def set_effect_vector(self, name, value):
+        self._effect_params[str(name)] = tuple(float(x) for x in value)
+
+    def set_effect_vec2(self, name, value):
+        self._effect_params[str(name)] = vec2(value)
+
+    def set_effect_sequence(self, name, seq):
+        self._effect_params[str(name)] = seq
+
+    def begin_update(self):
+        pass
+
+    def end_update(self):
+        pass
 
     @property
     def parent(self):
@@ -139,11 +218,14 @@ class GameObject:
             child.update(dt)
 
     def _add_voice(self, name, path, music):
-        if isinstance(path, ResourceId):
-            path = path.path
-        if not isinstance(path, (str, bytes)) and not hasattr(path, "__fspath__"):
-            raise ValueError("sound requires a direct file path")
-        sound = _load_sound(path, music)
+        if _is_archive_id(path):
+            sound = _load_archive_sound(session, _resolve_dir_hash(path.path), None, music)
+        else:
+            if isinstance(path, ResourceId):
+                path = path.path
+            if not isinstance(path, (str, bytes)) and not hasattr(path, "__fspath__"):
+                raise ValueError("sound requires a direct file path")
+            sound = _load_sound(path, music)
         if name in self.sounds:
             self.sounds[name].rewind()
         self.sounds[name] = sound
@@ -165,8 +247,10 @@ class GameObject:
             sound.render()
 
     def update(self, dt):
+        self.begin_update()
         self.update_children(dt)
         self.update_sounds(dt)
+        self.end_update()
 
     def _release(self):
         for obj in list(self.objects.values()):
@@ -188,7 +272,13 @@ class Point(GameObject):
 class PointContainer(GameObject, list):
     push = list.append
 
+    def __nonzero__(self):
+        return bool(self)
+
     def load(self, path):
+        if _is_archive_id(path):
+            self.extend(_archive_points(session, _resolve_dir_hash(path.path), None, int(path.kind)))
+            return
         if isinstance(path, ResourceId):
             path = path.path
         self.extend(_points(path))
@@ -201,6 +291,17 @@ class Region(PointContainer):
     def is_inside(self, obj):
         return self.is_point_inside(obj.absolute_position)
 
+    def is_box_intersect(self, other):
+        if not self or not other:
+            return False
+        a = [self._world(q) for q in self]
+        b = [other._world(q) for q in other]
+        ax0, ax1 = min(p.x for p in a), max(p.x for p in a)
+        ay0, ay1 = min(p.y for p in a), max(p.y for p in a)
+        bx0, bx1 = min(p.x for p in b), max(p.x for p in b)
+        by0, by1 = min(p.y for p in b), max(p.y for p in b)
+        return ax0 <= bx1 and bx0 <= ax1 and ay0 <= by1 and by0 <= ay1
+
 
 class AnimatedObject(GameObject):
     def __init__(self):
@@ -208,6 +309,7 @@ class AnimatedObject(GameObject):
         self.states = tanita2_dict()
         self.sequences = tanita2_dict()
         self._state = None
+        self.is_inside_zregion = False
 
     @property
     def state(self):
@@ -228,15 +330,52 @@ class AnimatedObject(GameObject):
 
     def add_sequence(self, name, path, frames, compressed=True):
         seq = Sequence(path, frames)
-        if isinstance(path, ResourceId):
-            path = path.path
-        if isinstance(path, (str, _Path)) and _Path(path).is_dir():
-            seq.load_frames(_Path(path))
+        if _is_archive_id(path):
+            seq.load_archive(path)
+        else:
+            raw = path.path if isinstance(path, ResourceId) else path
+            if isinstance(raw, (str, _Path)) and _Path(raw).is_dir():
+                seq.load_frames(_Path(raw))
         self.sequences[name] = seq
 
     add_large_sequence = add_sequence
 
+    def add_sound_sequence(self, name, path, frames, sounds=None, compressed=True):
+        self.add_sequence(name, path, frames, compressed)
+        seq = self.sequences[name]
+        if sounds:
+            for idx, snd_name in (sounds.items() if isinstance(sounds, dict) else enumerate(sounds)):
+                if snd_name is None:
+                    continue
+                if snd_name in self.sounds:
+                    seq._frame_sounds[int(idx)] = self.sounds[snd_name]
+                elif isinstance(snd_name, ResourceId) or isinstance(snd_name, (str, _Path)):
+                    key = f"__seq_{name}_{idx}"
+                    self.add_sound(key, snd_name)
+                    seq._frame_sounds[int(idx)] = self.sounds[key]
+
+    add_large_sound_sequence = add_sound_sequence
+
+    def add_video_sound_sequence(self, name, path):
+        raw = path.path if isinstance(path, ResourceId) else path
+        w, h, fps, frames = _load_video(str(raw))
+        if not frames:
+            raise ValueError("empty video sequence")
+        seq = Sequence(path, len(frames))
+        seq._images = tuple((w, h, f) for f in frames)
+        seq.bounding_box = vec2(w, h)
+        seq.fps = fps
+        snd = _load_sound(str(raw), False)
+        snd.group = 2
+        snd.volume = 100
+        snd.nonpositionable = True
+        self.sounds[f"__video_{name}"] = snd
+        _voices.add(snd)
+        seq._video_sound = snd
+        self.sequences[name] = seq
+
     def update(self, dt):
+        self.begin_update()
         self.update_sounds(dt)
         if self._state is not None:
             current = self.states[self._state]
@@ -247,6 +386,7 @@ class AnimatedObject(GameObject):
             if current.sequence:
                 self.sequences[current.sequence].render(dt, self)
         self.update_children(dt)
+        self.end_update()
 
 
 class Sequence:
@@ -256,9 +396,12 @@ class Sequence:
         if not self.frames:
             raise ValueError("empty sequence")
         self._images = ()
+        self._frame_sounds = {}
+        self._video_sound = None
         self.position = vec2(0, 0)
         self.bounding_box = vec2(0, 0)
         self.opacity = 1.0
+        self.layer = 0
         self.horizontal_flip = self.vertical_flip = False
         self._quad = None
         self.frame = 0
@@ -274,29 +417,67 @@ class Sequence:
     def play(self):
         self.is_playing = True
         self.is_over = False
+        if self._video_sound is not None:
+            self._video_sound.play()
 
     def stop(self):
         self.is_playing = False
         self._phase = 0
+        if self._video_sound is not None:
+            self._video_sound.stop()
 
     def load_frames(self, directory):
-        images, total = [], 0
+        images, seen, total = [], {}, 0
+        first_bounds = None
         for index in self.frames:
-            if not isinstance(index, int) or index < 0:
+            if not isinstance(index, int) or isinstance(index, bool) or index < 0:
                 raise ValueError("expected nonnegative frame indices")
+            if index in seen:
+                images.append(seen[index])
+                continue
             path = directory / f"{index}.dds"
             if not path.is_file():
                 path = directory / f"{index}.png"
-            image = _texture(str(path))
-            total += len(image[2])
+            w, h, bw, bh, rgba = _texture(str(path))
+            total += len(rgba)
             if total > 64 << 20:
                 raise ValueError("sequence exceeds 64 MiB")
-            images.append(image)
+            item = (w, h, rgba)
+            seen[index] = item
+            images.append(item)
+            if first_bounds is None:
+                first_bounds = (bw, bh)
         self._images = tuple(images)
-        self.bounding_box = vec2(*images[0][:2])
+        if first_bounds is not None:
+            self.bounding_box = vec2(*first_bounds)
 
-    def _submit(self, image, owner):
+    def load_archive(self, rid):
+        dir_hash = _resolve_dir_hash(rid.path)
+        kind = int(rid.kind)
+        images, seen, total = [], {}, 0
+        first_bounds = None
+        for index in self.frames:
+            if not isinstance(index, int) or isinstance(index, bool) or index < 0:
+                raise ValueError("expected nonnegative frame indices")
+            if index in seen:
+                images.append(seen[index])
+                continue
+            w, h, bw, bh, rgba = _archive_texture(session, dir_hash, index, kind)
+            total += len(rgba)
+            if total > 64 << 20:
+                raise ValueError("sequence exceeds 64 MiB")
+            item = (w, h, rgba)
+            seen[index] = item
+            images.append(item)
+            if first_bounds is None:
+                first_bounds = (bw, bh)
+        self._images = tuple(images)
+        if first_bounds is not None:
+            self.bounding_box = vec2(*first_bounds)
+
+    def _submit(self, image, owner, position=None):
         w, h, rgba = image
+        base = self.position if position is None else position
         left, right = 0, self.bounding_box.x
         top, bottom = 0, self.bounding_box.y
         if self.horizontal_flip:
@@ -305,12 +486,12 @@ class Sequence:
             top, bottom = bottom, top
         points = []
         for x, y in ((left, top), (right, top), (right, bottom), (left, bottom)):
-            p = self.position + vec2(x, y)
+            p = base + vec2(x, y)
             if owner is not None:
                 p = owner._world(p)
             points.append((p.x, p.y))
         self._quad = points
-        session._draw(rgba, (w, h), points, self.opacity)
+        session._draw(rgba, (w, h), points, self.opacity, self.layer)
 
     def is_inside(self, point):
         if not self._quad:
@@ -325,6 +506,7 @@ class Sequence:
         return 0 <= u < 1 and 0 <= v < 1
 
     def render(self, dt, owner=None):
+        prev = self.frame
         if self.is_playing:
             self._phase += dt * self.fps
             steps = int(self._phase)
@@ -336,6 +518,13 @@ class Sequence:
             elif self.is_over:
                 self.frame = 0 if self.reversed else self.frame_count - 1
                 self.stop()
+            if self._video_sound is not None and self.is_playing:
+                self._video_sound.render()
+            if self.frame != prev and self.frame in self._frame_sounds:
+                snd = self._frame_sounds[self.frame]
+                if owner is not None:
+                    snd.position = owner.absolute_position
+                snd.play()
         if self._images:
             self._submit(self._images[self.frame], owner)
         return self.frames[self.frame]
@@ -792,20 +981,124 @@ class LayerImage(GameObject):
         self.sequence = None
 
     def load_image(self, path, compressed=True):
+        if _is_archive_id(path):
+            w, h, bw, bh, rgba = _archive_texture(
+                session, _resolve_dir_hash(path.path), None, int(path.kind)
+            )
+            self.sequence = Sequence(path, (rgba,))
+            self.sequence.bounding_box = vec2(bw, bh)
+            self.sequence._images = ((w, h, rgba),)
+            return
         if isinstance(path, ResourceId):
             path = path.path
         self.direct_load_image(path, compressed)
 
     def direct_load_image(self, path, compressed=True):
-        w, h, rgba = _texture(str(path))
+        w, h, bw, bh, rgba = _texture(str(path))
         self.sequence = Sequence(path, (rgba,))
-        self.sequence.bounding_box = vec2(w, h)
+        self.sequence.bounding_box = vec2(bw, bh)
         self.sequence._images = ((w, h, rgba),)
 
     def update(self, dt):
-        if self.sequence is not None:
-            return self.sequence.render(dt, self)
+        self.begin_update()
+        res = self.sequence.render(dt, self) if self.sequence is not None else None
+        self.update_children(dt)
+        self.update_sounds(dt)
+        self.end_update()
+        return res
 
     def _release(self):
         self.sequence = None
+        super()._release()
+
+
+class TextRenderObject(GameObject):
+    def __init__(self):
+        super().__init__()
+        self._sequence = None
+        self._glyphs = {}
+        self._widths = [0] * 256
+        self._text = ""
+        self._width = 0.0
+        self._center_align = False
+
+    @property
+    def sequence(self):
+        return self._sequence
+
+    def loadFont(self, directory_path, letter_metrics):
+        widths = [int(w) for w in letter_metrics]
+        if len(widths) > 256:
+            raise ValueError("expected at most 256 glyph metrics")
+        self._widths = widths + [0] * (256 - len(widths))
+        glyphs = {}
+        first_bounds = (0, 0)
+        if _is_archive_id(directory_path):
+            dir_hash = _resolve_dir_hash(directory_path.path)
+            kind = int(directory_path.kind)
+            for i in range(len(widths)):
+                try:
+                    w, h, bw, bh, rgba = _archive_texture(session, dir_hash, i, kind)
+                except OSError:
+                    continue
+                glyphs[i] = (w, h, rgba)
+                if not first_bounds[0]:
+                    first_bounds = (bw, bh)
+        else:
+            directory = _Path(directory_path.path if isinstance(directory_path, ResourceId) else directory_path)
+            for i in range(len(widths)):
+                p = directory / f"{i}.dds"
+                if not p.is_file():
+                    p = directory / f"{i}.png"
+                if not p.is_file():
+                    continue
+                w, h, bw, bh, rgba = _texture(str(p))
+                glyphs[i] = (w, h, rgba)
+                if not first_bounds[0]:
+                    first_bounds = (bw, bh)
+        if not glyphs:
+            raise ValueError("no font glyphs loaded")
+        self._glyphs = glyphs
+        seq = Sequence(directory_path, tuple(sorted(glyphs)))
+        seq.bounding_box = vec2(*first_bounds)
+        self._sequence = seq
+
+    def setText(self, text):
+        self._text = str(text)
+
+    def setTextWidth(self, width):
+        w = float(width)
+        if not _math.isfinite(w) or w < 0:
+            raise ValueError("invalid text width")
+        self._width = w
+
+    def enableCenterAlign(self):
+        self._center_align = True
+
+    def disableCenterAlign(self):
+        self._center_align = False
+
+    def update(self, dt):
+        self.begin_update()
+        if self._sequence is not None and self._text:
+            codes = [ord(ch) for ch in self._text if ord(ch) < 256]
+            align = 0.0
+            if self._center_align and codes:
+                total = sum(self._widths[c] for c in codes)
+                if self._width * 0.75 < total < self._width:
+                    align = (self._width - total) / len(codes)
+            x = self._sequence.position.x
+            y = self._sequence.position.y
+            for c in codes:
+                glyph = self._glyphs.get(c)
+                if glyph is not None:
+                    self._sequence._submit(glyph, self, vec2(x, y))
+                x += self._widths[c] + align
+        self.update_children(dt)
+        self.update_sounds(dt)
+        self.end_update()
+
+    def _release(self):
+        self._sequence = None
+        self._glyphs.clear()
         super()._release()

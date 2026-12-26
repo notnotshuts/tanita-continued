@@ -67,21 +67,106 @@ pub struct Sprite {
     pub size: [u16; 2],
     pub corners: [[f32; 2]; 4],
     pub opacity: f32,
+    pub layer: i32,
 }
 #[pyclass(module = "Tanita2")]
-#[derive(Default)]
 pub struct Session {
     pub game: Game,
     mixer: media::Mixer,
     pub sprites: Vec<Sprite>,
+    archive: Option<resources::Archive>,
+    cursor_visible: bool,
+    cursor_accel: f32,
+    screenshot_path: Option<String>,
     paused: bool,
     quit: bool,
+}
+impl Default for Session {
+    fn default() -> Self {
+        Self {
+            game: Game::default(),
+            mixer: media::Mixer::default(),
+            sprites: Vec::new(),
+            archive: None,
+            cursor_visible: true,
+            cursor_accel: 1.0,
+            screenshot_path: None,
+            paused: false,
+            quit: false,
+        }
+    }
+}
+impl Session {
+    pub(crate) fn load_archive(
+        &self,
+        directory: u32,
+        frame: Option<u32>,
+        kind: u32,
+    ) -> PyResult<Vec<u8>> {
+        let archive = self
+            .archive
+            .as_ref()
+            .ok_or_else(|| PyValueError::new_err("no archive mounted"))?;
+        let id = resources::Id {
+            directory,
+            frame,
+            kind,
+        };
+        match archive.load(id) {
+            Ok(bytes) => Ok(bytes),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound && kind == 4 => archive
+                .load(resources::Id { kind: 5, ..id })
+                .map_err(Into::into),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound && kind == 5 => archive
+                .load(resources::Id { kind: 6, ..id })
+                .map_err(Into::into),
+            Err(err) => Err(err.into()),
+        }
+    }
 }
 #[pymethods]
 impl Session {
     #[new]
     fn new() -> Self {
         Self::default()
+    }
+    fn mount_archive(&mut self, dir: &str) -> PyResult<()> {
+        self.archive = Some(resources::Archive::open(dir)?);
+        Ok(())
+    }
+    fn unmount_archive(&mut self) {
+        self.archive = None;
+    }
+    fn show_cursor(&mut self, show: bool) {
+        self.cursor_visible = show;
+    }
+    #[getter]
+    fn cursor_visible(&self) -> bool {
+        self.cursor_visible
+    }
+    fn set_cursor_acceleration(&mut self, value: f32) -> PyResult<()> {
+        if !value.is_finite() || value <= 0. {
+            return Err(PyValueError::new_err(
+                "cursor acceleration must be positive",
+            ));
+        }
+        self.cursor_accel = value;
+        Ok(())
+    }
+    #[getter]
+    fn cursor_acceleration(&self) -> f32 {
+        self.cursor_accel
+    }
+    fn save_screenshot(&mut self, path: &str) -> PyResult<()> {
+        if path.is_empty() || path.contains('\0') {
+            return Err(PyValueError::new_err("invalid screenshot path"));
+        }
+        self.screenshot_path = Some(path.to_owned());
+        Ok(())
+    }
+    #[getter]
+    fn screenshot_request(&self) -> Option<String> {
+        self.screenshot_path.clone()
     }
     #[getter]
     fn pending_sprites(&self) -> usize {
@@ -90,12 +175,14 @@ impl Session {
     fn begin_frame(&mut self) {
         self.sprites.clear()
     }
+    #[pyo3(signature=(pixels, size, corners, opacity, layer=0))]
     fn _draw(
         &mut self,
         pixels: &Bound<'_, pyo3::types::PyBytes>,
         size: [u16; 2],
         corners: [[f32; 2]; 4],
         opacity: f32,
+        layer: i32,
     ) -> PyResult<()> {
         let [w, h] = size;
         if !(1..=8192).contains(&w)
@@ -114,6 +201,7 @@ impl Session {
             size,
             corners,
             opacity: opacity.clamp(0., 1.),
+            layer,
         });
         Ok(())
     }
@@ -160,6 +248,10 @@ impl Session {
     }
 }
 #[pyfunction]
+fn _hash(path: &str) -> u32 {
+    resources::hash(path)
+}
+#[pyfunction]
 fn _inside(points: Vec<Vector>, p: Vector) -> bool {
     Region(points.iter().map(|v| vec2(v.x, v.y)).collect()).contains(vec2(p.x, p.y))
 }
@@ -171,15 +263,72 @@ fn _points(path: &str) -> PyResult<Vec<Vector>> {
         .collect())
 }
 #[pyfunction]
+#[pyo3(signature=(session, directory, frame, kind))]
+fn _archive_points(
+    session: &Session,
+    directory: u32,
+    frame: Option<u32>,
+    kind: u32,
+) -> PyResult<Vec<Vector>> {
+    Ok(
+        resources::points(&session.load_archive(directory, frame, kind)?)?
+            .into_iter()
+            .map(|[x, y]| Vector { x, y })
+            .collect(),
+    )
+}
+#[pyfunction]
 fn _texture<'py>(
     py: Python<'py>,
     path: &str,
-) -> PyResult<(u32, u32, Bound<'py, pyo3::types::PyBytes>)> {
-    let pixels = resources::texture(&resources::direct(path)?)?.pixels;
+) -> PyResult<(u32, u32, u32, u32, Bound<'py, pyo3::types::PyBytes>)> {
+    let tex = resources::texture(&resources::direct(path)?)?;
     Ok((
-        pixels.width(),
-        pixels.height(),
-        pyo3::types::PyBytes::new(py, &pixels),
+        tex.pixels.width(),
+        tex.pixels.height(),
+        tex.bounds[0],
+        tex.bounds[1],
+        pyo3::types::PyBytes::new(py, &tex.pixels),
+    ))
+}
+#[pyfunction]
+#[pyo3(signature=(session, directory, frame, kind))]
+fn _archive_texture<'py>(
+    py: Python<'py>,
+    session: &Session,
+    directory: u32,
+    frame: Option<u32>,
+    kind: u32,
+) -> PyResult<(u32, u32, u32, u32, Bound<'py, pyo3::types::PyBytes>)> {
+    let tex = resources::texture(&session.load_archive(directory, frame, kind)?)?;
+    Ok((
+        tex.pixels.width(),
+        tex.pixels.height(),
+        tex.bounds[0],
+        tex.bounds[1],
+        pyo3::types::PyBytes::new(py, &tex.pixels),
+    ))
+}
+#[pyfunction]
+fn _load_video<'py>(
+    py: Python<'py>,
+    path: &str,
+) -> PyResult<(u32, u32, usize, Vec<Bound<'py, pyo3::types::PyBytes>>)> {
+    let video = py.detach(|| media::Video::open(std::path::Path::new(path)))?;
+    let count = video.frames();
+    let mut frames = Vec::with_capacity(count);
+    for i in 0..count {
+        let samples = i.saturating_mul(media::RATE) / media::FPS;
+        frames.push(pyo3::types::PyBytes::new(
+            py,
+            video.at(media::Clock(samples)),
+        ));
+    }
+    Ok((
+        media::WIDTH as u32,
+        media::HEIGHT as u32,
+        media::FPS,
+        frames,
     ))
 }
 #[pymodule(name = "Tanita2")]
@@ -188,10 +337,15 @@ pub fn tanita2(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Session>()?;
     m.add_class::<sound::Sound>()?;
     m.add_function(wrap_pyfunction!(sound::_load_sound, m)?)?;
+    m.add_function(wrap_pyfunction!(sound::_load_archive_sound, m)?)?;
     m.add_function(wrap_pyfunction!(sound::_mix_audio, m)?)?;
+    m.add_function(wrap_pyfunction!(_hash, m)?)?;
     m.add_function(wrap_pyfunction!(_inside, m)?)?;
     m.add_function(wrap_pyfunction!(_points, m)?)?;
+    m.add_function(wrap_pyfunction!(_archive_points, m)?)?;
     m.add_function(wrap_pyfunction!(_texture, m)?)?;
+    m.add_function(wrap_pyfunction!(_archive_texture, m)?)?;
+    m.add_function(wrap_pyfunction!(_load_video, m)?)?;
     let code = std::ffi::CString::new(include_str!("../../../python/api.py")).unwrap();
     m.py().run(&code, Some(&m.dict()), None)
 }

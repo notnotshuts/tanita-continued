@@ -125,7 +125,7 @@ zone.load(t.ResourceId(str(root/"lens.rgn"), t.ResourceType.RESOURCE_TYPE_RGN))
 assert len(zone) == 4 and zone.is_point_inside(t.vec2(312, 410))
 layer = t.LayerImage()
 layer.load_image(str(root/"assets/coral.dds"))
-assert layer.sequence.bounding_box == t.vec2(4,4)
+assert layer.sequence.bounding_box == t.vec2(3,2)
 assert layer.update(0) == bytes([255,0,0,255])*16
 layer._release()
 assert layer.sequence is None
@@ -140,11 +140,11 @@ layer.direct_load_image(root/"assets/coral.dds")
 layer.position = t.vec2(5, 10)
 parent.update(0)
 assert t.session.pending_sprites == 1
-assert layer.sequence.is_inside(t.vec2(64,94))
+assert layer.sequence.is_inside(t.vec2(67,94))
 assert not layer.sequence.is_inside(t.vec2(50,94))
 layer.sequence.horizontal_flip = True
 parent.update(0)
-assert layer.sequence.is_inside(t.vec2(64,94))
+assert layer.sequence.is_inside(t.vec2(67,94))
 assert t.session.pending_sprites == 2
 t.session.begin_frame()
 assert t.session.pending_sprites == 0
@@ -313,3 +313,72 @@ assert len(pd) >= 2 and not any(
     diamond.is_point_inside(t.vec2(a.x + (b.x - a.x) * (k / 40), a.y + (b.y - a.y) * (k / 40)))
     for a, b in zip(pd, pd[1:]) for k in range(1, 40)
 )
+
+# T15: Archive ResourceId, deduplicated Sequence frames, Region.is_box_intersect, effects, cursor/screenshot, TextRenderObject
+pack_dir = Path(Core.__file__).resolve().parents[2] / "crates/resources/tests/data"
+t.mount_archive(str(pack_dir))
+az = t.Region()
+az.load(t.ResourceId("Forest", t.ResourceType.RESOURCE_TYPE_RGN))
+assert len(az) == 3 and az[2] == t.vec2(0, 3)
+az_num = t.Region()
+az_num.load(t.ResourceId(t._hash("Forest"), t.ResourceType.RESOURCE_TYPE_RGN))
+assert list(az_num) == list(az)
+t.unmount_archive()
+
+assert t.ResourceId(123, t.ResourceType.RESOURCE_TYPE_WAV).path == 123
+box_a = _rect_rgn(0, 0, 10, 10)
+box_b = _rect_rgn(5, 5, 15, 15)
+box_c = _rect_rgn(20, 20, 30, 30)
+assert box_a.is_box_intersect(box_b) and not box_a.is_box_intersect(box_c)
+assert not t.Region().is_box_intersect(box_a)
+
+eff = t.GameObject()
+eff.enable_effect = True
+eff.load_effect("glow.fx", "Bright")
+eff.set_effect_technique("Soft")
+eff.set_effect_float("gain", 0.5)
+eff.set_effect_int("mode", 2)
+eff.set_effect_vec2("dir", t.vec2(1, 0))
+eff.set_effect_vector("tint", (1, 0, 0, 1))
+eff.set_effect_matrix("m", (1, 0, 0, 1))
+assert eff.enable_effect and eff._effect_technique == "Soft" and eff._effect_params["mode"] == 2
+eff.begin_update()
+eff.end_update()
+
+node_parent = t.GameObject()
+node_parent.objects = t.objects_dict_with_nodes(node_parent)
+node_parent.objects["child"] = eff
+assert eff.parent is node_parent
+
+t.show_cursor(False)
+assert not t.session.cursor_visible
+t.show_cursor(True)
+t.setCursorAcceleration(1.5)
+assert abs(t.session.cursor_acceleration - 1.5) < 1e-6
+t.save_screenshot("shot.png")
+assert t.session.screenshot_request == "shot.png"
+
+dup_anim = t.AnimatedObject()
+dup_anim.add_sound_sequence("s", root / "lens", [0, 0, 1, 1], {1: root / "switch.wav"})
+assert dup_anim.sequences["s"]._images[0][2] is dup_anim.sequences["s"]._images[1][2]
+assert 1 in dup_anim.sequences["s"]._frame_sounds
+
+t.session.begin_frame()
+txt = t.TextRenderObject()
+metrics = [0] * 256
+metrics[ord("A")] = 10
+metrics[ord("B")] = 12
+with TemporaryDirectory() as fd:
+    fdir = Path(fd)
+    raw = (root / "assets/coral.dds").read_bytes()
+    (fdir / f"{ord('A')}.dds").write_bytes(raw)
+    (fdir / f"{ord('B')}.dds").write_bytes(raw)
+    txt.loadFont(fdir, metrics)
+    txt.setText("AB")
+    txt.setTextWidth(24)
+    txt.enableCenterAlign()
+    txt.update(0)
+    assert txt.sequence is not None and t.session.pending_sprites == 2
+    txt.disableCenterAlign()
+    txt._release()
+    assert txt.sequence is None
