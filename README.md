@@ -1,0 +1,14 @@
+# Tanita Continued · tanita2-rs
+
+Независимая реализация интерфейсов Tanita2 на Rust. В репозитории нет данных игр. [Статус](docs/ROADMAP.md) · [Исследование](docs/RESEARCH.md) · [Совместимость](docs/COMPATIBILITY.md)
+
+Для сборки нужен стабильный Rust с Cargo (edition 2024).
+
+```sh
+cargo run --locked -p tanita -- example.toml
+cargo test --locked --workspace
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+```
+
+Команда tanita выполняет заданное число шагов симуляции без окна и ожидания реального времени. Файл TOML необязателен. По умолчанию tick_hz=60 и ticks=60. Уровень журнала задаёт RUST_LOG.
