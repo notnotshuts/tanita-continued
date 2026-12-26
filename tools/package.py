@@ -1,4 +1,5 @@
 """Build a local binary-only test bundle. Run from the workspace root."""
+import argparse
 import hashlib
 import json
 from pathlib import Path
@@ -6,18 +7,24 @@ import subprocess
 import sys
 import zipfile
 
-out = Path("target/release")
+parser = argparse.ArgumentParser()
+parser.add_argument("--target", default=None, help="Rust target triple for cross-packaged builds")
+args = parser.parse_args()
+
+is_win = (args.target and "windows" in args.target) or (not args.target and sys.platform == "win32")
+label = "win64" if (args.target and "windows" in args.target) else (args.target or sys.platform)
+out = Path("target") / args.target / "release" if args.target else Path("target/release")
 packages = json.loads(subprocess.check_output(
     ["cargo", "metadata", "--locked", "--format-version", "1", "--all-features"]
 ))["packages"]
 deps = sorted((p for p in packages if p["source"]), key=lambda p: (p["name"], p["version"]))
-archive = out / f"tanita2-rs-{sys.platform}.zip"
+archive = out / f"tanita2-rs-{label}.zip"
 notices = []
 missing = []
 extra = json.loads(Path("docs/notices/sources.json").read_text())
 with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED, strict_timestamps=False) as z:
-    for name in ["tanita", "studio", "beacon"]:
-        binary = out / (name + (".exe" if sys.platform == "win32" else ""))
+    for name in ["tanita", "studio", "beacon", "tanita-inspect"]:
+        binary = out / (name + (".exe" if is_win else ""))
         z.write(binary, binary.name)
     for name in ["LICENSE", "docs/LICENSE.upstream", "docs/STUDIO.md", "docs/RUN.md",
                  "demo/lens.rgn", "demo/signal.ogv", "demo/switch.wav",

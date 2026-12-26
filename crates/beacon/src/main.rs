@@ -9,10 +9,23 @@ struct Quest {
     world: Py<script::Session>,
 }
 impl Quest {
-    fn new(clip: Option<&std::path::Path>) -> PyResult<Self> {
+    fn new(
+        clip: Option<&std::path::Path>,
+        archive_dir: Option<&std::path::Path>,
+        script_path: Option<&std::path::Path>,
+    ) -> PyResult<Self> {
         Python::attach(|py| {
-            script::install(py)?;
-            let code = std::ffi::CString::new(include_str!("../../../demo/quest.py")).unwrap();
+            let t2 = script::install(py)?;
+            if let Some(dir) = archive_dir {
+                t2.call_method1("mount_archive", (dir.to_string_lossy().into_owned(),))?;
+            }
+            let src = if let Some(path) = script_path {
+                std::fs::read_to_string(path)?
+            } else {
+                include_str!("../../../demo/quest.py").to_owned()
+            };
+            let code = std::ffi::CString::new(src)
+                .map_err(|_| pyo3::exceptions::PyValueError::new_err("NUL byte in script"))?;
             let m = PyModule::from_code(py, &code, c"quest.py", c"quest")?;
             let instance = m.getattr("Quest")?.call1((clip,))?;
             Ok(Self {
@@ -94,6 +107,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .filter(|p| p.is_dir())
         })
         .unwrap_or_else(|| PathBuf::from("demo"));
+    let archive_dir = std::env::var_os("TANITA_DATA")
+        .map(PathBuf::from)
+        .filter(|p| p.join("Resource.toc").is_file())
+        .or_else(|| {
+            let p = std::env::current_exe().ok()?.parent()?.join("Data");
+            p.join("Resource.toc").is_file().then_some(p)
+        })
+        .or_else(|| {
+            let p = PathBuf::from("Data");
+            p.join("Resource.toc").is_file().then_some(p)
+        });
+    let script_path = std::env::var_os("TANITA_SCRIPT")
+        .map(PathBuf::from)
+        .filter(|p| p.is_file());
     let area = game::Region(
         resources::points(&resources::direct(root.join("lens.rgn"))?)?
             .into_iter()
@@ -112,7 +139,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     nodes.push(hud);
     let mut camera = Vec2::ZERO;
     let mut last_frame = None;
-    let mut quest = Quest::new(Some(&effect))?;
+    let mut quest = Quest::new(
+        Some(&effect),
+        archive_dir.as_deref(),
+        script_path.as_deref(),
+    )?;
     let mut sprites = SpriteBatch::default();
     let mut ticks = 0;
     let mut start = None;
@@ -122,7 +153,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         if is_key_pressed(KeyCode::R) {
             sprites = SpriteBatch::default();
-            quest = Quest::new(Some(&effect))?;
+            quest = Quest::new(
+                Some(&effect),
+                archive_dir.as_deref(),
+                script_path.as_deref(),
+            )?;
             ticks = 0;
             start = None;
             camera = Vec2::ZERO;
@@ -261,7 +296,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[test]
 fn compare_script_with_rust() -> PyResult<()> {
-    let quest = Quest::new(None)?;
+    let quest = Quest::new(None, None, None)?;
     let mut native = game::Game::default();
     for i in 0..50 {
         let click = match i {

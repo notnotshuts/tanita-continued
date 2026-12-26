@@ -8,19 +8,19 @@ fn main() -> ExitCode {
     while let Some(arg) = args.next() {
         if arg == "--sample" {
             let Some(v) = args.next().and_then(|s| s.parse::<usize>().ok()) else {
-                eprintln!("usage: inspect <Data_dir> [--sample N]");
+                eprintln!("usage: tanita-inspect <Data_dir> [--sample N]");
                 return ExitCode::FAILURE;
             };
             sample = Some(v.max(1));
         } else if dir.is_none() {
             dir = Some(arg);
         } else {
-            eprintln!("usage: inspect <Data_dir> [--sample N]");
+            eprintln!("usage: tanita-inspect <Data_dir> [--sample N]");
             return ExitCode::FAILURE;
         }
     }
     let Some(dir) = dir else {
-        eprintln!("usage: inspect <Data_dir> [--sample N]");
+        eprintln!("usage: tanita-inspect <Data_dir> [--sample N]");
         return ExitCode::FAILURE;
     };
     let archive = match Archive::open(&dir) {

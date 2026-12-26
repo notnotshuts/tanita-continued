@@ -51,3 +51,6 @@ LayerImage и AnimatedObject передают кадры через Sequence.ren
 
 ## T17 · Сборка и проверка
 `mutation_fuzz` запускает `Entry::decode` на каждой 10-й итерации (1.5 с). Release-архив `tanita2-rs-linux.zip` проверен по SHA-256 и после распаковки (`tanita`, `beacon --replay`, `studio`).
+
+## T18 · StreamVideo, `tanita-inspect`, подключение `Data/` и Windows `.exe`
+`media::StreamVideo` читает по одному кадру 320×180 RGBA из FFmpeg (`OggS`/`xOggS`). `tanita-inspect` переведён в бинарник `crates/resources/src/bin/tanita-inspect.rs`. Studio подгружает до 64 DDS-текстур из `Data/Resource.toc` (`TANITA_DATA`), Beacon монтирует `Data/` и принимает внешний скрипт `TANITA_SCRIPT`. `tools/package.py --target x86_64-pc-windows-gnu` упаковывает `tanita2-rs-win64.zip`.

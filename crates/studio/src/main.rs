@@ -99,37 +99,81 @@ impl Studio {
     }
     fn assets(&mut self, ctx: &Context) {
         self.textures.clear();
+        let mut used = 0usize;
         let folder = self.file.parent().unwrap_or(Path::new(".")).join("assets");
-        let Ok(dir) = std::fs::read_dir(folder) else {
-            return;
-        };
-        let mut used = 0;
-        for f in dir.flatten().take(256) {
-            let path = f.path();
-            if !matches!(
-                path.extension().and_then(|v| v.to_str()),
-                Some("png" | "dds")
-            ) {
-                continue;
+        if let Ok(dir) = std::fs::read_dir(folder) {
+            for f in dir.flatten().take(256) {
+                let path = f.path();
+                if !matches!(
+                    path.extension().and_then(|v| v.to_str()),
+                    Some("png" | "dds")
+                ) {
+                    continue;
+                }
+                let Ok(t) = resources::direct(&path).and_then(|v| resources::texture(&v)) else {
+                    self.status = format!("Ошибка чтения {}", path.display());
+                    continue;
+                };
+                used += t.pixels.len();
+                if used > resources::MAX_BYTES {
+                    self.status = "Лимит текстур 64 МиБ".into();
+                    break;
+                }
+                let name = f.file_name().to_string_lossy().to_string();
+                let image = ColorImage::from_rgba_unmultiplied(
+                    [t.pixels.width() as usize, t.pixels.height() as usize],
+                    &t.pixels,
+                );
+                self.textures.push((
+                    name.clone(),
+                    ctx.load_texture(name, image, TextureOptions::LINEAR),
+                ));
             }
-            let Ok(t) = resources::direct(&path).and_then(|v| resources::texture(&v)) else {
-                self.status = format!("Ошибка чтения {}", path.display());
-                continue;
-            };
-            used += t.pixels.len();
-            if used > resources::MAX_BYTES {
-                self.status = "Лимит текстур 64 МиБ".into();
-                break;
+        }
+        let data_dir = std::env::var_os("TANITA_DATA")
+            .map(PathBuf::from)
+            .filter(|p| p.join("Resource.toc").is_file())
+            .or_else(|| {
+                let p = self.file.parent().unwrap_or(Path::new(".")).join("Data");
+                p.join("Resource.toc").is_file().then_some(p)
+            })
+            .or_else(|| {
+                let p = std::env::current_exe().ok()?.parent()?.join("Data");
+                p.join("Resource.toc").is_file().then_some(p)
+            });
+        if let Some(dir) = data_dir
+            && let Ok(archive) = resources::Archive::open(&dir)
+        {
+            let mut entries: Vec<_> = archive
+                .index()
+                .entries()
+                .filter(|e| e.id.kind == 1)
+                .cloned()
+                .collect();
+            entries.sort_by_key(|e| (e.pack, e.offset));
+            for entry in entries.into_iter().take(64) {
+                let Ok(t) = archive
+                    .load(entry.id)
+                    .and_then(|bytes| resources::texture(&bytes))
+                else {
+                    continue;
+                };
+                if used + t.pixels.len() > resources::MAX_BYTES {
+                    self.status = "Лимит текстур 64 МиБ".into();
+                    break;
+                }
+                used += t.pixels.len();
+                let frame = entry.id.frame.map(|v| v.to_string()).unwrap_or_default();
+                let name = format!("pak/{:x}/{frame}.dds", entry.id.directory);
+                let image = ColorImage::from_rgba_unmultiplied(
+                    [t.pixels.width() as usize, t.pixels.height() as usize],
+                    &t.pixels,
+                );
+                self.textures.push((
+                    name.clone(),
+                    ctx.load_texture(name, image, TextureOptions::LINEAR),
+                ));
             }
-            let name = f.file_name().to_string_lossy().to_string();
-            let image = ColorImage::from_rgba_unmultiplied(
-                [t.pixels.width() as usize, t.pixels.height() as usize],
-                &t.pixels,
-            );
-            self.textures.push((
-                name.clone(),
-                ctx.load_texture(name, image, TextureOptions::LINEAR),
-            ));
         }
         self.textures.sort_by(|a, b| a.0.cmp(&b.0));
     }

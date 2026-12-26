@@ -278,8 +278,10 @@ pub enum Bus {
     Video,
 }
 mod stream;
+mod video;
 mod voice;
 pub use stream::StreamVoice;
+pub use video::StreamVideo;
 pub use voice::Voice;
 struct Channel {
     voice: Voice,

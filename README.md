@@ -35,4 +35,4 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 
 Проверка аудио из Python после подключения Tanita2 на Linux — `PYTHONPATH=target/debug python3 python/test_sound.py`. Требуется FFmpeg. Пример управления голосом находится в [SDK](docs/SDK.md).
 
-В сборке T17 анимацией линзы и звуковыми эффектами Beacon управляет Python через общий `scene::SpriteBatch`. Поддерживаются архивы `TOC`/`PAK` (LZMA1 и `rlelib` RLE), упакованные `WAV`, `xOggS`, потоковое аудио `StreamVoice`, `TextRenderObject` и модули `Core`. Для контрольного снимка линзы задайте `TANITA_LENS_CAPTURE=frame.png` при запуске Beacon с `--replay`. Точка продолжения разработки — [HANDOFF](docs/HANDOFF.md).
+В сборке T18 добавлены потоковое видео `StreamVideo`, утилита `tanita-inspect`, подключение `Data/` и `TANITA_SCRIPT` в Studio/Beacon, а также кросс-собранные Windows x86_64 `.exe` (`target/x86_64-pc-windows-gnu/release/tanita2-rs-win64.zip`). Подключение ассетов описано в [RUN](docs/RUN.md), состояние проекта — в [HANDOFF](docs/HANDOFF.md).
