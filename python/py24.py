@@ -1,0 +1,1075 @@
+"""Clean-room Python 2.4 .pyc marshal loader, bytecode VM, and Scripts*.pak booter."""
+import builtins as _builtins
+import importlib.abc as _abc
+import importlib.util as _util
+import math as _math
+import operator as _op
+from pathlib import Path as _Path
+import pickle as _pickle
+import struct as _struct
+import sys as _sys
+import types as _types
+import weakref as _weakref
+import zipfile as _zipfile
+
+_UNSET = object()
+_CO_VARARGS = 0x04
+_CO_VARKEYWORDS = 0x08
+_CO_GENERATOR = 0x20
+
+
+def loads_marshal_24(data, encoding="cp1251"):
+    """Parse Python 2.4 marshaled object stream."""
+    pos = 0
+    n_data = len(data)
+    interned = []
+
+    def read(n):
+        nonlocal pos
+        if pos + n > n_data:
+            raise ValueError("truncated marshal stream")
+        s = data[pos : pos + n]
+        pos += n
+        return s
+
+    def u8():
+        return read(1)[0]
+
+    def i32():
+        return _struct.unpack("<i", read(4))[0]
+
+    def u32():
+        return _struct.unpack("<I", read(4))[0]
+
+    def r_obj():
+        t = chr(u8())
+        if t in ("0", "N"):
+            return None
+        if t == "F":
+            return False
+        if t == "T":
+            return True
+        if t == "S":
+            return StopIteration
+        if t == ".":
+            return Ellipsis
+        if t == "i":
+            return i32()
+        if t == "I":
+            return _struct.unpack("<q", read(8))[0]
+        if t == "f":
+            return float(read(u8()).decode("ascii"))
+        if t == "g":
+            return _struct.unpack("<d", read(8))[0]
+        if t == "x":
+            r = float(read(u8()).decode("ascii"))
+            im = float(read(u8()).decode("ascii"))
+            return complex(r, im)
+        if t == "y":
+            return complex(*_struct.unpack("<dd", read(16)))
+        if t == "l":
+            count = i32()
+            neg = count < 0
+            count = abs(count)
+            val = 0
+            for k in range(count):
+                val |= _struct.unpack("<H", read(2))[0] << (15 * k)
+            return -val if neg else val
+        if t == "s":
+            return read(u32()).decode(encoding, "replace")
+        if t == "t":
+            s = read(u32()).decode(encoding, "replace")
+            interned.append(s)
+            return s
+        if t == "R":
+            return interned[u32()]
+        if t == "u":
+            return read(u32()).decode("utf-8", "replace")
+        if t == "(":
+            return tuple(r_obj() for _ in range(u32()))
+        if t == "[":
+            return [r_obj() for _ in range(u32())]
+        if t == "{":
+            d = {}
+            while pos < n_data and data[pos : pos + 1] != b"0":
+                k = r_obj()
+                v = r_obj()
+                d[k] = v
+            if pos < n_data:
+                read(1)
+            return d
+        if t == "c":
+            argcount = i32()
+            nlocals = i32()
+            stacksize = i32()
+            flags = i32()
+            code = r_raw()
+            consts = r_obj()
+            names = r_obj()
+            varnames = r_obj()
+            freevars = r_obj()
+            cellvars = r_obj()
+            filename = r_obj()
+            name = r_obj()
+            firstlineno = i32()
+            lnotab = r_raw()
+            return Py24Code(
+                argcount, nlocals, stacksize, flags, code, consts, names,
+                varnames, freevars, cellvars, filename, name, firstlineno, lnotab,
+            )
+        raise ValueError(f"unsupported Python 2.4 marshal tag: {t!r}")
+
+    def r_raw():
+        t = chr(u8())
+        if t == "s":
+            return read(u32())
+        if t == "t":
+            b = read(u32())
+            interned.append(b.decode(encoding, "replace"))
+            return b
+        raise ValueError(f"expected raw string tag, got {t!r}")
+
+    return r_obj()
+
+
+class _Cell:
+    __slots__ = ("value",)
+
+    def __init__(self, value=_UNSET):
+        self.value = value
+
+
+class Py24Code:
+    __slots__ = (
+        "co_argcount", "co_nlocals", "co_stacksize", "co_flags", "co_code",
+        "co_consts", "co_names", "co_varnames", "co_freevars", "co_cellvars",
+        "co_filename", "co_name", "co_firstlineno", "co_lnotab",
+    )
+
+    def __init__(
+        self, argcount, nlocals, stacksize, flags, code, consts, names,
+        varnames, freevars, cellvars, filename, name, firstlineno, lnotab,
+    ):
+        self.co_argcount = argcount
+        self.co_nlocals = nlocals
+        self.co_stacksize = stacksize
+        self.co_flags = flags
+        self.co_code = code
+        self.co_consts = consts
+        self.co_names = names
+        self.co_varnames = varnames
+        self.co_freevars = freevars
+        self.co_cellvars = cellvars
+        self.co_filename = filename
+        self.co_name = name
+        self.co_firstlineno = firstlineno
+        self.co_lnotab = lnotab
+
+
+def _py2_ord(c):
+    if isinstance(c, str) and len(c) == 1:
+        code = ord(c)
+        if code < 128:
+            return code
+        try:
+            return c.encode("cp1251")[0]
+        except UnicodeEncodeError:
+            return code
+    return ord(c)
+
+
+def _py2_chr(n):
+    if 0 <= n < 128:
+        return chr(n)
+    return bytes([n]).decode("cp1251", "replace")
+
+
+_FRAME_STACK = []
+
+
+def _py2_eval(expr, glb=None, loc=None):
+    if glb is None and _FRAME_STACK:
+        f_glb, f_loc = _FRAME_STACK[-1]
+        glb = f_glb
+        if loc is None:
+            loc = f_loc()
+    if glb is None:
+        return eval(expr)
+    if loc is None:
+        return eval(expr, glb)
+    return eval(expr, glb, loc)
+
+
+def _py2_globals():
+    if _FRAME_STACK:
+        return _FRAME_STACK[-1][0]
+    return globals()
+
+
+def _py2_locals():
+    if _FRAME_STACK:
+        return _FRAME_STACK[-1][1]()
+    return locals()
+
+
+_PY2_BUILTINS = {
+    "ord": _py2_ord,
+    "chr": _py2_chr,
+    "eval": _py2_eval,
+    "globals": _py2_globals,
+    "locals": _py2_locals,
+    "xrange": range,
+    "unicode": str,
+    "basestring": str,
+    "long": int,
+    "file": open,
+    "cmp": lambda a, b: (a > b) - (a < b),
+}
+
+
+def _py2_div(a, b):
+    if isinstance(a, int) and not isinstance(a, bool) and isinstance(b, int) and not isinstance(b, bool):
+        return a // b
+    return a / b
+
+
+def _py2_cmp_key(x):
+    if x is None:
+        return (0, "", 0)
+    t = type(x)
+    if t in (int, float, bool):
+        return (1, "num", x)
+    return (2, t.__name__, id(t))
+
+
+def _py2_compare(op_id, a, b):
+    if op_id == 6:
+        return a in b
+    if op_id == 7:
+        return a not in b
+    if op_id == 8:
+        return a is b
+    if op_id == 9:
+        return a is not b
+    if op_id == 10:
+        if isinstance(b, tuple):
+            return any(_py2_compare(10, a, item) for item in b)
+        if isinstance(b, type) and issubclass(b, BaseException):
+            return isinstance(a, b) or (isinstance(a, type) and issubclass(a, b))
+        return a == b
+    if op_id == 2:
+        return a == b
+    if op_id == 3:
+        return a != b
+    try:
+        if op_id == 0:
+            return a < b
+        if op_id == 1:
+            return a <= b
+        if op_id == 4:
+            return a > b
+        if op_id == 5:
+            return a >= b
+    except TypeError:
+        ka, kb = _py2_cmp_key(a), _py2_cmp_key(b)
+        if op_id == 0:
+            return ka < kb
+        if op_id == 1:
+            return ka <= kb
+        if op_id == 4:
+            return ka > kb
+        if op_id == 5:
+            return ka >= kb
+    raise ValueError(f"unknown compare op {op_id}")
+
+
+def _py2_slice(obj, start, stop):
+    return obj[start:stop]
+
+
+def _py2_store_slice(obj, start, stop, val):
+    obj[start:stop] = val
+
+
+def _py2_del_slice(obj, start, stop):
+    del obj[start:stop]
+
+
+def _py2_cmp_vals(a, b):
+    try:
+        if a == b:
+            return 0
+        return -1 if a < b else 1
+    except TypeError:
+        ka, kb = _py2_cmp_key(a), _py2_cmp_key(b)
+        return (ka > kb) - (ka < kb)
+
+
+def _py2_list_sort(lst):
+    import functools as _ft
+
+    def sort(cmp=None, key=None, reverse=False):
+        if cmp is not None:
+            lst.sort(key=_ft.cmp_to_key(cmp), reverse=reverse)
+            return
+        try:
+            lst.sort(key=key, reverse=reverse)
+        except TypeError:
+            if key is None:
+                lst.sort(key=_ft.cmp_to_key(_py2_cmp_vals), reverse=reverse)
+            else:
+                lst.sort(key=lambda x: _ft.cmp_to_key(_py2_cmp_vals)(key(x)), reverse=reverse)
+
+    return sort
+
+
+def _py2_dict_attr(d, name):
+    if name == "has_key":
+        return lambda k: k in d
+    if name == "iterkeys":
+        return lambda: iter(d.keys())
+    if name == "iteritems":
+        return lambda: iter(d.items())
+    if name == "itervalues":
+        return lambda: iter(d.values())
+    return None
+
+
+def _py2_import(name, globals_ns, locals_ns, fromlist):
+    pkg = globals_ns.get("__package__")
+    mod_name = globals_ns.get("__name__", "")
+    if not pkg and mod_name:
+        if "__path__" in globals_ns:
+            pkg = mod_name
+        elif "." in mod_name:
+            pkg = mod_name.rsplit(".", 1)[0]
+    if pkg:
+        candidate = f"{pkg}.{name}"
+        try:
+            __import__(candidate, globals_ns, locals_ns, fromlist or (), 0)
+            if not fromlist and "." in name:
+                return _sys.modules[f"{pkg}.{name.split('.', 1)[0]}"]
+            return _sys.modules[candidate]
+        except ImportError as exc:
+            if candidate not in _sys.modules:
+                pass
+    mod = __import__(name, globals_ns, locals_ns, fromlist or (), 0)
+    if fromlist and "." in name:
+        return _sys.modules[name]
+    return mod
+
+
+def _py2_build_class(name, bases, namespace):
+    bases = tuple(bases)
+    if not bases:
+        bases = (object,)
+    return type(name, bases, dict(namespace))
+
+
+_UNARY = {
+    10: _op.pos,
+    11: _op.neg,
+    12: _op.not_,
+    13: repr,
+    15: _op.invert,
+}
+_BINARY = {
+    19: _op.pow,
+    20: _op.mul,
+    21: _py2_div,
+    22: _op.mod,
+    23: _op.add,
+    24: _op.sub,
+    25: _op.getitem,
+    26: _op.floordiv,
+    27: _op.truediv,
+    62: _op.lshift,
+    63: _op.rshift,
+    64: _op.and_,
+    65: _op.xor,
+    66: _op.or_,
+}
+_INPLACE = {
+    28: _op.ifloordiv,
+    29: _op.itruediv,
+    55: _op.iadd,
+    56: _op.isub,
+    57: _op.imul,
+    58: _py2_div,
+    59: _op.imod,
+    67: _op.ipow,
+    75: _op.ilshift,
+    76: _op.irshift,
+    77: _op.iand,
+    78: _op.ixor,
+    79: _op.ior,
+}
+
+
+def _exec_code(code, globals_ns, locals_ns, fast_locals=None, cells=None, is_gen=False):
+    bc = code.co_code
+    consts = code.co_consts
+    names = code.co_names
+    varnames = code.co_varnames
+    cell_names = code.co_cellvars + code.co_freevars
+    n_data = len(bc)
+    ip = 0
+    stack = []
+    blocks = []
+    exc_info = (None, None, None)
+
+    if fast_locals is None:
+        fast_locals = [_UNSET] * len(varnames)
+    if cells is None:
+        cells = [_Cell() for _ in cell_names]
+
+    def _get_locals():
+        if not varnames:
+            return locals_ns
+        d = dict(locals_ns)
+        for i, nm in enumerate(varnames):
+            v = fast_locals[i]
+            if v is not _UNSET:
+                d[nm] = v
+        return d
+
+    frame_entry = (globals_ns, _get_locals)
+
+    def run():
+        _FRAME_STACK.append(frame_entry)
+        try:
+            return (yield from _run_inner())
+        finally:
+            if _FRAME_STACK and _FRAME_STACK[-1] is frame_entry:
+                _FRAME_STACK.pop()
+
+    def _run_inner():
+        nonlocal ip, exc_info
+        while ip < n_data:
+            try:
+                op = bc[ip]
+                ip += 1
+                arg = 0
+                if op >= 90:
+                    arg = bc[ip] | (bc[ip + 1] << 8)
+                    ip += 2
+                    if op == 143:  # EXTENDED_ARG
+                        op = bc[ip]
+                        ip += 1
+                        arg = (arg << 16) | bc[ip] | (bc[ip + 1] << 8)
+                        ip += 2
+
+                if op == 9:  # NOP
+                    continue
+                if op == 1:  # POP_TOP
+                    stack.pop()
+                elif op == 2:  # ROT_TWO
+                    stack[-1], stack[-2] = stack[-2], stack[-1]
+                elif op == 3:  # ROT_THREE
+                    stack[-1], stack[-2], stack[-3] = stack[-2], stack[-3], stack[-1]
+                elif op == 4:  # DUP_TOP
+                    stack.append(stack[-1])
+                elif op == 5:  # ROT_FOUR
+                    stack[-1], stack[-2], stack[-3], stack[-4] = (
+                        stack[-2], stack[-3], stack[-4], stack[-1]
+                    )
+                elif op == 99:  # DUP_TOPX
+                    stack.extend(stack[-arg:])
+                elif op in _UNARY:
+                    stack[-1] = _UNARY[op](stack[-1])
+                elif op in _BINARY:
+                    b = stack.pop()
+                    stack[-1] = _BINARY[op](stack[-1], b)
+                elif op in _INPLACE:
+                    b = stack.pop()
+                    stack[-1] = _INPLACE[op](stack[-1], b)
+                elif op == 18:  # LIST_APPEND (Py2.4 pops val and list)
+                    val = stack.pop()
+                    lst = stack.pop()
+                    lst.append(val)
+                elif 30 <= op <= 33:  # SLICE+0..3
+                    off = op - 30
+                    stop = stack.pop() if (off & 2) else None
+                    start = stack.pop() if (off & 1) else None
+                    stack[-1] = _py2_slice(stack[-1], start, stop)
+                elif 40 <= op <= 43:  # STORE_SLICE+0..3
+                    off = op - 40
+                    stop = stack.pop() if (off & 2) else None
+                    start = stack.pop() if (off & 1) else None
+                    obj = stack.pop()
+                    val = stack.pop()
+                    _py2_store_slice(obj, start, stop, val)
+                elif 50 <= op <= 53:  # DELETE_SLICE+0..3
+                    off = op - 50
+                    stop = stack.pop() if (off & 2) else None
+                    start = stack.pop() if (off & 1) else None
+                    obj = stack.pop()
+                    _py2_del_slice(obj, start, stop)
+                elif op == 60:  # STORE_SUBSCR
+                    key = stack.pop()
+                    obj = stack.pop()
+                    obj[key] = stack.pop()
+                elif op == 61:  # DELETE_SUBSCR
+                    key = stack.pop()
+                    obj = stack.pop()
+                    del obj[key]
+                elif op == 68:  # GET_ITER
+                    stack[-1] = iter(stack[-1])
+                elif op == 71:  # PRINT_ITEM
+                    print(stack.pop(), end=" ", file=_sys.stdout)
+                elif op == 72:  # PRINT_NEWLINE
+                    print(file=_sys.stdout)
+                elif op == 80:  # BREAK_LOOP
+                    while blocks:
+                        kind, target, height = blocks.pop()
+                        del stack[height:]
+                        if kind == 120:
+                            ip = target
+                            break
+                elif op == 82:  # LOAD_LOCALS
+                    stack.append(locals_ns)
+                elif op == 83:  # RETURN_VALUE
+                    val = stack.pop()
+                    if is_gen:
+                        return
+                    return val
+                elif op == 84:  # IMPORT_STAR
+                    mod = stack.pop()
+                    public = getattr(mod, "__all__", None)
+                    if public is None:
+                        public = [k for k in dir(mod) if not k.startswith("_")]
+                    for k in public:
+                        locals_ns[k] = getattr(mod, k)
+                elif op == 85:  # EXEC_STMT
+                    loc = stack.pop()
+                    glb = stack.pop()
+                    stmt = stack.pop()
+                    if glb is None:
+                        glb = globals_ns
+                        if loc is None:
+                            loc = locals_ns
+                    elif loc is None:
+                        loc = glb
+                    if isinstance(stmt, Py24Code):
+                        _exec_code(stmt, glb, loc)
+                    else:
+                        exec(stmt, glb, loc)
+                elif op == 86:  # YIELD_VALUE
+                    val = stack.pop()
+                    if _FRAME_STACK and _FRAME_STACK[-1] is frame_entry:
+                        _FRAME_STACK.pop()
+                    yield val
+                    _FRAME_STACK.append(frame_entry)
+                elif op == 87:  # POP_BLOCK
+                    blocks.pop()
+                elif op == 88:  # END_FINALLY
+                    top = stack.pop()
+                    if top is None:
+                        continue
+                    if isinstance(top, tuple) and len(top) == 2 and top[0] == "__RETURN__":
+                        return top[1]
+                    if isinstance(top, tuple) and len(top) == 2 and top[0] == "__CONTINUE__":
+                        ip = top[1]
+                        continue
+                    if isinstance(top, type) and issubclass(top, BaseException):
+                        val = stack.pop()
+                        tb = stack.pop()
+                        raise val.with_traceback(tb) if isinstance(val, BaseException) else top(val)
+                    if isinstance(top, BaseException):
+                        stack.pop()
+                        stack.pop()
+                        raise top
+                elif op == 89:  # BUILD_CLASS
+                    ns = stack.pop()
+                    bases = stack.pop()
+                    cls_name = stack.pop()
+                    stack.append(_py2_build_class(cls_name, bases, ns))
+                elif op == 90:  # STORE_NAME
+                    locals_ns[names[arg]] = stack.pop()
+                elif op == 91:  # DELETE_NAME
+                    locals_ns.pop(names[arg], None)
+                elif op == 92:  # UNPACK_SEQUENCE
+                    items = list(stack.pop())
+                    if len(items) != arg:
+                        raise ValueError(f"expected {arg} values to unpack, got {len(items)}")
+                    stack.extend(reversed(items))
+                elif op == 93:  # FOR_ITER
+                    try:
+                        stack.append(next(stack[-1]))
+                    except StopIteration:
+                        stack.pop()
+                        ip += arg
+                elif op == 95:  # STORE_ATTR
+                    obj = stack.pop()
+                    setattr(obj, names[arg], stack.pop())
+                elif op == 96:  # DELETE_ATTR
+                    delattr(stack.pop(), names[arg])
+                elif op == 97:  # STORE_GLOBAL
+                    globals_ns[names[arg]] = stack.pop()
+                elif op == 98:  # DELETE_GLOBAL
+                    globals_ns.pop(names[arg], None)
+                elif op == 100:  # LOAD_CONST
+                    stack.append(consts[arg])
+                elif op == 101:  # LOAD_NAME
+                    nm = names[arg]
+                    if nm in locals_ns:
+                        stack.append(locals_ns[nm])
+                    elif nm in globals_ns:
+                        stack.append(globals_ns[nm])
+                    elif nm in _PY2_BUILTINS:
+                        stack.append(_PY2_BUILTINS[nm])
+                    elif hasattr(_builtins, nm):
+                        stack.append(getattr(_builtins, nm))
+                    else:
+                        raise NameError(f"name {nm!r} is not defined")
+                elif op == 102:  # BUILD_TUPLE
+                    if arg:
+                        stack[-arg:] = [tuple(stack[-arg:])]
+                    else:
+                        stack.append(())
+                elif op == 103:  # BUILD_LIST
+                    if arg:
+                        stack[-arg:] = [stack[-arg:]]
+                    else:
+                        stack.append([])
+                elif op == 104:  # BUILD_MAP
+                    stack.append({})
+                elif op == 105:  # LOAD_ATTR
+                    obj = stack[-1]
+                    nm = names[arg]
+                    if isinstance(obj, dict) and nm in ("has_key", "iterkeys", "iteritems", "itervalues"):
+                        stack[-1] = _py2_dict_attr(obj, nm)
+                    elif isinstance(obj, list) and nm == "sort":
+                        stack[-1] = _py2_list_sort(obj)
+                    else:
+                        stack[-1] = getattr(obj, nm)
+                elif op == 106:  # COMPARE_OP
+                    b = stack.pop()
+                    stack[-1] = _py2_compare(arg, stack[-1], b)
+                elif op == 107:  # IMPORT_NAME
+                    fromlist = stack.pop()
+                    stack.append(_py2_import(names[arg], globals_ns, locals_ns, fromlist))
+                elif op == 108:  # IMPORT_FROM
+                    nm = names[arg]
+                    mod = stack[-1]
+                    if not hasattr(mod, nm):
+                        sub = f"{mod.__name__}.{nm}"
+                        try:
+                            __import__(sub)
+                            stack.append(_sys.modules[sub])
+                            continue
+                        except ImportError:
+                            pass
+                    stack.append(getattr(mod, nm))
+                elif op == 110:  # JUMP_FORWARD
+                    ip += arg
+                elif op == 111:  # JUMP_IF_FALSE (does NOT pop in Py2.4!)
+                    if not stack[-1]:
+                        ip += arg
+                elif op == 112:  # JUMP_IF_TRUE (does NOT pop in Py2.4!)
+                    if stack[-1]:
+                        ip += arg
+                elif op == 113:  # JUMP_ABSOLUTE
+                    ip = arg
+                elif op == 116:  # LOAD_GLOBAL
+                    nm = names[arg]
+                    if nm in globals_ns:
+                        stack.append(globals_ns[nm])
+                    elif nm in _PY2_BUILTINS:
+                        stack.append(_PY2_BUILTINS[nm])
+                    elif hasattr(_builtins, nm):
+                        stack.append(getattr(_builtins, nm))
+                    else:
+                        raise NameError(f"global name {nm!r} is not defined")
+                elif op == 119:  # CONTINUE_LOOP
+                    ip = arg
+                elif op in (120, 121, 122):  # SETUP_LOOP / SETUP_EXCEPT / SETUP_FINALLY
+                    blocks.append((op, ip + arg, len(stack)))
+                elif op == 124:  # LOAD_FAST
+                    val = fast_locals[arg]
+                    if val is _UNSET:
+                        raise UnboundLocalError(f"local variable {varnames[arg]!r} referenced before assignment")
+                    stack.append(val)
+                elif op == 125:  # STORE_FAST
+                    fast_locals[arg] = stack.pop()
+                elif op == 126:  # DELETE_FAST
+                    fast_locals[arg] = _UNSET
+                elif op == 130:  # RAISE_VARARGS
+                    if arg == 0:
+                        if exc_info[1] is not None:
+                            raise exc_info[1]
+                        raise RuntimeError("No active exception to reraise")
+                    if arg == 1:
+                        exc = stack.pop()
+                        raise exc() if isinstance(exc, type) and issubclass(exc, BaseException) else (
+                            exc if isinstance(exc, BaseException) else RuntimeError(str(exc))
+                        )
+                    if arg == 2:
+                        val = stack.pop()
+                        typ = stack.pop()
+                        if isinstance(typ, type) and issubclass(typ, BaseException):
+                            raise typ(val) if not isinstance(val, typ) else val
+                        raise RuntimeError(f"{typ}: {val}")
+                    tb = stack.pop()
+                    val = stack.pop()
+                    typ = stack.pop()
+                    exc = typ(val) if isinstance(typ, type) and not isinstance(val, typ) else val
+                    raise exc.with_traceback(tb)
+                elif op in (131, 140, 141, 142):  # CALL_FUNCTION*
+                    kw_dict = dict(stack.pop()) if op in (141, 142) else {}
+                    var_args = tuple(stack.pop()) if op in (140, 142) else ()
+                    n_pos = arg & 0xFF
+                    n_kw = (arg >> 8) & 0xFF
+                    kw = {}
+                    for _ in range(n_kw):
+                        v = stack.pop()
+                        k = stack.pop()
+                        kw[k] = v
+                    kw.update(kw_dict)
+                    pos = [stack.pop() for _ in range(n_pos)]
+                    pos.reverse()
+                    func = stack.pop()
+                    stack.append(func(*pos, *var_args, **kw))
+                elif op == 132:  # MAKE_FUNCTION
+                    fn_code = stack.pop()
+                    defaults = tuple(stack.pop() for _ in range(arg))[::-1]
+                    stack.append(Py24Function(fn_code, globals_ns, defaults, ()))
+                elif op == 133:  # BUILD_SLICE
+                    if arg == 3:
+                        step = stack.pop()
+                        stop = stack.pop()
+                        start = stack.pop()
+                        stack.append(slice(start, stop, step))
+                    else:
+                        stop = stack.pop()
+                        start = stack.pop()
+                        stack.append(slice(start, stop))
+                elif op == 134:  # MAKE_CLOSURE (Py2.4 pops freevar cells directly, then defaults)
+                    fn_code = stack.pop()
+                    n_free = len(fn_code.co_freevars)
+                    if n_free:
+                        closure = tuple(stack[-n_free:])
+                        del stack[-n_free:]
+                    else:
+                        closure = ()
+                    defaults = tuple(stack.pop() for _ in range(arg))[::-1]
+                    stack.append(Py24Function(fn_code, globals_ns, defaults, closure))
+                elif op == 135:  # LOAD_CLOSURE
+                    stack.append(cells[arg])
+                elif op == 136:  # LOAD_DEREF
+                    val = cells[arg].value
+                    if val is _UNSET:
+                        raise NameError(f"free variable {cell_names[arg]!r} referenced before assignment")
+                    stack.append(val)
+                elif op == 137:  # STORE_DEREF
+                    cells[arg].value = stack.pop()
+                else:
+                    raise NotImplementedError(f"unsupported Python 2.4 opcode {op} in {code.co_filename}:{code.co_name}")
+            except BaseException as exc:
+                handled = False
+                while blocks:
+                    kind, target, height = blocks.pop()
+                    if kind == 120:
+                        continue
+                    del stack[height:]
+                    exc_info = (type(exc), exc, exc.__traceback__)
+                    stack.append(exc.__traceback__)
+                    stack.append(exc)
+                    stack.append(type(exc))
+                    ip = target
+                    handled = True
+                    break
+                if not handled:
+                    raise
+        return None
+
+    if is_gen:
+        return run()
+    gen = run()
+    try:
+        next(gen)
+    except StopIteration as stop:
+        return stop.value
+    return None
+
+
+class Py24Function:
+    def __init__(self, code, globals_ns, defaults=(), closure=()):
+        self.__code__ = code
+        self.__globals__ = globals_ns
+        self.__defaults__ = defaults
+        self.__closure__ = closure
+        self.__name__ = code.co_name
+        self.__doc__ = code.co_consts[0] if code.co_consts and isinstance(code.co_consts[0], str) else None
+
+    def __get__(self, obj, objtype=None):
+        if obj is None:
+            return self
+        return _types.MethodType(self, obj)
+
+    def __repr__(self):
+        return f"<py24 function {self.__name__} at {id(self):#x}>"
+
+    def __call__(self, *args, **kwargs):
+        code = self.__code__
+        n_pos = code.co_argcount
+        varnames = code.co_varnames
+        fast = [_UNSET] * len(varnames)
+        defaults = self.__defaults__
+        def_offset = n_pos - len(defaults)
+        for i in range(min(len(args), n_pos)):
+            fast[i] = args[i]
+        extra_pos = args[n_pos:]
+        extra_kw = {}
+        for k, v in kwargs.items():
+            if k in varnames[:n_pos]:
+                idx = varnames.index(k)
+                if fast[idx] is not _UNSET:
+                    raise TypeError(f"{self.__name__}() got multiple values for argument {k!r}")
+                fast[idx] = v
+            else:
+                extra_kw[k] = v
+        for i in range(n_pos):
+            if fast[i] is _UNSET:
+                di = i - def_offset
+                if 0 <= di < len(defaults):
+                    fast[i] = defaults[di]
+                else:
+                    raise TypeError(f"{self.__name__}() missing required argument {varnames[i]!r}")
+        idx = n_pos
+        if code.co_flags & _CO_VARARGS:
+            fast[idx] = extra_pos
+            idx += 1
+        elif extra_pos:
+            raise TypeError(f"{self.__name__}() takes {n_pos} positional arguments but {len(args)} were given")
+        if code.co_flags & _CO_VARKEYWORDS:
+            fast[idx] = extra_kw
+        elif extra_kw:
+            bad = next(iter(extra_kw))
+            raise TypeError(f"{self.__name__}() got an unexpected keyword argument {bad!r}")
+        n_cell = len(code.co_cellvars)
+        cells = [_Cell() for _ in range(n_cell)] + list(self.__closure__)
+        for ci, nm in enumerate(code.co_cellvars):
+            if nm in varnames:
+                vi = varnames.index(nm)
+                if fast[vi] is not _UNSET:
+                    cells[ci].value = fast[vi]
+        return _exec_code(
+            code, self.__globals__, {}, fast_locals=fast, cells=cells,
+            is_gen=bool(code.co_flags & _CO_GENERATOR),
+        )
+
+
+class _ZipPy24Loader(_abc.Loader):
+    def __init__(self, zf, entry, is_pkg):
+        self._zf = zf
+        self._entry = entry
+        self._is_pkg = is_pkg
+
+    def create_module(self, spec):
+        return None
+
+    def exec_module(self, module):
+        raw = self._zf.read(self._entry)
+        if len(raw) < 8:
+            raise ImportError(f"invalid .pyc: {self._entry}")
+        code = loads_marshal_24(raw[8:])
+        module.__file__ = self._entry
+        if self._is_pkg:
+            module.__path__ = [self._entry.rsplit("/", 1)[0]]
+            module.__package__ = module.__name__
+        else:
+            module.__package__ = module.__name__.rsplit(".", 1)[0] if "." in module.__name__ else ""
+        _exec_code(code, module.__dict__, module.__dict__)
+
+
+class _ScriptsPakFinder(_abc.MetaPathFinder):
+    def __init__(self, zip_paths):
+        self._zips = []
+        self._index = {}
+        for zp in zip_paths:
+            p = _Path(zp)
+            if not p.is_file():
+                continue
+            zf = _zipfile.ZipFile(p, "r")
+            self._zips.append(zf)
+            for name in zf.namelist():
+                if not name.endswith(".pyc"):
+                    continue
+                norm = name[:-4].replace("\\", "/")
+                if norm.endswith("/__init__"):
+                    mod = norm[:-9].replace("/", ".")
+                    self._index.setdefault(mod, (zf, name, True))
+                else:
+                    mod = norm.replace("/", ".")
+                    self._index.setdefault(mod, (zf, name, False))
+
+    def find_spec(self, fullname, path, target=None):
+        hit = self._index.get(fullname)
+        if hit is None:
+            for extra in _sys.path:
+                if not extra or _Path(extra).is_absolute():
+                    continue
+                prefix = extra.replace("\\", "/").strip("/").replace("/", ".")
+                if prefix:
+                    cand = f"{prefix}.{fullname}"
+                    hit = self._index.get(cand)
+                    if hit is not None:
+                        break
+        if hit is None:
+            return None
+        zf, entry, is_pkg = hit
+        loader = _ZipPy24Loader(zf, entry, is_pkg)
+        return _util.spec_from_loader(fullname, loader, is_package=is_pkg)
+
+
+def _install_py2_shims():
+    import os as _os
+    import Tanita2
+
+    if "APPDATA" not in _os.environ:
+        _os.environ["APPDATA"] = str(_Path.home() / ".local/share")
+
+    if "__builtin__" not in _sys.modules:
+        b = _types.ModuleType("__builtin__")
+        b.__dict__.update(_builtins.__dict__)
+        b.xrange = range
+        b.unicode = str
+        b.basestring = str
+        b.long = int
+        b.file = open
+        _sys.modules["__builtin__"] = b
+    # Ensure Python 2 builtins are visible to py24 bytecode
+    for k, v in (
+        ("xrange", range), ("unicode", str), ("basestring", str),
+        ("long", int), ("file", open), ("cmp", lambda a, b: (a > b) - (a < b)),
+    ):
+        if not hasattr(_builtins, k):
+            setattr(_builtins, k, v)
+    if "cPickle" not in _sys.modules:
+        _sys.modules["cPickle"] = _pickle
+    if "psyco" not in _sys.modules:
+        p = _types.ModuleType("psyco")
+        p.full = lambda *a, **kw: None
+        p.bind = lambda *a, **kw: None
+        p.profile = lambda *a, **kw: None
+        _sys.modules["psyco"] = p
+    if "weakmethod" not in _sys.modules:
+        wm = _types.ModuleType("weakmethod")
+
+        class WeakMethod:
+            def __init__(self, f):
+                if hasattr(f, "__self__") and f.__self__ is not None:
+                    self._obj = _weakref.ref(f.__self__)
+                    self._func = f.__func__
+                else:
+                    self._obj = None
+                    self._func = f
+
+            def __call__(self, *args, **kwargs):
+                if self._obj is None:
+                    return self._func(*args, **kwargs)
+                obj = self._obj()
+                if obj is None:
+                    return None
+                return self._func(obj, *args, **kwargs)
+
+        wm.WeakMethod = WeakMethod
+        _sys.modules["weakmethod"] = wm
+    logger = Tanita2._PythonLogger()
+    if not hasattr(_sys, "python_logger"):
+        _sys.python_logger = logger
+    for stream_name in ("stdout", "stderr"):
+        st = getattr(_sys, stream_name)
+        for mname in ("write_warning", "write_debug", "write_error", "traceback", "separator", "engine_traceback"):
+            if not hasattr(st, mname):
+                try:
+                    setattr(st, mname, getattr(logger, mname))
+                except Exception:
+                    pass
+
+
+def _parse_config(game_dir):
+    conf = {
+        "width": 1024,
+        "height": 768,
+        "actual_width": 1024,
+        "actual_height": 768,
+        "windowed": True,
+        "refresh_rate": 60,
+        "vertical_sync": True,
+        "display_log_file": False,
+        "disable_file_cache": False,
+        "enable_dds_load": False,
+        "use_pack_loader": True,
+        "sound_sample_rate": 48000,
+        "sound_bits_per_sample": 16,
+        "use_wx_log": False,
+        "console": False,
+        "verbose": False,
+        "vmem_hyst": 20,
+        "video_memory_limit": -1,
+        "free_sysmem_threshold": 128,
+        "left_handed_mouse": False,
+        "enable_render_to_texture": True,
+        "do_profile": False,
+        "music_volume": 65,
+        "sound_volume": 100,
+        "video_volume": 100,
+        "use_startup_location": False,
+        "print_fps": False,
+        "use_saves_dir": False,
+        "x": 0,
+        "y": 0,
+        "debug": False,
+        "editor": False,
+        "use_dds_cache": False,
+        "script_path": "",
+        "config_filename": str(_Path(game_dir) / "config.info"),
+    }
+    cfg_path = _Path(game_dir) / "config.info"
+    if cfg_path.is_file():
+        for raw in cfg_path.read_text(encoding="cp1251", errors="replace").splitlines():
+            line = raw.split("#", 1)[0].strip()
+            if "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k, v = k.strip(), v.strip()
+            vl = v.lower()
+            if vl == "true":
+                conf[k] = True
+            elif vl == "false":
+                conf[k] = False
+            else:
+                try:
+                    conf[k] = int(v)
+                except ValueError:
+                    conf[k] = v
+    conf["debug"] = False
+    conf["windowed"] = True
+    return conf
+
+
+def boot_game(game_dir):
+    """Mount game_dir/Data, install Scripts2..4.pak Python 2.4 loader, and call Lib.engine.on_init(0)."""
+    import Tanita2
+
+    root = _Path(game_dir).resolve()
+    if root.name.lower() == "data" and (root / "Resource.toc").is_file():
+        root = root.parent
+    data_dir = root / "Data"
+    if not (data_dir / "Resource.toc").is_file():
+        raise FileNotFoundError(f"Resource.toc not found in {data_dir}")
+    _install_py2_shims()
+    Tanita2.session.set_game_root(str(root))
+    Tanita2.mount_archive(str(data_dir))
+    pak_paths = [data_dir / f"Scripts{i}.pak" for i in (2, 3, 4)]
+    _sys.meta_path[:] = [f for f in _sys.meta_path if not isinstance(f, _ScriptsPakFinder)]
+    _sys.meta_path.insert(0, _ScriptsPakFinder(pak_paths))
+    conf = _parse_config(root)
+    import importlib as _importlib
+    Lib = _importlib.import_module("Lib")
+    Lib.configure(conf)
+    engine = _importlib.import_module("Lib.engine")
+    engine.on_init(0)
+    return engine, conf

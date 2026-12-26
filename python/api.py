@@ -69,7 +69,44 @@ def _is_archive_id(rid):
         return False
     if isinstance(rid.path, int) and not isinstance(rid.path, bool):
         return True
-    return not _Path(rid.path).exists()
+    return not _resolve_path(rid.path).exists()
+
+
+def _resolve_ci(base, rel_parts):
+    cur = _Path(base)
+    for part in rel_parts:
+        if not part or part == ".":
+            continue
+        if part == "..":
+            return None
+        cand = cur / part
+        if cand.exists():
+            cur = cand
+            continue
+        if not cur.is_dir():
+            return None
+        lower = part.lower()
+        found = next((child for child in cur.iterdir() if child.name.lower() == lower), None)
+        if found is None:
+            return None
+        cur = found
+    return cur
+
+
+def _resolve_path(path):
+    raw = str(path).replace("\\", "/")
+    p = _Path(raw)
+    if p.exists():
+        return p
+    root = session.game_root
+    if root and not p.is_absolute():
+        cand = _Path(root) / p
+        if cand.exists():
+            return cand
+        ci = _resolve_ci(root, raw.split("/"))
+        if ci is not None:
+            return ci
+    return p
 
 
 class State:
@@ -122,6 +159,9 @@ class objects_dict(tanita2_dict):
             del self[key]
         super().__setitem__(key, obj)
         obj._parent = self.owner
+        construct = getattr(obj, "construct", None)
+        if callable(construct):
+            construct()
 
     def __delitem__(self, key):
         self[key]._parent = None
@@ -215,7 +255,9 @@ class GameObject:
 
     def update_children(self, dt):
         for child in list(self.objects.values()):
-            child.update(dt)
+            fn = getattr(child, "update", None)
+            if callable(fn):
+                fn(dt)
 
     def _add_voice(self, name, path, music, streaming=False):
         if _is_archive_id(path):
@@ -225,8 +267,9 @@ class GameObject:
                 path = path.path
             if not isinstance(path, (str, bytes)) and not hasattr(path, "__fspath__"):
                 raise ValueError("sound requires a direct file path")
-            use_stream = streaming or (music and str(path).lower().endswith((".ogg", ".ogm")))
-            sound = _load_streaming_sound(path, music) if use_stream else _load_sound(path, music)
+            resolved = _resolve_path(path)
+            use_stream = streaming or (music and str(resolved).lower().endswith((".ogg", ".ogm")))
+            sound = _load_streaming_sound(str(resolved), music) if use_stream else _load_sound(str(resolved), music)
         if name in self.sounds:
             self.sounds[name].rewind()
         self.sounds[name] = sound
@@ -262,11 +305,21 @@ class GameObject:
 
 
 class Point(GameObject):
+    @staticmethod
+    def distance(a, b):
+        return _math.hypot(b.x - a.x, b.y - a.y)
+
     def bezier(self, points, k):
         a = list(points)
         while len(a) > 1:
             a = [x*(1-k) + y*k for x, y in zip(a, a[1:])]
         return a[0] if a else vec2(0, 0)
+
+
+class Layer(GameObject):
+    def __init__(self):
+        super().__init__()
+        self.objects = objects_dict_with_nodes(self)
 
 
 class PointContainer(GameObject, list):
@@ -281,7 +334,7 @@ class PointContainer(GameObject, list):
             return
         if isinstance(path, ResourceId):
             path = path.path
-        self.extend(_points(path))
+        self.extend(_points(str(_resolve_path(path))))
 
 
 class Region(PointContainer):
@@ -358,14 +411,15 @@ class AnimatedObject(GameObject):
 
     def add_video_sound_sequence(self, name, path):
         raw = path.path if isinstance(path, ResourceId) else path
-        w, h, fps, frames = _load_video(str(raw))
+        resolved = str(_resolve_path(raw))
+        w, h, fps, frames = _load_video(resolved)
         if not frames:
             raise ValueError("empty video sequence")
         seq = Sequence(path, len(frames))
         seq._images = tuple((w, h, f) for f in frames)
         seq.bounding_box = vec2(w, h)
         seq.fps = fps
-        snd = _load_sound(str(raw), False)
+        snd = _load_sound(resolved, False)
         snd.group = 2
         snd.volume = 100
         snd.nonpositionable = True
@@ -1081,7 +1135,7 @@ class TextRenderObject(GameObject):
     def update(self, dt):
         self.begin_update()
         if self._sequence is not None and self._text:
-            codes = [ord(ch) for ch in self._text if ord(ch) < 256]
+            codes = list(self._text.encode("cp1251", "replace"))
             align = 0.0
             if self._center_align and codes:
                 total = sum(self._widths[c] for c in codes)
@@ -1102,6 +1156,9 @@ class TextRenderObject(GameObject):
         self._sequence = None
         self._glyphs.clear()
         super()._release()
+
+
+TextObject = TextRenderObject
 
 
 __all__ = [name for name in list(globals()) if not name.startswith("_")]

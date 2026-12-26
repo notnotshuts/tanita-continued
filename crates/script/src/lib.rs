@@ -75,8 +75,9 @@ pub struct Session {
     mixer: media::Mixer,
     pub sprites: Vec<Sprite>,
     archive: Option<resources::Archive>,
+    game_root: Option<std::path::PathBuf>,
     cursor_visible: bool,
-    cursor_accel: f32,
+    cursor_accel: [f32; 2],
     screenshot_path: Option<String>,
     paused: bool,
     quit: bool,
@@ -88,8 +89,9 @@ impl Default for Session {
             mixer: media::Mixer::default(),
             sprites: Vec::new(),
             archive: None,
+            game_root: None,
             cursor_visible: true,
-            cursor_accel: 1.0,
+            cursor_accel: [1.0, 1.0],
             screenshot_path: None,
             paused: false,
             quit: false,
@@ -97,6 +99,9 @@ impl Default for Session {
     }
 }
 impl Session {
+    pub fn quit_requested(&self) -> bool {
+        self.quit
+    }
     pub(crate) fn load_archive(
         &self,
         directory: u32,
@@ -137,6 +142,15 @@ impl Session {
     fn unmount_archive(&mut self) {
         self.archive = None;
     }
+    fn set_game_root(&mut self, dir: &str) {
+        self.game_root = Some(std::path::PathBuf::from(dir));
+    }
+    #[getter]
+    fn game_root(&self) -> Option<String> {
+        self.game_root
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+    }
     fn show_cursor(&mut self, show: bool) {
         self.cursor_visible = show;
     }
@@ -144,20 +158,28 @@ impl Session {
     fn cursor_visible(&self) -> bool {
         self.cursor_visible
     }
-    fn set_cursor_acceleration(&mut self, value: f32) -> PyResult<()> {
-        if !value.is_finite() || value <= 0. {
+    fn set_cursor_acceleration(&mut self, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        let pair = if let Ok(v) = value.extract::<Vector>() {
+            [v.x, v.y]
+        } else {
+            let k: f32 = value.extract()?;
+            [k, k]
+        };
+        if !pair[0].is_finite() || !pair[1].is_finite() || pair[0] <= 0. || pair[1] <= 0. {
             return Err(PyValueError::new_err(
                 "cursor acceleration must be positive",
             ));
         }
-        self.cursor_accel = value;
+        self.cursor_accel = pair;
         Ok(())
     }
     #[getter]
     fn cursor_acceleration(&self) -> f32 {
-        self.cursor_accel
+        self.cursor_accel[0]
     }
-    fn save_screenshot(&mut self, path: &str) -> PyResult<()> {
+    #[pyo3(signature=(path, width=0, height=0))]
+    fn save_screenshot(&mut self, path: &str, width: u32, height: u32) -> PyResult<()> {
+        let _ = (width, height);
         if path.is_empty() || path.contains('\0') {
             return Err(PyValueError::new_err("invalid screenshot path"));
         }
@@ -205,8 +227,9 @@ impl Session {
         });
         Ok(())
     }
-    fn pause(&mut self) {
-        self.paused = true
+    #[pyo3(signature=(value=true))]
+    fn pause(&mut self, value: bool) {
+        self.paused = value
     }
     fn resume(&mut self) {
         self.paused = false
@@ -357,6 +380,10 @@ pub fn install(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
         .getattr("modules")?
         .set_item("Tanita2", &m)?;
     Ok(m)
+}
+pub fn install_py24(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
+    let code = std::ffi::CString::new(include_str!("../../../python/py24.py")).unwrap();
+    PyModule::from_code(py, &code, c"py24.py", c"py24")
 }
 #[test]
 fn scenario() {

@@ -35,4 +35,4 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 
 Проверка аудио из Python после подключения Tanita2 на Linux — `PYTHONPATH=target/debug python3 python/test_sound.py`. Требуется FFmpeg. Пример управления голосом находится в [SDK](docs/SDK.md).
 
-В сборке T18 добавлены потоковое видео `StreamVideo`, утилита `tanita-inspect`, подключение `Data/` и `TANITA_SCRIPT` в Studio/Beacon, а также кросс-собранные Windows x86_64 `.exe` (`target/x86_64-pc-windows-gnu/release/tanita2-rs-win64.zip`). Подключение ассетов описано в [RUN](docs/RUN.md), состояние проекта — в [HANDOFF](docs/HANDOFF.md).
+В сборке T20 добавлены clean-room интерпретатор байткода Python 2.4 (`python/py24.py`, встроен в `script`) и плеер `tanita-play` (`tanita-play.exe`, `1024×768`, `SpriteBatch`, SDL2 audio). В Windows-архив `tanita2-rs-win64.zip` включены `SDL2.dll` и официальный embeddable CPython 3.12.8 (`python312.dll`, `python312.zip`, `*.pyd`). Подключение ассетов и запуск игры описаны в [RUN](docs/RUN.md), состояние проекта — в [HANDOFF](docs/HANDOFF.md).

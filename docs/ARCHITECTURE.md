@@ -54,3 +54,6 @@ LayerImage и AnimatedObject передают кадры через Sequence.ren
 
 ## T18 · StreamVideo, `tanita-inspect`, подключение `Data/` и Windows `.exe`
 `media::StreamVideo` читает по одному кадру 320×180 RGBA из FFmpeg (`OggS`/`xOggS`). `tanita-inspect` переведён в бинарник `crates/resources/src/bin/tanita-inspect.rs`. Studio подгружает до 64 DDS-текстур из `Data/Resource.toc` (`TANITA_DATA`), Beacon монтирует `Data/` и принимает внешний скрипт `TANITA_SCRIPT`. `tools/package.py --target x86_64-pc-windows-gnu` упаковывает `tanita2-rs-win64.zip`.
+
+## T20 · Clean-room Python 2.4 VM и `tanita-play`
+`script::install_py24` подключает встроенный `python/py24.py`: парсер marshal (`cp1251`), стековая VM для опкодов Python 2.4 (с `_FRAME_STACK` для `eval`/`globals`/`locals`, cp1251 `ord`/`chr`, `MAKE_CLOSURE` без `BUILD_TUPLE`, совместимостью `dict`/`list.sort` и `Scripts1..4.pak`). `crates/player` (`tanita-play`) запускает `py24.boot_game`, отображает очередь `Session.sprites` через `scene::SpriteBatch` в letterboxed `RenderTarget` `1024×768`, пробрасывает ввод и качает `mix_audio` в SDL2 `AudioQueue`. `tools/package.py --embed-python` добавляет официальный embeddable CPython 3.12.8 в `tanita2-rs-win64.zip`.

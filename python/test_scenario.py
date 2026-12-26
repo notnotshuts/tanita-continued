@@ -410,3 +410,78 @@ assert blk.is_active and str(id(blk)) in wk.block_regions
 t.session.begin_frame()
 t.session._draw(bytes([255, 0, 0, 255]) * 4, (2, 2), [(0., 0.), (2., 0.), (2., 2.), (0., 2.)], 1., 10)
 assert t.session.pending_sprites == 1
+
+# T20: Clean-room Python 2.4 marshal loader and bytecode VM
+import struct as _st
+import py24
+
+def _m_bytes(s):
+    b = s.encode("cp1251")
+    return b"s" + _st.pack("<I", len(b)) + b
+
+def _m_tuple(items):
+    return b"(" + _st.pack("<I", len(items)) + b"".join(items)
+
+def _m_code(code, consts=(), names=(), varnames=(), freevars=(), cellvars=(), argcount=0, flags=0, name="f"):
+    return (
+        b"c" + _st.pack("<iiii", argcount, len(varnames), 8, flags)
+        + b"s" + _st.pack("<I", len(code)) + code
+        + _m_tuple(consts) + _m_tuple([_m_bytes(x) for x in names])
+        + _m_tuple([_m_bytes(x) for x in varnames])
+        + _m_tuple([_m_bytes(x) for x in freevars])
+        + _m_tuple([_m_bytes(x) for x in cellvars])
+        + _m_bytes("t.py") + _m_bytes(name) + _st.pack("<i", 1) + b"s" + _st.pack("<I", 0)
+    )
+
+_op = lambda o, a=None: bytes([o]) if a is None else bytes([o, a & 255, (a >> 8) & 255])
+_mi = lambda v: b"i" + _st.pack("<i", v)
+
+_c_div = _m_code(
+    _op(124, 0) + _op(124, 1) + _op(21) + _op(100, 1) + _op(23) + _op(83),
+    consts=(b"N", _mi(1)), varnames=("a", "b"), argcount=2, name="div_add",
+)
+_fn_div = py24.Py24Function(py24.loads_marshal_24(_c_div), {}, defaults=(2,))
+assert _fn_div(5) == 3 and _fn_div(5, 2) == 3
+
+_c_inner = _m_code(
+    _op(136, 0) + _op(124, 0) + _op(23) + _op(83),
+    consts=(b"N",), varnames=("y",), freevars=("x",), argcount=1, name="addx",
+)
+_c_outer = _m_code(
+    _op(135, 0) + _op(100, 1) + _op(134, 0) + _op(83),
+    consts=(b"N", _c_inner), varnames=("x",), cellvars=("x",), argcount=1, name="mk",
+)
+assert py24.Py24Function(py24.loads_marshal_24(_c_outer), {})(10)(5) == 15
+
+_loop_body = (
+    _op(93, 21) + _op(125, 1) + _op(124, 1) + _op(100, 1) + _op(106, 4)
+    + _op(111, 2) + _op(1) + _op(80) + _op(1) + _op(113, 7) + _op(87) + _op(124, 1) + _op(83)
+)
+_c_loop = _m_code(
+    _op(120, 29) + _op(124, 0) + _op(68) + _loop_body,
+    consts=(b"N", _mi(2)), varnames=("seq", "x"), argcount=1, name="first_gt2",
+)
+assert py24.Py24Function(py24.loads_marshal_24(_c_loop), {})([1, 2, 3, 4]) == 3
+
+_c_gen = _m_code(
+    _op(124, 0) + _op(86) + _op(124, 0) + _op(100, 1) + _op(23) + _op(86) + _op(100, 0) + _op(83),
+    consts=(b"N", _mi(1)), varnames=("x",), argcount=1, flags=0x20, name="gen2",
+)
+assert list(py24.Py24Function(py24.loads_marshal_24(_c_gen), {})(7)) == [7, 8]
+
+_c_env = _m_code(
+    _op(116, 0) + _op(100, 1) + _op(131, 1)
+    + _op(124, 1) + _op(105, 1) + _op(100, 2) + _op(131, 1)
+    + _op(111, 20) + _op(1) + _op(116, 2) + _op(124, 1) + _op(105, 3) + _op(131, 0) + _op(131, 1) + _op(100, 3) + _op(25)
+    + _op(23) + _op(83),
+    consts=(b"N", _m_bytes("G + x"), _m_bytes("a"), _mi(0)),
+    names=("eval", "has_key", "list", "itervalues"), varnames=("x", "d"), argcount=2, name="env_eval",
+)
+assert py24.Py24Function(py24.loads_marshal_24(_c_env), {"G": 100})(5, {"a": 7}) == 112
+assert py24._py2_ord(py24._py2_chr(192)) == 192 and py24._py2_chr(192) == "А"
+_c_jif = _m_code(
+    _op(124, 0) + _op(111, 4) + _op(1) + _op(100, 1) + _op(83),
+    consts=(b"N", _mi(99)), varnames=("v",), argcount=1, name="jif",
+)
+_fn_jif = py24.Py24Function(py24.loads_marshal_24(_c_jif), {})
+assert _fn_jif(0) == 0 and _fn_jif(1) == 99

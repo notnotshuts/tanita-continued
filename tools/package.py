@@ -10,6 +10,7 @@ import zipfile
 parser = argparse.ArgumentParser()
 parser.add_argument("--target", default=None, help="Rust target triple for cross-packaged builds")
 parser.add_argument("--extra-bin", action="append", default=[], help="Extra binary/DLL to include at archive root")
+parser.add_argument("--embed-python", default=None, help="Directory with unpacked CPython embeddable runtime")
 args = parser.parse_args()
 
 is_win = (args.target and "windows" in args.target) or (not args.target and sys.platform == "win32")
@@ -24,12 +25,22 @@ notices = []
 missing = []
 extra = json.loads(Path("docs/notices/sources.json").read_text())
 with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED, strict_timestamps=False) as z:
-    for name in ["tanita", "studio", "beacon", "tanita-inspect"]:
+    for name in ["tanita", "studio", "beacon", "tanita-inspect", "tanita-play"]:
         binary = out / (name + (".exe" if is_win else ""))
         z.write(binary, binary.name)
     for extra_path in args.extra_bin:
         ep = Path(extra_path)
         z.write(ep, ep.name)
+    if args.embed_python:
+        py_dir = Path(args.embed_python)
+        for f in sorted(py_dir.iterdir()):
+            if not f.is_file():
+                continue
+            if f.suffix.lower() in (".dll", ".pyd", "._pth") or (f.name.startswith("python") and f.suffix.lower() == ".zip"):
+                z.write(f, f.name)
+            elif f.name.lower() == "license.txt":
+                z.write(f, "licenses/cpython-3.12.8/LICENSE.txt")
+        notices.append("cpython-3.12.8 | PSF-2.0 | https://www.python.org/downloads/release/python-3128/")
     for name in ["LICENSE", "docs/LICENSE.upstream", "docs/STUDIO.md", "docs/RUN.md",
                  "demo/lens.rgn", "demo/signal.ogv", "demo/switch.wav",
                  "demo/orbit.json", "demo/assets/coral.dds",

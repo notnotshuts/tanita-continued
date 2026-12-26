@@ -1,0 +1,355 @@
+use ::scene::{SpriteBatch, SpriteCmd};
+use macroquad::prelude::*;
+use pyo3::prelude::*;
+#[cfg(feature = "audio")]
+use pyo3::types::PyModule;
+use std::path::{Path, PathBuf};
+
+const GAME_W: f32 = 1024.0;
+const GAME_H: f32 = 768.0;
+
+#[derive(Default)]
+struct Args {
+    game_dir: Option<PathBuf>,
+    frames: Option<u64>,
+    capture: Option<PathBuf>,
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut args = Args::default();
+    let mut it = std::env::args().skip(1);
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--frames" => {
+                let v = it.next().ok_or("--frames requires a number")?;
+                args.frames = Some(
+                    v.parse::<u64>()
+                        .map_err(|_| format!("invalid --frames value: {v}"))?,
+                );
+            }
+            "--capture" => {
+                let v = it.next().ok_or("--capture requires a path")?;
+                args.capture = Some(PathBuf::from(v));
+            }
+            _ if a.starts_with('-') => return Err(format!("unknown flag: {a}")),
+            _ if args.game_dir.is_none() => args.game_dir = Some(PathBuf::from(a)),
+            _ => return Err(format!("unexpected argument: {a}")),
+        }
+    }
+    Ok(args)
+}
+
+fn normalize_root(p: PathBuf) -> Option<PathBuf> {
+    if p.join("Data").join("Resource.toc").is_file() {
+        return Some(p);
+    }
+    if p.join("Resource.toc").is_file() && p.join("Scripts1.pak").is_file() {
+        return p.parent().map(Path::to_path_buf);
+    }
+    None
+}
+
+fn resolve_game_dir(arg: Option<PathBuf>) -> Result<PathBuf, String> {
+    let mut candidates = Vec::new();
+    if let Some(p) = arg {
+        candidates.push(p);
+    }
+    if let Some(p) = std::env::var_os("TANITA_GAME") {
+        candidates.push(PathBuf::from(p));
+    }
+    if let Some(p) = std::env::var_os("TANITA_DATA") {
+        candidates.push(PathBuf::from(p));
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.to_path_buf());
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd);
+    }
+    for c in candidates {
+        if let Some(root) = normalize_root(c) {
+            return Ok(root);
+        }
+    }
+    Err("game data not found: copy Data/, Music/, Video/, and config.info next to tanita-play (or pass the game folder / set TANITA_GAME)".into())
+}
+
+fn letterbox(sw: f32, sh: f32) -> Rect {
+    let scale = (sw / GAME_W).min(sh / GAME_H).max(0.001);
+    let w = GAME_W * scale;
+    let h = GAME_H * scale;
+    Rect::new((sw - w) * 0.5, (sh - h) * 0.5, w, h)
+}
+
+fn map_mouse(dest: Rect, pos: (f32, f32)) -> (f32, f32) {
+    let x = ((pos.0 - dest.x) / dest.w * GAME_W).clamp(0.0, GAME_W);
+    let y = ((pos.1 - dest.y) / dest.h * GAME_H).clamp(0.0, GAME_H);
+    (x, y)
+}
+
+fn vk_code(k: KeyCode) -> Option<i32> {
+    Some(match k {
+        KeyCode::Escape => 0x1B,
+        KeyCode::Enter => 0x0D,
+        KeyCode::Space => 0x20,
+        KeyCode::Left => 0x25,
+        KeyCode::Up => 0x26,
+        KeyCode::Right => 0x27,
+        KeyCode::Down => 0x28,
+        KeyCode::A => 0x41,
+        KeyCode::B => 0x42,
+        KeyCode::C => 0x43,
+        KeyCode::D => 0x44,
+        KeyCode::E => 0x45,
+        KeyCode::F => 0x46,
+        KeyCode::G => 0x47,
+        KeyCode::H => 0x48,
+        KeyCode::I => 0x49,
+        KeyCode::J => 0x4A,
+        KeyCode::K => 0x4B,
+        KeyCode::L => 0x4C,
+        KeyCode::M => 0x4D,
+        KeyCode::N => 0x4E,
+        KeyCode::O => 0x4F,
+        KeyCode::P => 0x50,
+        KeyCode::Q => 0x51,
+        KeyCode::R => 0x52,
+        KeyCode::S => 0x53,
+        KeyCode::T => 0x54,
+        KeyCode::U => 0x55,
+        KeyCode::V => 0x56,
+        KeyCode::W => 0x57,
+        KeyCode::X => 0x58,
+        KeyCode::Y => 0x59,
+        KeyCode::Z => 0x5A,
+        KeyCode::Key0 => 0x30,
+        KeyCode::Key1 => 0x31,
+        KeyCode::Key2 => 0x32,
+        KeyCode::Key3 => 0x33,
+        KeyCode::Key4 => 0x34,
+        KeyCode::Key5 => 0x35,
+        KeyCode::Key6 => 0x36,
+        KeyCode::Key7 => 0x37,
+        KeyCode::Key8 => 0x38,
+        KeyCode::Key9 => 0x39,
+        KeyCode::F1 => 0x70,
+        KeyCode::F2 => 0x71,
+        KeyCode::F3 => 0x72,
+        KeyCode::F4 => 0x73,
+        KeyCode::F5 => 0x74,
+        KeyCode::F6 => 0x75,
+        KeyCode::F7 => 0x76,
+        KeyCode::F8 => 0x77,
+        KeyCode::F9 => 0x78,
+        KeyCode::F10 => 0x79,
+        KeyCode::F11 => 0x7A,
+        KeyCode::F12 => 0x7B,
+        _ => return None,
+    })
+}
+
+#[cfg(feature = "audio")]
+fn open_audio() -> Option<sdl2::audio::AudioQueue<f32>> {
+    let queue = sdl2::init().and_then(|s| s.audio()).and_then(|a| {
+        a.open_queue(
+            None,
+            &sdl2::audio::AudioSpecDesired {
+                freq: Some(48000),
+                channels: Some(2),
+                samples: Some(512),
+            },
+        )
+    });
+    match queue {
+        Ok(q) => {
+            q.resume();
+            Some(q)
+        }
+        Err(e) => {
+            eprintln!("audio disabled: {e}");
+            None
+        }
+    }
+}
+
+struct Runtime {
+    #[cfg(feature = "audio")]
+    t2: Py<PyModule>,
+    engine: Py<PyAny>,
+    session: Py<script::Session>,
+    vec2: Py<PyAny>,
+}
+
+impl Runtime {
+    fn boot(game_dir: &Path) -> PyResult<Self> {
+        Python::attach(|py| {
+            let t2 = script::install(py)?;
+            let py24 = script::install_py24(py)?;
+            let result =
+                py24.call_method1("boot_game", (game_dir.to_string_lossy().into_owned(),))?;
+            let engine = result.get_item(0)?;
+            let session: Py<script::Session> = t2.getattr("session")?.extract()?;
+            let vec2 = t2.getattr("vec2")?;
+            Ok(Self {
+                #[cfg(feature = "audio")]
+                t2: t2.unbind(),
+                engine: engine.unbind(),
+                session,
+                vec2: vec2.unbind(),
+            })
+        })
+    }
+
+    fn key(&self, code: i32) {
+        let _ = Python::attach(|py| -> PyResult<()> {
+            let eng = self.engine.bind(py);
+            if eng.hasattr("on_keypress")? {
+                eng.call_method1("on_keypress", (code,))?;
+            }
+            Ok(())
+        });
+    }
+
+    fn step(
+        &self,
+        dt: f64,
+        mx: f32,
+        my: f32,
+        buttons: i32,
+        batch: &mut SpriteBatch,
+    ) -> PyResult<bool> {
+        Python::attach(|py| {
+            self.session.borrow_mut(py).sprites.clear();
+            let pos = self.vec2.call1(py, (mx, my))?;
+            self.engine
+                .call_method1(py, "on_frame", (dt, false, pos, buttons))?;
+            let mut s = self.session.borrow_mut(py);
+            let commands = std::mem::take(&mut s.sprites);
+            let quit = s.quit_requested();
+            drop(s);
+            let cmds = commands
+                .iter()
+                .map(|sp| {
+                    let bytes = sp.pixels.bind(py);
+                    SpriteCmd {
+                        key: bytes.as_ptr() as usize,
+                        size: sp.size,
+                        corners: sp.corners,
+                        opacity: sp.opacity,
+                        layer: sp.layer,
+                        pixels: bytes.as_bytes(),
+                    }
+                })
+                .collect();
+            batch.prepare(cmds);
+            Ok(quit)
+        })
+    }
+
+    #[cfg(feature = "audio")]
+    fn mix_audio(&self, frames: usize) -> PyResult<Vec<f32>> {
+        Python::attach(|py| {
+            self.t2
+                .call_method1(py, "mix_audio", (frames,))?
+                .extract(py)
+        })
+    }
+
+    fn cleanup(&self) {
+        let _ = Python::attach(|py| -> PyResult<()> {
+            let eng = self.engine.bind(py);
+            if eng.hasattr("on_cleanup")? {
+                eng.call_method0("on_cleanup")?;
+            }
+            Ok(())
+        });
+    }
+}
+
+fn window() -> Conf {
+    Conf {
+        window_title: "Tanita2 Player".into(),
+        window_width: GAME_W as i32,
+        window_height: GAME_H as i32,
+        window_resizable: true,
+        ..Default::default()
+    }
+}
+
+#[macroquad::main(window)]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args = parse_args()?;
+    let game_dir = resolve_game_dir(args.game_dir)?;
+    let rt = Runtime::boot(&game_dir)?;
+    #[cfg(feature = "audio")]
+    let audio = open_audio();
+    let target = render_target(GAME_W as u32, GAME_H as u32);
+    target.texture.set_filter(FilterMode::Linear);
+    let mut batch = SpriteBatch::default();
+    let mut frame: u64 = 0;
+
+    loop {
+        let dest = letterbox(screen_width(), screen_height());
+        let (mx, my) = map_mouse(dest, mouse_position());
+        let mut buttons = 0;
+        if is_mouse_button_down(MouseButton::Left) {
+            buttons |= 1;
+        }
+        if is_mouse_button_down(MouseButton::Right) {
+            buttons |= 2;
+        }
+        if is_mouse_button_down(MouseButton::Middle) {
+            buttons |= 4;
+        }
+        while let Some(k) = get_last_key_pressed() {
+            if let Some(vk) = vk_code(k) {
+                rt.key(vk);
+            }
+        }
+        let dt = (get_frame_time() as f64).clamp(1e-4, 0.1);
+        let quit = rt.step(dt, mx, my, buttons, &mut batch)?;
+        #[cfg(feature = "audio")]
+        if let Some(q) = &audio
+            && q.size() < 9600 * 4
+            && let Ok(pcm) = rt.mix_audio(1600)
+        {
+            let _ = q.queue_audio(&pcm);
+        }
+
+        let mut cam = Camera2D::from_display_rect(Rect::new(0.0, 0.0, GAME_W, GAME_H));
+        cam.render_target = Some(target.clone());
+        set_camera(&cam);
+        clear_background(BLACK);
+        batch.draw();
+        set_default_camera();
+        clear_background(BLACK);
+        draw_texture_ex(
+            &target.texture,
+            dest.x,
+            dest.y,
+            WHITE,
+            DrawTextureParams {
+                dest_size: Some(vec2(dest.w, dest.h)),
+                flip_y: true,
+                ..Default::default()
+            },
+        );
+        frame += 1;
+        let done = quit || args.frames.is_some_and(|n| frame >= n);
+        if done {
+            if let Some(path) = &args.capture {
+                target
+                    .texture
+                    .get_texture_data()
+                    .export_png(&path.to_string_lossy());
+            }
+            next_frame().await;
+            break;
+        }
+        next_frame().await;
+    }
+    rt.cleanup();
+    Ok(())
+}
