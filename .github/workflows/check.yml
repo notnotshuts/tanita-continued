@@ -18,3 +18,11 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
       - run: cargo run --locked -p tanita -- example.toml
+      - if: runner.os == 'Linux'
+        name: Exercise Python audio against decoded WAV samples
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          cargo build --locked -p script
+          ln -sf libscript.so target/debug/Tanita2.so
+          PYTHONPATH=target/debug python3 python/test_sound.py

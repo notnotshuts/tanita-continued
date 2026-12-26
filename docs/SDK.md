@@ -44,3 +44,21 @@ media::audio выдаёт чередующиеся каналы f32 48 кГц, m
 
 ## Форматы и расширение
 См. [исследование](RESEARCH.md), [матрицу](COMPATIBILITY.md), [редактор](STUDIO.md) и [ограничения](ISSUES.md). Изменения форматов сопровождайте независимыми образцами и тестами на обрезанные входы. Не включайте материалы игр без разрешения.
+
+## Управление звуком из Python
+Для прямого пути нужен установленный FFmpeg. Из корня проекта с импортируемым Tanita2:
+
+```python
+import Tanita2 as t
+obj = t.GameObject()
+obj.add_sound("button", "demo/switch.wav")
+sound = obj.sounds["button"]
+sound.volume = 75
+sound.nonpositionable = True
+sound.play()
+obj.update_sounds(0)
+samples = t.mix_audio(sound.frames)
+assert any(samples)
+```
+
+mix_audio принимает от 1 до 48000 стереопар и возвращает список L, R, L, R. Для длинного воспроизведения запрашивайте небольшие блоки, перед каждым вызывайте update_sounds или render. Для продолжения без обновлений задайте prolonged=True. Громкость 0–100, панорама от −100 до 100, pitch положительный. stop сохраняет позицию, rewind сбрасывает. Проверка на Linux после сборки cdylib описана в README.

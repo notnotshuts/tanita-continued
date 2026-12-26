@@ -9,17 +9,20 @@ struct Quest {
     world: Py<script::Session>,
 }
 impl Quest {
-    fn new() -> PyResult<Self> {
+    fn new(clip: Option<&std::path::Path>) -> PyResult<Self> {
         Python::attach(|py| {
             script::install(py)?;
             let code = std::ffi::CString::new(include_str!("../../../demo/quest.py")).unwrap();
             let m = PyModule::from_code(py, &code, c"quest.py", c"quest")?;
-            let instance = m.getattr("Quest")?.call0()?;
+            let instance = m.getattr("Quest")?.call1((clip,))?;
             Ok(Self {
                 world: instance.getattr("world")?.extract()?,
                 instance: instance.unbind(),
             })
         })
+    }
+    fn audio_block(&self) -> PyResult<Vec<f32>> {
+        Python::attach(|py| self.instance.call_method0(py, "audio_block")?.extract(py))
     }
     fn step(
         &self,
@@ -76,8 +79,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let clip = media::Video::open(&root.join("signal.ogv"))?;
     let scope = Texture2D::from_rgba8(320, 180, clip.at(media::Clock(0)));
-    let effect = media::audio(&root.join("switch.wav"))?;
-    let mut mixer = media::Mixer::default();
+    let effect = root.join("switch.wav");
     #[cfg(feature = "audio")]
     let output = output()?;
     let renderer = Renderer::new()?;
@@ -87,7 +89,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     nodes.push(hud);
     let mut camera = Vec2::ZERO;
     let mut last_frame = None;
-    let mut quest = Quest::new()?;
+    let mut quest = Quest::new(Some(&effect))?;
     let mut ticks = 0;
     let mut start = None;
     loop {
@@ -95,7 +97,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             break;
         }
         if is_key_pressed(KeyCode::R) {
-            quest = Quest::new()?;
+            quest = Quest::new(Some(&effect))?;
             ticks = 0;
             start = None;
             camera = Vec2::ZERO;
@@ -131,11 +133,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ticks = now;
         if sound {
             println!("{ticks} {prompt}");
-            mixer.play(0, media::Bus::Effect, effect.clone(), 0.55)?;
-            let mut buf = vec![[0.; 2]; effect.len() / 2];
-            mixer.mix(&mut buf);
+            let samples = quest.audio_block()?;
+            if replay && !samples.iter().any(|v| v.abs() > 0.0001) {
+                return Err("silent Python effect in replay".into());
+            }
             #[cfg(feature = "audio")]
-            output.queue_audio(buf.as_flattened())?;
+            output.queue_audio(&samples)?;
         }
         let lit = state == State::Lit;
         if lit {
@@ -235,7 +238,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[test]
 fn compare_script_with_rust() -> PyResult<()> {
-    let quest = Quest::new()?;
+    let quest = Quest::new(None)?;
     let mut native = game::Game::default();
     for i in 0..50 {
         let click = match i {

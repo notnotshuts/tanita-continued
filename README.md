@@ -32,3 +32,5 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 Проект находится на стадии проверяемого прототипа. Реализована часть оригинального API. Матрица содержит результаты для конкретных форматов и платформ. Для запуска команд из корня установите Rust stable, Python 3.12 с заголовками, FFmpeg и, для звука, SDL2 development. Читайте [SDK](docs/SDK.md), [проверку безопасности](docs/SECURITY.md) и [условия поставки](docs/LICENSES.md).
 
 Внутреннюю сборку создают команды `cargo build --release --locked --bins` и `python3 tools/package.py`. Для Linux со звуком добавьте к первой команде `--features beacon/audio`. В архив включены только программы, собственные данные и уведомления. Публикация не автоматизирована.
+
+Проверка аудио из Python после подключения Tanita2 на Linux — `PYTHONPATH=target/debug python3 python/test_sound.py`. Требуется FFmpeg. Пример управления голосом находится в [SDK](docs/SDK.md).

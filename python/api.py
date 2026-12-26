@@ -4,21 +4,28 @@ import weakref as _weakref
 from enum import IntEnum as _IntEnum
 
 session = Session()
+_voices = _weakref.WeakSet()
+
+
+def mix_audio(frames):
+    """Return interleaved stereo PCM for the host, at 48 kHz."""
+    return _mix_audio(session, list(_voices), frames)
+
 pause = session.pause
 resume = session.resume
 quit_game = session.quit_game
 
 
 def set_sound_volume(value):
-    session.volume(0, value)
+    session.volume(0, value / 100)
 
 
 def set_music_volume(value):
-    session.volume(1, value)
+    session.volume(1, value / 100)
 
 
 def set_video_volume(value):
-    session.volume(2, value)
+    session.volume(2, value / 100)
 
 
 def empty_function(*args, **kwargs):
@@ -130,6 +137,27 @@ class GameObject:
         for child in list(self.objects.values()):
             child.update(dt)
 
+    def _add_voice(self, name, path, music):
+        if isinstance(path, ResourceId):
+            path = path.path
+        if not isinstance(path, (str, bytes)) and not hasattr(path, "__fspath__"):
+            raise ValueError("sound requires a direct file path")
+        sound = _load_sound(path, music)
+        if name in self.sounds:
+            self.sounds[name].rewind()
+        self.sounds[name] = sound
+        _voices.add(sound)
+
+    def add_sound(self, name, path):
+        self._add_voice(name, path, False)
+
+    def add_music(self, name, path):
+        self._add_voice(name, path, True)
+
+    def add_streaming_sound(self, name, path):
+        # The legacy registration aliases the same loadSound operation.
+        self._add_voice(name, path, False)
+
     def update_sounds(self, dt):
         for sound in self.sounds.values():
             sound.position = self.absolute_position
@@ -143,6 +171,8 @@ class GameObject:
         for obj in list(self.objects.values()):
             obj._release()
         self.objects.clear()
+        for sound in self.sounds.values():
+            sound.rewind()
         self.sounds.clear()
 
 

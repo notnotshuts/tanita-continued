@@ -95,10 +95,10 @@ pub enum Bus {
     Music,
     Video,
 }
+mod voice;
+pub use voice::Voice;
 struct Channel {
-    samples: Vec<f32>,
-    pos: usize,
-    gain: f32,
+    voice: Voice,
     bus: Bus,
 }
 pub struct Mixer {
@@ -115,18 +115,15 @@ impl Default for Mixer {
 }
 impl Mixer {
     pub fn play(&mut self, slot: usize, bus: Bus, samples: Vec<f32>, gain: f32) -> io::Result<()> {
-        if slot >= 64 || !samples.len().is_multiple_of(2) || !gain.is_finite() {
+        if slot >= 64 {
             return Err(io::Error::other("invalid channel"));
         }
         if slot >= self.channels.len() {
             self.channels.resize_with(slot + 1, || None)
         }
-        self.channels[slot] = Some(Channel {
-            samples,
-            pos: 0,
-            gain,
-            bus,
-        });
+        let mut voice = Voice::new(samples, gain)?;
+        voice.play();
+        self.channels[slot] = Some(Channel { voice, bus });
         Ok(())
     }
     pub fn stop(&mut self, slot: usize) {
@@ -138,15 +135,14 @@ impl Mixer {
         out.fill([0.; 2]);
         for slot in &mut self.channels {
             let Some(c) = slot else { continue };
-            let gain = c.gain * self.volume[c.bus as usize];
-            for (dst, s) in out.as_flattened_mut().iter_mut().zip(&c.samples[c.pos..]) {
-                *dst += gain * s;
-                c.pos += 1;
-            }
-            if c.pos == c.samples.len() {
+            c.voice.add_to(out, self.volume[c.bus as usize]);
+            if !c.voice.playing {
                 *slot = None
             }
         }
+        Self::finish(out);
+    }
+    pub fn finish(out: &mut [[f32; 2]]) {
         for s in out.as_flattened_mut() {
             *s = if s.is_finite() { s.clamp(-1., 1.) } else { 0. }
         }

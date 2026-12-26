@@ -1,3 +1,4 @@
+mod sound;
 use game::{Game, Region, vec2};
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyModule};
 use std::time::Duration;
@@ -143,6 +144,9 @@ fn _texture<'py>(
 pub fn tanita2(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Vector>()?;
     m.add_class::<Session>()?;
+    m.add_class::<sound::Sound>()?;
+    m.add_function(wrap_pyfunction!(sound::_load_sound, m)?)?;
+    m.add_function(wrap_pyfunction!(sound::_mix_audio, m)?)?;
     m.add_function(wrap_pyfunction!(_inside, m)?)?;
     m.add_function(wrap_pyfunction!(_points, m)?)?;
     m.add_function(wrap_pyfunction!(_texture, m)?)?;

@@ -2,8 +2,14 @@ import Tanita2 as t
 
 
 class Quest:
-    def __init__(self):
-        self.world = t.Session()
+    def __init__(self, clip=None):
+        self.world = t.session
+        self.effects = t.GameObject()
+        if clip is not None:
+            self.effects.add_sound("switch", clip)
+            switch = self.effects.sounds["switch"]
+            switch.nonpositionable = True
+            switch.volume = 55
         self.prompt = "The ferry is lost in fog. Find the lens."
         self.history = []
 
@@ -21,4 +27,13 @@ class Quest:
                 "BeaconOn": "Signal received. The ferry is safe.",
             }[event]
             sound = True
+        if sound and "switch" in self.effects.sounds:
+            switch = self.effects.sounds["switch"]
+            switch.rewind()
+            switch.play()
         return self.prompt, sound
+
+    def audio_block(self):
+        switch = self.effects.sounds["switch"]
+        self.effects.update_sounds(0)
+        return t.mix_audio(switch.frames)
