@@ -337,6 +337,7 @@ pub fn tanita2(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Session>()?;
     m.add_class::<sound::Sound>()?;
     m.add_function(wrap_pyfunction!(sound::_load_sound, m)?)?;
+    m.add_function(wrap_pyfunction!(sound::_load_streaming_sound, m)?)?;
     m.add_function(wrap_pyfunction!(sound::_load_archive_sound, m)?)?;
     m.add_function(wrap_pyfunction!(sound::_mix_audio, m)?)?;
     m.add_function(wrap_pyfunction!(_hash, m)?)?;

@@ -277,7 +277,9 @@ pub enum Bus {
     Music,
     Video,
 }
+mod stream;
 mod voice;
+pub use stream::StreamVoice;
 pub use voice::Voice;
 struct Channel {
     voice: Voice,

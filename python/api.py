@@ -217,7 +217,7 @@ class GameObject:
         for child in list(self.objects.values()):
             child.update(dt)
 
-    def _add_voice(self, name, path, music):
+    def _add_voice(self, name, path, music, streaming=False):
         if _is_archive_id(path):
             sound = _load_archive_sound(session, _resolve_dir_hash(path.path), None, music)
         else:
@@ -225,7 +225,8 @@ class GameObject:
                 path = path.path
             if not isinstance(path, (str, bytes)) and not hasattr(path, "__fspath__"):
                 raise ValueError("sound requires a direct file path")
-            sound = _load_sound(path, music)
+            use_stream = streaming or (music and str(path).lower().endswith((".ogg", ".ogm")))
+            sound = _load_streaming_sound(path, music) if use_stream else _load_sound(path, music)
         if name in self.sounds:
             self.sounds[name].rewind()
         self.sounds[name] = sound
@@ -238,8 +239,7 @@ class GameObject:
         self._add_voice(name, path, True)
 
     def add_streaming_sound(self, name, path):
-        # The legacy registration aliases the same loadSound operation.
-        self._add_voice(name, path, False)
+        self._add_voice(name, path, False, streaming=True)
 
     def update_sounds(self, dt):
         for sound in self.sounds.values():
@@ -1102,3 +1102,6 @@ class TextRenderObject(GameObject):
         self._sequence = None
         self._glyphs.clear()
         super()._release()
+
+
+__all__ = [name for name in list(globals()) if not name.startswith("_")]

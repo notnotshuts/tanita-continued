@@ -72,6 +72,33 @@ def test_voice():
     gc.collect()
     assert weak() is None
 
+    # T16: Streaming audio (WAV & Ogg)
+    s_obj = t.GameObject()
+    s_obj.add_streaming_sound("sw", clip)
+    st = s_obj.sounds["sw"]
+    st.volume = 100
+    st.nonpositionable = True
+    st.prolonged = True
+    st.play()
+    sblk = t.mix_audio(200)
+    assert any(abs(v) > 1e-4 for v in sblk)
+    st.stop()
+    assert not any(t.mix_audio(100))
+    st.play()
+    assert any(abs(v) > 1e-4 for v in t.mix_audio(200))
+    st.rewind()
+    assert not st.is_playing
+    ogv = str(Path(__file__).resolve().parents[1] / "demo/signal.ogv")
+    s_obj.add_streaming_sound("og", ogv)
+    og = s_obj.sounds["og"]
+    og.volume = 100
+    og.nonpositionable = True
+    og.prolonged = True
+    og.looped = True
+    og.play()
+    assert len(t.mix_audio(512)) == 1024
+    s_obj._release()
+
 
 if __name__ == "__main__":
     test_voice()

@@ -1,5 +1,4 @@
-mod sprites;
-use ::scene::{Renderer, harbor::*, pointer};
+use ::scene::{Renderer, SpriteBatch, SpriteCmd, harbor::*, pointer};
 use game::State;
 use macroquad::prelude::*;
 use pyo3::{prelude::*, types::PyModule};
@@ -22,12 +21,26 @@ impl Quest {
             })
         })
     }
-    fn prepare(&self, batch: &mut sprites::Batch, dt: Duration, at: Vec2) -> PyResult<()> {
+    fn prepare(&self, batch: &mut SpriteBatch, dt: Duration, at: Vec2) -> PyResult<()> {
         Python::attach(|py| {
             self.instance
                 .call_method1(py, "draw", (dt.as_secs_f64(), at.x, at.y))?;
             let commands = std::mem::take(&mut self.world.borrow_mut(py).sprites);
-            batch.prepare(py, commands);
+            let cmds = commands
+                .iter()
+                .map(|s| {
+                    let bytes = s.pixels.bind(py);
+                    SpriteCmd {
+                        key: bytes.as_ptr() as usize,
+                        size: s.size,
+                        corners: s.corners,
+                        opacity: s.opacity,
+                        layer: s.layer,
+                        pixels: bytes.as_bytes(),
+                    }
+                })
+                .collect();
+            batch.prepare(cmds);
             Ok(())
         })
     }
@@ -100,7 +113,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut camera = Vec2::ZERO;
     let mut last_frame = None;
     let mut quest = Quest::new(Some(&effect))?;
-    let mut sprites = sprites::Batch::default();
+    let mut sprites = SpriteBatch::default();
     let mut ticks = 0;
     let mut start = None;
     loop {
@@ -108,7 +121,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             break;
         }
         if is_key_pressed(KeyCode::R) {
-            sprites = sprites::Batch::default();
+            sprites = SpriteBatch::default();
             quest = Quest::new(Some(&effect))?;
             ticks = 0;
             start = None;

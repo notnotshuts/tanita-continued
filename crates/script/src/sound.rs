@@ -2,10 +2,91 @@ use super::{Session, Vector};
 use pyo3::{exceptions::PyValueError, prelude::*};
 use std::path::PathBuf;
 
+enum Source {
+    Buffered(media::Voice),
+    Stream(media::StreamVoice),
+}
+impl Source {
+    fn pitch(&self) -> f32 {
+        match self {
+            Self::Buffered(v) => v.pitch,
+            Self::Stream(s) => s.pitch,
+        }
+    }
+    fn set_pitch(&mut self, value: f32) {
+        match self {
+            Self::Buffered(v) => v.pitch = value,
+            Self::Stream(s) => s.pitch = value,
+        }
+    }
+    fn looped(&self) -> bool {
+        match self {
+            Self::Buffered(v) => v.looped,
+            Self::Stream(s) => s.looped,
+        }
+    }
+    fn set_looped(&mut self, value: bool) {
+        match self {
+            Self::Buffered(v) => v.looped = value,
+            Self::Stream(s) => s.looped = value,
+        }
+    }
+    fn frames(&self) -> usize {
+        match self {
+            Self::Buffered(v) => v.frames(),
+            Self::Stream(s) => s.frames(),
+        }
+    }
+    fn is_playing(&self) -> bool {
+        match self {
+            Self::Buffered(v) => v.playing,
+            Self::Stream(s) => s.playing,
+        }
+    }
+    fn is_over(&self) -> bool {
+        match self {
+            Self::Buffered(v) => v.crossed_end,
+            Self::Stream(s) => s.crossed_end,
+        }
+    }
+    fn play(&mut self) {
+        match self {
+            Self::Buffered(v) => v.play(),
+            Self::Stream(s) => s.play(),
+        }
+    }
+    fn stop(&mut self) {
+        match self {
+            Self::Buffered(v) => v.playing = false,
+            Self::Stream(s) => s.playing = false,
+        }
+    }
+    fn rewind(&mut self) {
+        match self {
+            Self::Buffered(v) => v.rewind(),
+            Self::Stream(s) => s.rewind(),
+        }
+    }
+    fn add_to(&mut self, out: &mut [[f32; 2]], pan: f32, gain: f32, master: f32) {
+        match self {
+            Self::Buffered(v) => {
+                v.pan = pan;
+                v.gain = gain;
+                v.add_to(out, master);
+            }
+            Self::Stream(s) => {
+                s.pan = pan;
+                s.gain = gain;
+                s.add_to(out, master);
+            }
+        }
+    }
+}
+
 /// A Python-owned voice. GameObject holds the strong reference.
 #[pyclass(module = "Tanita2", weakref)]
 pub struct Sound {
-    voice: media::Voice,
+    source: Source,
     #[pyo3(get, set)]
     position: Py<Vector>,
     #[pyo3(get, set)]
@@ -18,9 +99,9 @@ pub struct Sound {
     pan: i32,
 }
 
-pub(crate) fn from_samples(py: Python<'_>, samples: Vec<f32>, music: bool) -> PyResult<Sound> {
+fn new_sound(py: Python<'_>, source: Source, music: bool) -> PyResult<Sound> {
     Ok(Sound {
-        voice: media::Voice::new(samples, 0.)?,
+        source,
         position: Py::new(py, Vector { x: 0., y: 0. })?,
         prolonged: false,
         nonpositionable: false,
@@ -31,10 +112,20 @@ pub(crate) fn from_samples(py: Python<'_>, samples: Vec<f32>, music: bool) -> Py
     })
 }
 
+pub(crate) fn from_samples(py: Python<'_>, samples: Vec<f32>, music: bool) -> PyResult<Sound> {
+    new_sound(py, Source::Buffered(media::Voice::new(samples, 0.)?), music)
+}
+
 #[pyfunction]
 pub fn _load_sound(py: Python<'_>, path: PathBuf, music: bool) -> PyResult<Sound> {
     let samples = py.detach(|| media::audio(&path))?;
     from_samples(py, samples, music)
+}
+
+#[pyfunction]
+pub fn _load_streaming_sound(py: Python<'_>, path: PathBuf, music: bool) -> PyResult<Sound> {
+    let stream = media::StreamVoice::new(path, 0.)?;
+    new_sound(py, Source::Stream(stream), music)
 }
 
 #[pyfunction]
@@ -83,45 +174,45 @@ impl Sound {
     }
     #[getter]
     fn pitch(&self) -> f32 {
-        self.voice.pitch
+        self.source.pitch()
     }
     #[setter]
     fn set_pitch(&mut self, value: f32) -> PyResult<()> {
         if !value.is_finite() || value <= 0. {
             return Err(PyValueError::new_err("pitch must be finite and positive"));
         }
-        self.voice.pitch = value;
+        self.source.set_pitch(value);
         Ok(())
     }
     #[getter]
     fn looped(&self) -> bool {
-        self.voice.looped
+        self.source.looped()
     }
     #[setter]
     fn set_looped(&mut self, value: bool) {
-        self.voice.looped = value
+        self.source.set_looped(value)
     }
     #[getter]
     fn frames(&self) -> usize {
-        self.voice.frames()
+        self.source.frames()
     }
     #[getter]
     fn is_playing(&self) -> bool {
-        self.voice.playing
+        self.source.is_playing()
     }
     #[getter]
     fn is_over(&self) -> bool {
-        self.voice.crossed_end
+        self.source.is_over()
     }
     fn play(&mut self) {
         self.queued = true;
-        self.voice.play()
+        self.source.play()
     }
     fn stop(&mut self) {
-        self.voice.playing = false
+        self.source.stop()
     }
     fn rewind(&mut self) {
-        self.voice.rewind()
+        self.source.rewind()
     }
     fn render(&mut self) {
         self.queued = true
@@ -129,7 +220,7 @@ impl Sound {
 }
 impl Sound {
     fn accumulate(&mut self, py: Python<'_>, out: &mut [[f32; 2]], levels: [f32; 3]) {
-        if !self.queued && !self.prolonged && self.voice.playing {
+        if !self.queued && !self.prolonged && self.source.is_playing() {
             self.rewind()
         }
         self.queued = false;
@@ -141,9 +232,9 @@ impl Sound {
             let dy = p.y - 384.;
             (512. / dx.hypot(dy).max(512.), dx / 1024.)
         };
-        self.voice.pan = (self.pan as f32 / 100. + offset).clamp(-1., 1.);
-        self.voice.gain = self.volume as f32 / 100. * distance;
-        self.voice.add_to(out, levels[self.group]);
+        let pan = (self.pan as f32 / 100. + offset).clamp(-1., 1.);
+        let gain = self.volume as f32 / 100. * distance;
+        self.source.add_to(out, pan, gain, levels[self.group]);
     }
 }
 #[pyfunction]

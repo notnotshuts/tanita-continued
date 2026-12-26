@@ -382,3 +382,31 @@ with TemporaryDirectory() as fd:
     txt.disableCenterAlign()
     txt._release()
     assert txt.sequence is None
+
+# T16: Core modules (Point, Regions, Cursor, Location) and layered sprite submission
+pt = Core.Point()
+assert abs(pt.distance(t.vec2(0, 0), t.vec2(3, 4)) - 5.0) < 1e-6
+cur = Core.Cursor()
+cur.position = t.vec2(5, 5)
+r_hot = Core.Region()
+r_hot.extend([t.vec2(0, 0), t.vec2(10, 0), t.vec2(10, 10), t.vec2(0, 10)])
+r_hot.set_cursor(Core.CURSOR_TAKE)
+cur.append(r_hot, priority=1)
+cur.process(clicked=(True, False, False))
+assert r_hot.over and r_hot.enter and r_hot.click and cur.state == Core.CURSOR_TAKE
+cur.position = t.vec2(50, 50)
+cur.process()
+assert not r_hot.over and r_hot.exit and cur.state == Core.CURSOR_NORMAL
+loc = Core.Location()
+loc.on_message("Disable")
+loc.on_message("Enable")
+wk = Core.WalkRegion()
+wk.extend([t.vec2(0, 0), t.vec2(40, 0), t.vec2(40, 40), t.vec2(0, 40)])
+blk = Core.BlockRegion()
+blk.disable()
+assert not blk.is_active
+blk.enable()
+assert blk.is_active and str(id(blk)) in wk.block_regions
+t.session.begin_frame()
+t.session._draw(bytes([255, 0, 0, 255]) * 4, (2, 2), [(0., 0.), (2., 0.), (2., 2.), (0., 2.)], 1., 10)
+assert t.session.pending_sprites == 1

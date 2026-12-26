@@ -22,4 +22,6 @@ T13. Переменная скорость `Path`, реверс и провер�
 
 T14. Совместимость с реальными архивами `TOC`/`PAK` и медиапотоками (`rlelib` RLE, упакованный `WAV`, `RGN0` при `kind=6`, `xOggS` и утилита `inspect`) — проверена на синтетических тестах и локальной выборке из 16 821 записей (вне репозитория).
 
-T15. Архивные ресурсы в Python (`mount_archive`, `ResourceId` по имени/хешу, DDS `bounds`), чистый Rust WAV PCM-декодер, `TextRenderObject`, `add_sound_sequence`, `add_video_sound_sequence`, `objects_dict_with_nodes`, эффекты и системные функции (`show_cursor`, `setCursorAcceleration`, `save_screenshot`) — проверены; **152/184** статических имён (остальные 32 — поля экземпляров). Далее T16 — потоковое аудио, общий GPU-адаптер спрайтов и модули `Core`.
+T15. Архивные ресурсы в Python (`mount_archive`, `ResourceId` по имени/хешу, DDS `bounds`), чистый Rust WAV PCM-декодер, `TextRenderObject`, `add_sound_sequence`, `add_video_sound_sequence`, `objects_dict_with_nodes`, эффекты и системные функции (`show_cursor`, `setCursorAcceleration`, `save_screenshot`) — проверены; **152/184** статических имён (остальные 32 — поля экземпляров).
+
+T16. Потоковое аудио `StreamVoice` (ленивый FFmpeg, поддержка `xOggS`, пауза/цикл/завершение без зомби-процессов), общий GPU-адаптер `scene::SpriteBatch` (сортировка слоёв + LRU-кеш) и модули `Core/{Point,Regions,Cursor,Location}` — проверены. Далее T17 — ускорение fuzz-теста, пересборка release-пакета и финальная сквозная проверка.

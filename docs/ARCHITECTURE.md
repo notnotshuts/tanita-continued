@@ -45,3 +45,6 @@ LayerImage и AnimatedObject передают кадры через Sequence.ren
 
 ## T15 · Архивные ресурсы Python и TextRenderObject
 `Session` владеет необязательным `resources::Archive` (`mount_archive`/`unmount_archive`), флагами курсора и запросом скриншота. Python-слой разрешает строковые и числовые `ResourceId` через `_archive_points`, `_archive_texture` и `_load_archive_sound` (с откатом `4→5→6` и чистым Rust-декодером PCM WAV). `Sequence` дедуплицирует кадры, учитывает DDS `bounds`, `layer` и звуковые события кадров/видео; `TextRenderObject` рисует глифы с метриками и выравниванием.
+
+## T16 · Потоковое аудио, SpriteBatch и Core
+`media::StreamVoice` буферизует до 48 000 стереокадров из FFmpeg по требованию (`add_streaming_sound` и `.ogg`/`.ogm` в `add_music`). `scene::SpriteBatch` принимает pyo3-независимые `SpriteCmd`, сортирует стабильно по `layer` и кеширует текстуры по `(key, size)` в LRU. В `python/Core` добавлены `Point`, `Regions`, `Cursor` и `Location`.
