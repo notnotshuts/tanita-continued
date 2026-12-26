@@ -74,7 +74,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "audio")]
     let output = output()?;
     let renderer = Renderer::new()?;
-    let nodes = layers();
+    let mut nodes = layers();
+    let mut hud = ::scene::Node::new(Part::Hud, 10, Vec2::ZERO);
+    hud.parallax = 0.;
+    nodes.push(hud);
+    let mut camera = Vec2::ZERO;
+    let mut last_frame = None;
     let mut quest = Quest::new()?;
     let mut ticks = 0;
     let mut start = None;
@@ -86,15 +91,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             quest = Quest::new()?;
             ticks = 0;
             start = None;
+            camera = Vec2::ZERO;
+            last_frame = None;
         }
-        let mouse = pointer(
-            vec2(screen_width(), screen_height()),
-            mouse_position().into(),
-        );
+        let mouse = camera
+            + pointer(
+                vec2(screen_width(), screen_height()),
+                mouse_position().into(),
+            );
         let lens = area.contains(mouse);
-        let target = if is_key_pressed(KeyCode::Left) || replay && ticks == 0 {
+        let target = if is_key_pressed(KeyCode::Left)
+            || is_key_pressed(KeyCode::A)
+            || replay && ticks == 0
+        {
             Some(vec2(310., 410.))
-        } else if is_key_pressed(KeyCode::Right) || replay && ticks == 100 {
+        } else if is_key_pressed(KeyCode::Right)
+            || is_key_pressed(KeyCode::D)
+            || replay && ticks == 100
+        {
             Some(vec2(705., 235.))
         } else if is_mouse_button_pressed(MouseButton::Left) {
             Some(mouse)
@@ -119,28 +133,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let lit = state == State::Lit;
         if lit {
             let elapsed = ticks - *start.get_or_insert(ticks);
-            let frame = clip.at(media::Clock((elapsed % 200) as usize * 480));
-            scope.update_from_bytes(320, 180, frame);
+            let clock = media::Clock((elapsed % 200) as usize * 480);
+            let frame = clock.frame(media::FPS);
+            if last_frame != Some(frame) {
+                scope.update_from_bytes(320, 180, clip.at(clock));
+                last_frame = Some(frame);
+            }
         }
-        renderer.render(&nodes, Vec2::ZERO, |part, a| {
+        camera = ::scene::follow(camera, vec2((p.x - 460.) * 0.065, 0.), dt.as_secs_f32());
+        renderer.render(&nodes, camera, |part, a| {
             paint(part, a, ticks as f32 * 0.01, lit);
             if matches!(part, Part::Shore) {
-                draw_rectangle(0., 455., 960., 85., Color::from_hex(0x0b1224));
-                draw_rectangle(0., 455., 960., 1., Color::from_hex(0x38435d));
-                draw_text("NORTH PIER", 34., 44., 23., Color::from_hex(0xffcf84));
-                draw_text("01    /    BEACON", 34., 66., 16., LIGHTGRAY);
-                draw_text(&prompt, 34., 491., 26., WHITE);
-                draw_text(
-                    if lit {
-                        "R   Replay     /     Esc   Exit"
-                    } else {
-                        "Click a target     /     Left   Lens     /     Right   Tower"
-                    },
-                    34.,
-                    519.,
-                    17.,
-                    LIGHTGRAY,
-                );
                 draw_circle(p.x, p.y - 39., 8., BEIGE);
                 draw_rectangle(p.x - 9., p.y - 47., 18., 7., ORANGE);
                 draw_line(p.x - 11., p.y - 41., p.x + 12., p.y - 41., 3., ORANGE);
@@ -179,6 +182,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     draw_circle(pos.x, pos.y, 7., SKYBLUE);
                     draw_circle(pos.x - 2., pos.y - 3., 2., WHITE);
                 }
+            }
+            if matches!(part, Part::Hud) {
+                draw_rectangle(0., 455., 960., 85., Color::from_hex(0x0b1224));
+                draw_rectangle(0., 455., 960., 1., Color::from_hex(0x38435d));
+                draw_text("NORTH PIER", 34., 44., 23., Color::from_hex(0xffcf84));
+                draw_text("01    /    BEACON", 34., 66., 16., LIGHTGRAY);
+                draw_text(&prompt, 34., 491., 26., WHITE);
+                draw_text(
+                    if lit {
+                        "R   Replay     /     Esc   Exit"
+                    } else {
+                        "Click a target     /     Left   Lens     /     Right   Tower"
+                    },
+                    34.,
+                    519.,
+                    17.,
+                    LIGHTGRAY,
+                );
                 if lit {
                     draw_texture_ex(
                         &scope,

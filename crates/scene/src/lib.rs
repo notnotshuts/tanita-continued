@@ -92,7 +92,16 @@ pub struct Renderer {
 }
 impl Renderer {
     pub fn new() -> Result<Self, macroquad::Error> {
-        let target = render_target(960, 540);
+        let scale = if cfg!(target_arch = "wasm32") {
+            1
+        } else {
+            std::env::var("TANITA_SCALE")
+                .ok()
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or_else(|| ((screen_width() * screen_dpi_scale()) / 960.).ceil() as u32)
+                .clamp(1, 4)
+        };
+        let target = render_target(960 * scale, 540 * scale);
         let grade = load_material(
             ShaderSource::Glsl {
                 vertex: include_str!("screen.vert"),
@@ -130,9 +139,20 @@ impl Renderer {
         gl_use_default_material();
     }
 }
+pub fn follow(current: Vec2, goal: Vec2, dt: f32) -> Vec2 {
+    current.lerp(goal, 1. - (-dt.max(0.) * 4.).exp())
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn camera_timestep() {
+        let mut p = Vec2::ZERO;
+        for _ in 0..100 {
+            p = follow(p, Vec2::ONE, 0.01)
+        }
+        assert!(p.distance(follow(Vec2::ZERO, Vec2::ONE, 1.)) < 0.00001);
+    }
     #[test]
     fn hierarchy() {
         let mut n = Node::new(0, 2, vec2(7., 4.));

@@ -9,14 +9,24 @@ pub fn window() -> Conf {
     }
 }
 pub enum Part {
-    Sky,
+    Sky(Texture2D),
+    Hud,
     Sea,
     Tower,
     Light,
     Shore,
 }
 pub fn layers() -> Vec<Node<Part>> {
-    let mut sky = Node::new(Part::Sky, 0, Vec2::ZERO);
+    let mut gradient = Image::gen_image_color(1, 340, BLACK);
+    for i in 0..340 {
+        let f = i as f32 / 340.;
+        gradient.set_pixel(
+            0,
+            i,
+            Color::new(0.08 + 0.9 * f * f, 0.12 + 0.42 * f, 0.29 + 0.18 * f, 1.),
+        );
+    }
+    let mut sky = Node::new(Part::Sky(Texture2D::from_image(&gradient)), 0, Vec2::ZERO);
     sky.parallax = 0.1;
     let mut sea = Node::new(Part::Sea, 1, Vec2::ZERO);
     sea.parallax = 0.4;
@@ -34,17 +44,18 @@ fn hill(x: f32, y: f32, w: f32, h: f32, color: Color) {
 }
 pub fn paint(part: &Part, alpha: f32, t: f32, lit: bool) {
     match part {
-        Part::Sky => {
-            for i in 0..340 {
-                let f = i as f32 / 340.;
-                draw_rectangle(
-                    -80.,
-                    i as f32,
-                    1120.,
-                    1.2,
-                    Color::new(0.08 + 0.9 * f * f, 0.12 + 0.42 * f, 0.29 + 0.18 * f, 1.),
-                );
-            }
+        Part::Hud => {}
+        Part::Sky(texture) => {
+            draw_texture_ex(
+                texture,
+                -80.,
+                0.,
+                WHITE,
+                DrawTextureParams {
+                    dest_size: Some(vec2(1120., 340.)),
+                    ..Default::default()
+                },
+            );
             for i in 1..96 {
                 draw_circle(
                     (i * 179 % 960) as f32,

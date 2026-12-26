@@ -4,7 +4,11 @@ use macroquad::prelude::*;
 async fn main() {
     let renderer = Renderer::new().unwrap();
     let nodes = layers();
-    let capture = std::env::args().nth(1);
+    let capture = if cfg!(target_arch = "wasm32") {
+        None
+    } else {
+        std::env::args().nth(1)
+    };
     let mut frame = 0;
     loop {
         let t = if capture.is_some() {
