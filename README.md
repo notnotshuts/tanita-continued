@@ -12,3 +12,5 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 ```
 
 Команда tanita выполняет заданное число шагов симуляции без окна и ожидания реального времени. Файл TOML необязателен. По умолчанию tick_hz=60 и ticks=60. Уровень журнала задаёт RUST_LOG.
+
+`cargo run -p scene --example harbor` запускает сцену. Добавьте `-- frame.png` для сохранения контрольного кадра.
