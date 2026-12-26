@@ -1,0 +1,148 @@
+use super::*;
+use std::{
+    collections::HashMap,
+    fs::File,
+    io::{Seek, SeekFrom},
+    path::PathBuf,
+};
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub id: Id,
+    pub pack: u32,
+    pub unpacked: u32,
+    pub packed: u32,
+    pub offset: u32,
+    pub header: [u32; 7],
+}
+pub struct Index {
+    pub packs: u32,
+    files: HashMap<Id, Entry>,
+    first: HashMap<u32, Id>,
+}
+impl Index {
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        require(bytes.len() <= MAX_BYTES && bytes.len().is_multiple_of(4))?;
+        let mut words = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| u32::from_le_bytes(*b));
+        let mut word = || words.next().ok_or_else(|| invalid("truncated TOC"));
+        let packs = word()?;
+        let dirs = word()?;
+        require(packs > 0 && packs <= 65535 && dirs <= 262144)?;
+        let mut files = HashMap::new();
+        let mut first = HashMap::new();
+        for _ in 0..dirs {
+            let directory = word()?;
+            let count = word()?;
+            require(
+                count > 0
+                    && (count as usize) <= 524288 - files.len()
+                    && !first.contains_key(&directory),
+            )?;
+            for _ in 0..count {
+                let kind = word()?;
+                let frame = word()?;
+                let id = Id {
+                    directory,
+                    kind,
+                    frame: (frame != u32::MAX).then_some(frame),
+                };
+                let entry = Entry {
+                    id,
+                    pack: word()?,
+                    unpacked: word()?,
+                    packed: word()?,
+                    offset: word()?,
+                    header: [
+                        word()?,
+                        word()?,
+                        word()?,
+                        word()?,
+                        word()?,
+                        word()?,
+                        word()?,
+                    ],
+                };
+                require(
+                    (1..=6).contains(&kind)
+                        && (1..=packs).contains(&entry.pack)
+                        && [entry.packed, entry.unpacked]
+                            .iter()
+                            .all(|&n| (1..=MAX_BYTES).contains(&(n as usize))),
+                )?;
+                first.entry(directory).or_insert(id);
+                require(files.insert(id, entry).is_none())?;
+            }
+        }
+        require(words.next().is_none())?;
+        Ok(Self {
+            packs,
+            files,
+            first,
+        })
+    }
+    pub fn entry(&self, id: Id) -> Option<&Entry> {
+        if id.frame.is_some() {
+            self.files.get(&id)
+        } else {
+            self.files
+                .get(self.first.get(&id.directory)?)
+                .filter(|e| e.id.kind == id.kind)
+        }
+    }
+    pub fn entries(&self) -> impl Iterator<Item = &Entry> {
+        self.files.values()
+    }
+}
+impl Entry {
+    pub fn decode(&self, input: &[u8]) -> Result<Vec<u8>> {
+        let size = self.unpacked as usize;
+        require(
+            input.len() == self.packed as usize && input.len() <= MAX_BYTES && size <= MAX_BYTES,
+        )?;
+        if self.packed == self.unpacked {
+            return Ok(input.to_vec());
+        }
+        require(input.len() >= 11)?;
+        let dict = u32::from_le_bytes(input[2..6].try_into().unwrap());
+        require(dict <= 1 << 24)?;
+        let mut decoder =
+            lzma_rust2::LzmaReader::new_with_props(&input[6..], size as u64, input[1], dict, None)?;
+        let mut output = vec![0; size];
+        decoder.read_exact(&mut output)?;
+        Ok(output)
+    }
+}
+pub struct Archive {
+    index: Index,
+    dir: PathBuf,
+}
+impl Archive {
+    /// Directory containing Resource.toc and ResourceN.pak.
+    pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
+        let dir = dir.as_ref().to_owned();
+        let index = Index::parse(&direct(dir.join("Resource.toc"))?)?;
+        Ok(Self { index, dir })
+    }
+    pub fn index(&self) -> &Index {
+        &self.index
+    }
+    pub fn load(&self, id: Id) -> Result<Vec<u8>> {
+        let e = self
+            .index
+            .entry(id)
+            .ok_or_else(|| Error::from(ErrorKind::NotFound))?;
+        let mut file = File::open(self.dir.join(format!("Resource{}.pak", e.pack)))?;
+        require(u64::from(e.offset) + u64::from(e.packed) <= file.metadata()?.len())?;
+        file.seek(SeekFrom::Start(u64::from(e.offset)))?;
+        let mut data = vec![0; e.packed as usize];
+        file.read_exact(&mut data)?;
+        if e.unpacked == e.packed {
+            Ok(data)
+        } else {
+            e.decode(&data)
+        }
+    }
+}
