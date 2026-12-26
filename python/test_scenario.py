@@ -129,3 +129,34 @@ assert layer.sequence.bounding_box == t.vec2(4,4)
 assert layer.update(0) == bytes([255,0,0,255])*16
 layer._release()
 assert layer.sequence is None
+
+t.session.begin_frame()
+parent = t.GameObject()
+parent.position = t.vec2(100, 80)
+parent.rotation = 1.57079632679
+parent.scale = t.vec2(2, 3)
+parent.objects["sprite"] = layer
+layer.direct_load_image(root/"assets/coral.dds")
+layer.position = t.vec2(5, 10)
+parent.update(0)
+assert t.session.pending_sprites == 1
+assert layer.sequence.is_inside(t.vec2(64,94))
+assert not layer.sequence.is_inside(t.vec2(50,94))
+layer.sequence.horizontal_flip = True
+parent.update(0)
+assert layer.sequence.is_inside(t.vec2(64,94))
+assert t.session.pending_sprites == 2
+t.session.begin_frame()
+assert t.session.pending_sprites == 0
+anim = t.AnimatedObject()
+anim.add_sequence("glint", root/"lens", [0,1,2,3])
+anim.states["go"] = t.State("glint")
+anim.state = "go"
+anim.update(0.05)
+assert t.session.pending_sprites == 1 and anim.sequences["glint"].frame == 1
+try:
+    t.session._draw(b"bad", [4,4], [[0.,0.]]*4, 1.)
+except ValueError:
+    assert t.session.pending_sprites == 1
+else:
+    raise AssertionError("unvalidated texture")

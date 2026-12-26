@@ -43,3 +43,4 @@ Path_.cpp задаёт слабую ссылку на объект и интер
 
 ## T11 · Звук
 В !refactor/Engine/sound/sound.h начальные параметры равны volume=0, pan=0, group=0. doStop сохраняет позицию, doRewind обнуляет. !refactor/Python_.cpp задаёт уровни групп 0–2 в процентах. Sound::addToQueue в sound.cpp использует смещение относительно центра 1024×768 и радиус затухания 512. В lib/libflamenco/effect/volumepan.cpp панорамирование линейно уменьшает один канал. Все три метода GameObject_.cpp для добавления звука вызывают loadSound. Выбор группы Music в add_music является явным решением порта.
+T12. В !refactor/Sources/graphics/sequenceManager/sequenceBase.cpp:79–122 регистрация кадра отделена от рисования. Проверка попадания переводит точку в локальную систему и исключает правую и нижнюю границы. Отражение учитывает размер рамки.

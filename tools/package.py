@@ -21,7 +21,8 @@ with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED, strict_time
         z.write(binary, binary.name)
     for name in ["LICENSE", "docs/LICENSE.upstream", "docs/STUDIO.md", "docs/RUN.md",
                  "demo/lens.rgn", "demo/signal.ogv", "demo/switch.wav",
-                 "demo/orbit.json", "demo/assets/coral.dds"]:
+                 "demo/orbit.json", "demo/assets/coral.dds",
+                 *(f"demo/lens/{i}.png" for i in range(4))]:
         z.write(name)
     for pkg in deps:
         key = pkg["name"] + "-" + pkg["version"]

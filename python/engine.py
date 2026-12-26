@@ -22,6 +22,7 @@ def on_frame(dt, just_redraw, cursor_position, mouse_buttons):
         raise RuntimeError("engine not initialized")
     cursor, buttons = cursor_position, tuple(mouse_buttons)
     if not just_redraw:
+        Tanita2.session.begin_frame()
         Core.timer.update(dt)
         location.on_update(dt)
         Tanita2.session.advance(dt)

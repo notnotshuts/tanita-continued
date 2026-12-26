@@ -34,3 +34,5 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 Внутреннюю сборку создают команды `cargo build --release --locked --bins` и `python3 tools/package.py`. Для Linux со звуком добавьте к первой команде `--features beacon/audio`. В архив включены только программы, собственные данные и уведомления. Публикация не автоматизирована.
 
 Проверка аудио из Python после подключения Tanita2 на Linux — `PYTHONPATH=target/debug python3 python/test_sound.py`. Требуется FFmpeg. Пример управления голосом находится в [SDK](docs/SDK.md).
+
+В сборке T12 анимацией линзы и звуковыми эффектами Beacon управляет Python. Для контрольного снимка линзы задайте `TANITA_LENS_CAPTURE=frame.png` при запуске Beacon с `--replay`. Точка продолжения разработки — [HANDOFF](docs/HANDOFF.md).

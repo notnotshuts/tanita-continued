@@ -1,4 +1,5 @@
 import Tanita2 as t
+from pathlib import Path
 
 
 class Quest:
@@ -10,6 +11,16 @@ class Quest:
             switch = self.effects.sounds["switch"]
             switch.nonpositionable = True
             switch.volume = 55
+            self.lens = t.AnimatedObject()
+            directory = Path(clip).parent / "lens"
+            if not directory.is_dir():
+                raise FileNotFoundError(directory)
+            self.lens.add_sequence("glint", directory, [0, 1, 2, 3, 2, 1])
+            seq = self.lens.sequences["glint"]
+            seq.looped, seq.fps = True, 6
+            self.lens.states["ready"] = t.State("glint")
+            self.lens.state = "ready"
+            self.lens.scale = t.vec2(0.5, 0.5)
         self.prompt = "The ferry is lost in fog. Find the lens."
         self.history = []
 
@@ -37,3 +48,13 @@ class Quest:
         switch = self.effects.sounds["switch"]
         self.effects.update_sounds(0)
         return t.mix_audio(switch.frames)
+
+    def draw(self, dt, x, y):
+        self.world.begin_frame()
+        if self.world.state == "Dark":
+            self.lens.position = t.vec2(300, 400)
+        elif self.world.state == "Carrying":
+            self.lens.position = t.vec2(x, y-33)
+        else:
+            return
+        self.lens.update(dt)

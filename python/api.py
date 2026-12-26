@@ -1,5 +1,6 @@
 """Python conveniences built over native Tanita2 types."""
 import math as _math
+from pathlib import Path as _Path
 import weakref as _weakref
 from enum import IntEnum as _IntEnum
 
@@ -226,7 +227,12 @@ class AnimatedObject(GameObject):
         target.on_enter()
 
     def add_sequence(self, name, path, frames, compressed=True):
-        self.sequences[name] = Sequence(path, frames)
+        seq = Sequence(path, frames)
+        if isinstance(path, ResourceId):
+            path = path.path
+        if isinstance(path, (str, _Path)) and _Path(path).is_dir():
+            seq.load_frames(_Path(path))
+        self.sequences[name] = seq
 
     add_large_sequence = add_sequence
 
@@ -239,7 +245,7 @@ class AnimatedObject(GameObject):
                 self.state = nxt
             current.on_update(dt)
             if current.sequence:
-                self.sequences[current.sequence].render(dt)
+                self.sequences[current.sequence].render(dt, self)
         self.update_children(dt)
 
 
@@ -249,6 +255,12 @@ class Sequence:
         self.frames = tuple(range(frames)) if isinstance(frames, int) else tuple(frames)
         if not self.frames:
             raise ValueError("empty sequence")
+        self._images = ()
+        self.position = vec2(0, 0)
+        self.bounding_box = vec2(0, 0)
+        self.opacity = 1.0
+        self.horizontal_flip = self.vertical_flip = False
+        self._quad = None
         self.frame = 0
         self.fps = 24
         self.looped = self.reversed = False
@@ -267,7 +279,52 @@ class Sequence:
         self.is_playing = False
         self._phase = 0
 
-    def render(self, dt):
+    def load_frames(self, directory):
+        images, total = [], 0
+        for index in self.frames:
+            if not isinstance(index, int) or index < 0:
+                raise ValueError("expected nonnegative frame indices")
+            path = directory / f"{index}.dds"
+            if not path.is_file():
+                path = directory / f"{index}.png"
+            image = _texture(str(path))
+            total += len(image[2])
+            if total > 64 << 20:
+                raise ValueError("sequence exceeds 64 MiB")
+            images.append(image)
+        self._images = tuple(images)
+        self.bounding_box = vec2(*images[0][:2])
+
+    def _submit(self, image, owner):
+        w, h, rgba = image
+        left, right = 0, self.bounding_box.x
+        top, bottom = 0, self.bounding_box.y
+        if self.horizontal_flip:
+            left, right = right, left
+        if self.vertical_flip:
+            top, bottom = bottom, top
+        points = []
+        for x, y in ((left, top), (right, top), (right, bottom), (left, bottom)):
+            p = self.position + vec2(x, y)
+            if owner is not None:
+                p = owner._world(p)
+            points.append((p.x, p.y))
+        self._quad = points
+        session._draw(rgba, (w, h), points, self.opacity)
+
+    def is_inside(self, point):
+        if not self._quad:
+            return False
+        (x, y), (a, b), _, (c, d) = self._quad
+        a, b, c, d = a-x, b-y, c-x, d-y
+        det = a*d-b*c
+        if abs(det) < 1e-10:
+            return False
+        u = ((point.x-x)*d - (point.y-y)*c) / det
+        v = (a*(point.y-y) - b*(point.x-x)) / det
+        return 0 <= u < 1 and 0 <= v < 1
+
+    def render(self, dt, owner=None):
         if self.is_playing:
             self._phase += dt * self.fps
             steps = int(self._phase)
@@ -279,6 +336,8 @@ class Sequence:
             elif self.is_over:
                 self.frame = 0 if self.reversed else self.frame_count - 1
                 self.stop()
+        if self._images:
+            self._submit(self._images[self.frame], owner)
         return self.frames[self.frame]
 
 
@@ -483,15 +542,14 @@ class LayerImage(GameObject):
         self.direct_load_image(path, compressed)
 
     def direct_load_image(self, path, compressed=True):
-        w, h, rgba = _texture(path)
+        w, h, rgba = _texture(str(path))
         self.sequence = Sequence(path, (rgba,))
         self.sequence.bounding_box = vec2(w, h)
-        self.sequence.position = self.absolute_position
+        self.sequence._images = ((w, h, rgba),)
 
     def update(self, dt):
         if self.sequence is not None:
-            self.sequence.position = self.absolute_position
-            return self.sequence.render(dt)
+            return self.sequence.render(dt, self)
 
     def _release(self):
         self.sequence = None

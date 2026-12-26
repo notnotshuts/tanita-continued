@@ -61,11 +61,19 @@ impl Vector {
         format!("vec2({}, {})", self.x, self.y)
     }
 }
+/// One immutable RGBA frame and its transformed corners, in UV order.
+pub struct Sprite {
+    pub pixels: Py<pyo3::types::PyBytes>,
+    pub size: [u16; 2],
+    pub corners: [[f32; 2]; 4],
+    pub opacity: f32,
+}
 #[pyclass(module = "Tanita2")]
 #[derive(Default)]
 pub struct Session {
     pub game: Game,
     mixer: media::Mixer,
+    pub sprites: Vec<Sprite>,
     paused: bool,
     quit: bool,
 }
@@ -74,6 +82,40 @@ impl Session {
     #[new]
     fn new() -> Self {
         Self::default()
+    }
+    #[getter]
+    fn pending_sprites(&self) -> usize {
+        self.sprites.len()
+    }
+    fn begin_frame(&mut self) {
+        self.sprites.clear()
+    }
+    fn _draw(
+        &mut self,
+        pixels: &Bound<'_, pyo3::types::PyBytes>,
+        size: [u16; 2],
+        corners: [[f32; 2]; 4],
+        opacity: f32,
+    ) -> PyResult<()> {
+        let [w, h] = size;
+        if !(1..=8192).contains(&w)
+            || !(1..=8192).contains(&h)
+            || pixels.as_bytes().len() != usize::from(w) * usize::from(h) * 4
+            || !corners.iter().flatten().all(|v| v.is_finite())
+            || !opacity.is_finite()
+        {
+            return Err(PyValueError::new_err("invalid sprite"));
+        }
+        if self.sprites.len() >= 4096 {
+            return Err(PyValueError::new_err("draw queue full"));
+        }
+        self.sprites.push(Sprite {
+            pixels: pixels.clone().unbind(),
+            size,
+            corners,
+            opacity: opacity.clamp(0., 1.),
+        });
+        Ok(())
     }
     fn pause(&mut self) {
         self.paused = true

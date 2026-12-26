@@ -1,3 +1,4 @@
+mod sprites;
 use ::scene::{Renderer, harbor::*, pointer};
 use game::State;
 use macroquad::prelude::*;
@@ -19,6 +20,15 @@ impl Quest {
                 world: instance.getattr("world")?.extract()?,
                 instance: instance.unbind(),
             })
+        })
+    }
+    fn prepare(&self, batch: &mut sprites::Batch, dt: Duration, at: Vec2) -> PyResult<()> {
+        Python::attach(|py| {
+            self.instance
+                .call_method1(py, "draw", (dt.as_secs_f64(), at.x, at.y))?;
+            let commands = std::mem::take(&mut self.world.borrow_mut(py).sprites);
+            batch.prepare(py, commands);
+            Ok(())
         })
     }
     fn audio_block(&self) -> PyResult<Vec<f32>> {
@@ -90,6 +100,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut camera = Vec2::ZERO;
     let mut last_frame = None;
     let mut quest = Quest::new(Some(&effect))?;
+    let mut sprites = sprites::Batch::default();
     let mut ticks = 0;
     let mut start = None;
     loop {
@@ -97,6 +108,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             break;
         }
         if is_key_pressed(KeyCode::R) {
+            sprites = sprites::Batch::default();
             quest = Quest::new(Some(&effect))?;
             ticks = 0;
             start = None;
@@ -151,6 +163,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         camera = ::scene::follow(camera, vec2((p.x - 460.) * 0.065, 0.), dt.as_secs_f32());
+        quest.prepare(&mut sprites, dt, p)?;
         renderer.render(&nodes, camera, |part, a| {
             paint(part, a, ticks as f32 * 0.01, lit);
             if matches!(part, Part::Shore) {
@@ -169,29 +182,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 draw_rectangle(p.x - 9., p.y - 31., 18., 21., ORANGE);
                 draw_rectangle(p.x - 9., p.y - 20., 18., 3., GOLD);
-                if matches!(state, State::Dark | State::Carrying) {
-                    let pos = if state == State::Dark {
-                        vec2(312., 412.)
-                    } else {
-                        p + vec2(12., -21.)
-                    };
-                    if state == State::Dark {
-                        draw_circle_lines(
-                            pos.x,
-                            pos.y,
-                            if lens {
-                                23.
-                            } else {
-                                17. + (ticks as f32 * 0.04).sin() * 2.
-                            },
-                            2.,
-                            GOLD,
-                        );
-                    }
-                    draw_circle(pos.x, pos.y, 10., GOLD);
-                    draw_circle(pos.x, pos.y, 7., SKYBLUE);
-                    draw_circle(pos.x - 2., pos.y - 3., 2., WHITE);
+                if state == State::Dark {
+                    draw_circle_lines(
+                        312.,
+                        412.,
+                        if lens {
+                            23.
+                        } else {
+                            17. + (ticks as f32 * 0.04).sin() * 2.
+                        },
+                        2.,
+                        GOLD,
+                    );
                 }
+                sprites.draw();
             }
             if matches!(part, Part::Hud) {
                 draw_rectangle(0., 455., 960., 85., Color::from_hex(0x0b1224));
@@ -224,6 +228,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         });
+        if replay
+            && ticks == 10
+            && let Ok(path) = std::env::var("TANITA_LENS_CAPTURE")
+        {
+            get_screen_data().export_png(&path);
+        }
         if replay && ticks >= 500 {
             assert!(lit);
             if let Some(path) = std::env::var_os("TANITA_CAPTURE") {
