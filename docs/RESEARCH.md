@@ -1,0 +1,27 @@
+# Исследование T2 · 2026-12-26
+
+Изучены полные клоны [движка](https://github.com/jirnov/tanita2_engine/tree/a002c544a1ea1554b1adffb4b3b58224b34d74a0) и [редактора](https://github.com/jirnov/tanita2_editor_python/tree/4446898e2f49f0c3b074a00c49a44a4ed244e81d). В обоих одинаковый MIT LICENSE (копия LICENSE.upstream). В файлах T2 также указано Copyright (c) Trickster Games, 2007. Отдельно проверять условия библиотек, DLL и контента.
+
+## Сборка и полнота
+
+Jamroot и src/Jamfile объединяют оба дерева C++ в tanita2.exe, включая ресурсы Win32. В lib есть исходники Boost, Python 2.4.4 (include/python/patchlevel.h), Ogg, Vorbis, Theora, LZMA, flamenco. Нужны библиотеки Win32, DXSDK_DIR с x86 D3D9/D3DX9, DirectInput8, DirectSound, DirectDraw. Заголовки WavPack сами по себе не доказывают использование кодека.
+
+На Ubuntu 24.04 x86_64 из корня движка запуск b2 (пакет libboost1.83-tools-dev) сообщил об отсутствии real-boost-build.jam и остановился на custom.jam:13, неизвестное правило W32_GETREG. g++ -fsyntax-only -Isrc -Iinclude -Iinclude/python src/application/application.cpp останавливается в pyconfig.h на io.h. Нативный запуск не проверен. Для сравнения нужна среда Windows x86 со старым Boost.Build и SDK. В обоих деревьях git ls-files '*.toc' '*.pak' пуст. Python-дерево содержит DLL и код редактора, в корне World только junctions.txt. Комплект конкретной игры отсутствует.
+
+## Карта вызовов
+
+- src/application/winmain.cpp и application.cpp создают приложение с настройками логирования, Application::run вызывает init и run старого приложения из !refactor/Application_.cpp. src/config, logger, exception выделены отдельно.
+- src/render/device.cpp, window.cpp, vb и texture обслуживают D3D. В scene.cpp узел имеет одного родителя. !refactor/Graphics_.cpp вызывает renderQueue и flushQueue, отключает Z, использует SRCALPHA и INVSRCALPHA, alpha test >= 1. LayerImage_, AnimatedObject_, StaticSequence_, LargeAnimatedSequence_, ShaderSequence_, SoundSequence_, VideoSequence_ разделяют слои и способы воспроизведения.
+- !refactor/GameObject_, State_, PointContainer_, Region_, Path_, PathFindRegion_, micropather и Input_ охватывают объекты, переходы, геометрию, маршруты и ввод. State предоставляет on_enter, on_update, on_exit и link.
+- !refactor/Python_.cpp встраивает CPython и Boost.Python, перенаправляет stdout/stderr. Tanita2 экспортирует vec2, pause/resume, quit_game, save_screenshot, set_{sound,music,video}_volume, setCursorAcceleration, show_cursor. Регистраторы охватывают SequenceBase, Sound, Tanita2Dict, GameObject (включая ResourceId), LayerImage, State, Point, AnimatedObject, PointContainer, Region, Path, PathFindRegion и TextRenderObject. Полный каталог перегрузок нужен на этапе 6.
+- Lib/engine.py вызывает common.catch и World._engine через on_init(parent_hwnd), on_frame(dt, just_redraw, cursor_position, mouse_buttons), on_cleanup(), on_keypress(keycode), также есть on_reload(). Lib/World/Core содержит Location, States, Timer, Triggers, Regions. CommonClasses/Button.py использует has_key и импорт Core. Для Python 3 нужны явные импорты и ревизия строк. Lib/Editor/Classes формирует имена ресурсов и сценарии.
+
+## Дисковый контракт
+
+Пути ниже относительно !refactor/Sources/resourceManager. По resourceId.cpp и ../../Engine/config/config.h идентификатор задаётся путём или хешами. art\%x.ext для второго значения 0xffffffff, иначе art\%x\%d.ext. Lib/Editor/Classes/Misc.py начинает с 5381, на каждый символ умножает на 33 и прибавляет ord, возвращает младшие 32 бита. Кодировку имён вне ASCII проверять отдельно.
+
+resourceLoaders/resourcePackLoader.cpp читает Data/Resource.toc, затем Data/Resource1.pak и далее. Для x86 LE заголовок состоит из u32 количества пакетов и числа каталогов. Каждый каталог содержит первый хеш, число записей и массив Directory::File. По resourceLoaderClasses.h и resourceHeaders.h ожидается 52 байта на файл, 13 слов u32 в порядке type, hash2, packIndex (с 1), unpacked, packed, offset, DDS type, width, height, boundingBoxWidth, boundingBoxHeight, isDxtCompressed, userDataOffset. Это расчёт ABI, сверка с подлинным TOC остаётся открытой. Без hash2 выбирается первый файл.
+
+resourceManager.h задаёт DDS=1, PNG=2, WAV=3, RGN=4, PTH=5, OGG=6. Ветка пакетов создаёт DDS либо простой поток WAV/RGN/PTH. Прямой загрузчик и конвертеры отдельные. resourceClasses/resourceDds.cpp использует DXT3. PointContainer_.cpp и include/deprecated/PointContainer_.h задают RGN0, u32 count и пары float32 x,y.
+
+При разных размерах ../lib/lzmalib/lzmalib.cpp пропускает байт, берёт пять байтов свойств и поток LZMA1 с известным размером без обязательного маркера конца. Кодер ставит словарь 16 МиБ. Декодер C++ вычитает только пять байтов при сдвиге на шесть. В Rust ограничить вход фактическим срезом.
