@@ -24,3 +24,5 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 `cargo run -p beacon --features audio` запускает Beacon с SDL2. Без `--features audio` доступен беззвучный режим. Нужны FFmpeg и CPython. Выберите линзу, затем башню. R перезапускает квест. Для проверки добавьте `-- --replay`. `TANITA_DATA` задаёт путь к каталогу demo.
 
 `TANITA_SCALE=2 cargo run -p beacon` задаёт внутреннее разрешение 1920×1080. A и D дублируют стрелки. Методика в [PERFORMANCE](docs/PERFORMANCE.md).
+
+`cargo run -p studio -- demo/orbit.json` открывает [редактор](docs/STUDIO.md). Для новой сцены укажите новый путь JSON.
