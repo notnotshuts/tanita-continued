@@ -474,9 +474,44 @@ def _exec_code(code, globals_ns, locals_ns, fast_locals=None, cells=None, is_gen
                         arg = (arg << 16) | bc[ip] | (bc[ip + 1] << 8)
                         ip += 2
 
-                if op == 9:  # NOP
+                if op == 124:  # LOAD_FAST
+                    val = fast_locals[arg]
+                    if val is _UNSET:
+                        raise UnboundLocalError(f"local variable {varnames[arg]!r} referenced before assignment")
+                    stack.append(val)
+                elif op == 105:  # LOAD_ATTR
+                    stack[-1] = _load_attr(stack[-1], names[arg])
+                elif op == 100:  # LOAD_CONST
+                    stack.append(consts[arg])
+                elif op == 131 and arg < 256:
+                    if arg:
+                        pos = stack[-arg:]
+                        del stack[-arg:]
+                        stack.append(stack.pop()(*pos))
+                        del pos
+                    else:
+                        stack.append(stack.pop()())
+                elif op == 116:  # LOAD_GLOBAL
+                    stack.append(_load_global(globals_ns, names[arg]))
+                elif op == 125:  # STORE_FAST
+                    fast_locals[arg] = stack.pop()
+                elif op == 83:  # RETURN_VALUE
+                    val = stack.pop()
+                    if is_gen:
+                        return
+                    return val
+                elif op == 111:  # JUMP_IF_FALSE (does NOT pop in Py2.4!)
+                    if not stack[-1]:
+                        ip += arg
+                elif op == 95:  # STORE_ATTR
+                    obj = stack.pop()
+                    setattr(obj, names[arg], stack.pop())
+                elif op == 106:  # COMPARE_OP
+                    b = stack.pop()
+                    stack[-1] = _py2_compare(arg, stack[-1], b)
+                elif op == 9:  # NOP
                     continue
-                if op == 1:  # POP_TOP
+                elif op == 1:  # POP_TOP
                     stack.pop()
                 elif op == 2:  # ROT_TWO
                     stack[-1], stack[-2] = stack[-2], stack[-1]
@@ -543,11 +578,6 @@ def _exec_code(code, globals_ns, locals_ns, fast_locals=None, cells=None, is_gen
                             break
                 elif op == 82:  # LOAD_LOCALS
                     stack.append(locals_ns)
-                elif op == 83:  # RETURN_VALUE
-                    val = stack.pop()
-                    if is_gen:
-                        return
-                    return val
                 elif op == 84:  # IMPORT_STAR
                     mod = stack.pop()
                     public = getattr(mod, "__all__", None)
@@ -617,17 +647,12 @@ def _exec_code(code, globals_ns, locals_ns, fast_locals=None, cells=None, is_gen
                     except StopIteration:
                         stack.pop()
                         ip += arg
-                elif op == 95:  # STORE_ATTR
-                    obj = stack.pop()
-                    setattr(obj, names[arg], stack.pop())
                 elif op == 96:  # DELETE_ATTR
                     delattr(stack.pop(), names[arg])
                 elif op == 97:  # STORE_GLOBAL
                     globals_ns[names[arg]] = stack.pop()
                 elif op == 98:  # DELETE_GLOBAL
                     globals_ns.pop(names[arg], None)
-                elif op == 100:  # LOAD_CONST
-                    stack.append(consts[arg])
                 elif op == 101:  # LOAD_NAME
                     nm = names[arg]
                     if nm in locals_ns:
@@ -652,18 +677,6 @@ def _exec_code(code, globals_ns, locals_ns, fast_locals=None, cells=None, is_gen
                         stack.append([])
                 elif op == 104:  # BUILD_MAP
                     stack.append({})
-                elif op == 105:  # LOAD_ATTR
-                    obj = stack[-1]
-                    nm = names[arg]
-                    if isinstance(obj, dict) and nm in ("has_key", "iterkeys", "iteritems", "itervalues"):
-                        stack[-1] = _py2_dict_attr(obj, nm)
-                    elif isinstance(obj, list) and nm == "sort":
-                        stack[-1] = _py2_list_sort(obj)
-                    else:
-                        stack[-1] = getattr(obj, nm)
-                elif op == 106:  # COMPARE_OP
-                    b = stack.pop()
-                    stack[-1] = _py2_compare(arg, stack[-1], b)
                 elif op == 107:  # IMPORT_NAME
                     fromlist = stack.pop()
                     stack.append(_py2_import(names[arg], globals_ns, locals_ns, fromlist))
@@ -681,35 +694,15 @@ def _exec_code(code, globals_ns, locals_ns, fast_locals=None, cells=None, is_gen
                     stack.append(getattr(mod, nm))
                 elif op == 110:  # JUMP_FORWARD
                     ip += arg
-                elif op == 111:  # JUMP_IF_FALSE (does NOT pop in Py2.4!)
-                    if not stack[-1]:
-                        ip += arg
                 elif op == 112:  # JUMP_IF_TRUE (does NOT pop in Py2.4!)
                     if stack[-1]:
                         ip += arg
                 elif op == 113:  # JUMP_ABSOLUTE
                     ip = arg
-                elif op == 116:  # LOAD_GLOBAL
-                    nm = names[arg]
-                    if nm in globals_ns:
-                        stack.append(globals_ns[nm])
-                    elif nm in _PY2_BUILTINS:
-                        stack.append(_PY2_BUILTINS[nm])
-                    elif hasattr(_builtins, nm):
-                        stack.append(getattr(_builtins, nm))
-                    else:
-                        raise NameError(f"global name {nm!r} is not defined")
                 elif op == 119:  # CONTINUE_LOOP
                     ip = arg
                 elif op in (120, 121, 122):  # SETUP_LOOP / SETUP_EXCEPT / SETUP_FINALLY
                     blocks.append((op, ip + arg, len(stack)))
-                elif op == 124:  # LOAD_FAST
-                    val = fast_locals[arg]
-                    if val is _UNSET:
-                        raise UnboundLocalError(f"local variable {varnames[arg]!r} referenced before assignment")
-                    stack.append(val)
-                elif op == 125:  # STORE_FAST
-                    fast_locals[arg] = stack.pop()
                 elif op == 126:  # DELETE_FAST
                     fast_locals[arg] = _UNSET
                 elif op == 130:  # RAISE_VARARGS
@@ -811,8 +804,122 @@ def _exec_code(code, globals_ns, locals_ns, fast_locals=None, cells=None, is_gen
     return None
 
 
+def _load_global(ns, name):
+    if name in ns:
+        return ns[name]
+    if name in _PY2_BUILTINS:
+        return _PY2_BUILTINS[name]
+    try:
+        return getattr(_builtins, name)
+    except AttributeError:
+        raise NameError(f"global name {name!r} is not defined") from None
+
+
+def _load_attr(obj, name):
+    if isinstance(obj, dict) and name in ("has_key", "iterkeys", "iteritems", "itervalues"):
+        return _py2_dict_attr(obj, name)
+    if isinstance(obj, list) and name == "sort":
+        return _py2_list_sort(obj)
+    return getattr(obj, name)
+
+
+def _unpack(items, count):
+    values = list(items)
+    if len(values) != count:
+        raise ValueError(f"expected {count} values to unpack, got {len(values)}")
+    return reversed(values)
+
+
+def _compile_hot(code):
+    """Lower bounded, forward-only functions to CPython. No game strings in source.
+
+    A taken branch skips whole blocks until the target offset. Keep the actual
+    operand stack and Python 2 truth tests. Reject unsupported code before any
+    side effects, never retry a failed call in the interpreter.
+    """
+    bc = code.co_code
+    if not 0 < len(bc) <= 1024 or code.co_cellvars or code.co_freevars:
+        return None
+    blocks = {}
+    targets = {0}
+    ip = 0
+    while ip < len(bc):
+        start = ip
+        op = bc[ip]
+        ip += 1
+        if op >= 90:
+            if ip + 2 > len(bc):
+                return None
+            arg = bc[ip] | (bc[ip + 1] << 8)
+            ip += 2
+        if op == 124:
+            line = f"push(fast[{arg}] if fast[{arg}] is not _UNSET else _unbound(names_local[{arg}]))"
+        elif op == 125:
+            line = f"fast[{arg}] = pop()"
+        elif op == 100:
+            line = f"push(consts[{arg}])"
+        elif op == 105:
+            line = f"s[-1] = _load_attr(s[-1], names[{arg}])"
+        elif op == 95:
+            line = f"setattr(pop(), names[{arg}], pop())"
+        elif op == 116:
+            line = f"push(_load_global(ns, names[{arg}]))"
+        elif op == 131 and arg <= 16:
+            if arg:
+                line = f"args = s[-{arg}:]; del s[-{arg}:]; push(pop()(*args)); del args"
+            else:
+                line = "push(pop()())"
+        elif op == 83:
+            line = "return pop()"
+        elif op == 1:
+            line = "pop()"
+        elif op == 2:
+            line = "s[-1], s[-2] = s[-2], s[-1]"
+        elif op == 3:
+            line = "s[-1], s[-2], s[-3] = s[-2], s[-3], s[-1]"
+        elif op == 4:
+            line = "push(s[-1])"
+        elif op == 92:
+            line = f"s.extend(_unpack(pop(), {arg}))"
+        elif op in _UNARY:
+            line = f"s[-1] = _UNARY[{op}](s[-1])"
+        elif op in _BINARY or op in _INPLACE:
+            table = "_BINARY" if op in _BINARY else "_INPLACE"
+            line = f"b = pop(); s[-1] = {table}[{op}](s[-1], b); del b"
+        elif op == 106:
+            line = f"b = pop(); s[-1] = _py2_compare({arg}, s[-1], b); del b"
+        elif op in (110, 111, 112):
+            target = ip + arg
+            targets.update((target, ip))
+            test = {110: "", 111: "if not s[-1]: ", 112: "if s[-1]: "}[op]
+            line = f"{test}pc = {target}"
+        else:
+            return None
+        blocks[start] = line
+
+    if not targets.issubset(blocks.keys() | {ip}):
+        return None
+    lines = ["def run(ns, fast, consts, names, names_local):",
+             "    s = []", "    push, pop = s.append, s.pop", "    pc = 0"]
+    indent = "    "
+    for offset, line in blocks.items():
+        if offset and offset in targets:
+            lines.append(f"    if pc <= {offset}:")
+            indent = "        "
+        lines.append(indent + line)
+    scope = {}
+    exec(compile("\n".join(lines), "<py24-hot>", "exec"), globals(), scope)
+    return scope["run"]
+
+
+def _unbound(name):
+    raise UnboundLocalError(f"local variable {name!r} referenced before assignment")
+
+
 class Py24Function:
     def __init__(self, code, globals_ns, defaults=(), closure=()):
+        self._warmup = 12
+        self._compiled = None
         self.__code__ = code
         self.__globals__ = globals_ns
         self.__defaults__ = defaults
@@ -832,6 +939,22 @@ class Py24Function:
         code = self.__code__
         n_pos = code.co_argcount
         varnames = code.co_varnames
+        if (len(args) == n_pos and not kwargs and not code.co_cellvars and
+                not code.co_freevars and not code.co_flags & (_CO_GENERATOR | _CO_VARARGS | _CO_VARKEYWORDS)):
+            fast = list(args) + [_UNSET] * (len(varnames) - n_pos)
+            if self._warmup:
+                self._warmup -= 1
+                if not self._warmup:
+                    self._compiled = _compile_hot(code)
+            if self._compiled is not None:
+                def snapshot():
+                    return {k: v for k, v in zip(varnames, fast) if v is not _UNSET}
+                _FRAME_STACK.append((self.__globals__, snapshot))
+                try:
+                    return self._compiled(self.__globals__, fast, code.co_consts, code.co_names, varnames)
+                finally:
+                    _FRAME_STACK.pop()
+            return _exec_code(code, self.__globals__, {}, fast, [])
         fast = [_UNSET] * len(varnames)
         defaults = self.__defaults__
         def_offset = n_pos - len(defaults)

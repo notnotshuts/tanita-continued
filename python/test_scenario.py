@@ -499,6 +499,27 @@ _c_jif = _m_code(
 _fn_jif = py24.Py24Function(py24.loads_marshal_24(_c_jif), {})
 assert _fn_jif(0) == 0 and _fn_jif(1) == 99
 
+
+# Compare cold and compiled functions, including Python 2 stack and frame semantics.
+_hot_env = py24.Py24Function(py24.loads_marshal_24(_c_env), {"G": 100})
+_cold_loop = py24.Py24Function(py24.loads_marshal_24(_c_loop), {})
+for _i in range(25):
+    assert _fn_jif(0) == 0 and _fn_jif(1) == 99
+    assert _fn_div(-5, 2) == -2
+    assert _hot_env(5, {"a": 7}) == 112
+    assert _cold_loop([1, 2, 3, 4]) == 3
+assert all(f._compiled is not None for f in (_fn_div, _fn_jif, _hot_env))
+assert _cold_loop._compiled is None
+_hot_env.__globals__["G"] = 200
+assert _hot_env(5, {"a": 7}) == 212
+assert _fn_div(a=5) == 3
+try:
+    _fn_div(3, 0)
+except ZeroDivisionError:
+    assert not py24._FRAME_STACK
+else:
+    raise AssertionError("compiled division swallowed an exception")
+
 # T21. Reordering must preserve key/object associations and avoid reconstruction.
 class Child(t.GameObject):
     def construct(self):
