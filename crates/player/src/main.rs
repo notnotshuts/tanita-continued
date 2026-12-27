@@ -12,6 +12,7 @@ struct Args {
     game_dir: Option<PathBuf>,
     frames: Option<u64>,
     capture: Option<PathBuf>,
+    bench: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -30,6 +31,7 @@ fn parse_args() -> Result<Args, String> {
                 let v = it.next().ok_or("--capture requires a path")?;
                 args.capture = Some(PathBuf::from(v));
             }
+            "--bench" => args.bench = true,
             _ if a.starts_with('-') => return Err(format!("unknown flag: {a}")),
             _ if args.game_dir.is_none() => args.game_dir = Some(PathBuf::from(a)),
             _ => return Err(format!("unexpected argument: {a}")),
@@ -309,8 +311,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     target.texture.set_filter(FilterMode::Linear);
     let mut batch = SpriteBatch::default();
     let mut frame: u64 = 0;
+    let mut step_ms = Vec::new();
+    let mut total_ms = Vec::new();
 
     loop {
+        let frame_start = std::time::Instant::now();
         let dest = letterbox(screen_width(), screen_height());
         let (mx, my) = map_mouse(dest, mouse_position());
         let wheel = mouse_wheel().1;
@@ -337,7 +342,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         let dt = (get_frame_time() as f64).clamp(1e-4, 0.1);
+        let step_start = std::time::Instant::now();
         let quit = rt.step(dt, mx, my, buttons, &mut batch)?;
+        if args.bench {
+            step_ms.push(step_start.elapsed().as_secs_f64() * 1000.0);
+        }
         let audio_frames = ((dt * 48_000.0).round() as usize).clamp(1, 48_000);
         #[cfg(feature = "audio")]
         if let Some(q) = &audio {
@@ -385,10 +394,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             },
         );
         frame += 1;
+        if args.bench {
+            total_ms.push(frame_start.elapsed().as_secs_f64() * 1000.0);
+        }
         let done = quit || args.frames.is_some_and(|n| frame >= n);
         if done {
             if let Some(path) = &args.capture {
                 save_capture(get_screen_data(), path, 0, 0)?;
+            }
+            if args.bench && !total_ms.is_empty() {
+                let stats = |mut v: Vec<f64>| {
+                    v.sort_by(f64::total_cmp);
+                    let n = v.len();
+                    (v[n / 2], v[(n * 95 / 100).min(n - 1)])
+                };
+                let (sp50, sp95) = stats(step_ms);
+                let (tp50, tp95) = stats(total_ms);
+                eprintln!(
+                    "bench frames={frame} step_p50={sp50:.2}ms step_p95={sp95:.2}ms total_p50={tp50:.2}ms total_p95={tp95:.2}ms est_cpu_fps={:.1}",
+                    1000.0 / sp50.max(1e-3)
+                );
             }
             next_frame().await;
             break;

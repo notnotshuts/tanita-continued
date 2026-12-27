@@ -325,25 +325,29 @@ class GameObject:
         return result + 360.0 if result < 0 else result
 
     def _world(self, p):
-        rotation, scale = self.rotation, self.scale
+        d = self.__dict__
+        rotation, scale, pos = d["rotation"], d["scale"], d["position"]
         if rotation == 0 and scale.x == scale.y == 1:
-            q = self.position + p
+            q = pos + p
         else:
             rad = _math.radians(rotation)
             c, s = _math.cos(rad), _math.sin(rad)
             x, y = p.x * scale.x, p.y * scale.y
-            q = self.position + vec2(c*x-s*y, s*x+c*y)
-        parent = self.parent
+            q = pos + vec2(c*x-s*y, s*x+c*y)
+        parent_ref = d.get("_parent")
+        parent = parent_ref() if parent_ref is not None else None
         return parent._world(q) if parent is not None else q
 
     def _world_points(self, points):
         # Share lookups across vertices, retaining vec2 rounding at every parent.
         # Nothing survives this call, so in-place mutations need no invalidation.
         node = self
+        gw = GameObject._world
         while node is not None:
-            if type(node)._world is not GameObject._world:
+            if type(node)._world is not gw:
                 return [node._world(p) for p in points]
-            pos, scale, angle = node.position, node.scale, node.rotation
+            d = node.__dict__
+            pos, scale, angle = d["position"], d["scale"], d["rotation"]
             sx, sy = scale.x, scale.y
             if angle == 0 and sx == sy == 1:
                 points = [pos + p for p in points]
@@ -352,7 +356,36 @@ class GameObject:
                 c, s = _math.cos(rad), _math.sin(rad)
                 points = [pos + vec2(c*x-s*y, s*x+c*y)
                           for x, y in ((p.x*sx, p.y*sy) for p in points)]
-            node = node.parent
+            parent_ref = d.get("_parent")
+            node = parent_ref() if parent_ref is not None else None
+        return points
+
+    def _world_points_xy(self, points):
+        # Float tuple transform avoiding per-level PyO3 vec2 allocations on hot sprite draws.
+        node = self
+        gw = GameObject._world
+        rad_fn = _math.radians
+        cos_fn = _math.cos
+        sin_fn = _math.sin
+        while node is not None:
+            if type(node)._world is not gw:
+                return [(q.x, q.y) for q in (node._world(vec2(x, y)) for x, y in points)]
+            d = node.__dict__
+            pos = d["position"]
+            px, py = pos.x, pos.y
+            scale = d["scale"]
+            sx, sy = scale.x, scale.y
+            angle = d["rotation"]
+            if angle == 0 and sx == 1 and sy == 1:
+                if px != 0 or py != 0:
+                    points = [(x + px, y + py) for x, y in points]
+            else:
+                rad = rad_fn(angle)
+                c, s = cos_fn(rad), sin_fn(rad)
+                points = [(px + c * (x * sx) - s * (y * sy), py + s * (x * sx) + c * (y * sy))
+                          for x, y in points]
+            parent_ref = d.get("_parent")
+            node = parent_ref() if parent_ref is not None else None
         return points
 
     @property
@@ -360,8 +393,11 @@ class GameObject:
         return self._world(vec2(0, 0))
 
     def update_children(self, dt):
-        for key, child in list(self.objects.items()):
-            if self.objects.get(key) is not child:
+        objs = self.__dict__["objects"]
+        if not objs:
+            return
+        for key, child in list(objs.items()):
+            if objs.get(key) is not child:
                 continue
             fn = getattr(child, "update", None)
             if callable(fn):
@@ -370,8 +406,8 @@ class GameObject:
                     fn(dt)
                 finally:
                     child._updating = False
-                    if (self.objects.get(key) is not child and child.parent is self
-                            and not any(v is child for v in self.objects.values())):
+                    if (objs.get(key) is not child and child.parent is self
+                            and not any(v is child for v in objs.values())):
                         child._parent = None
 
     def _add_voice(self, name, path, music, streaming=False):
@@ -400,8 +436,15 @@ class GameObject:
         self._add_voice(name, path, False, streaming=True)
 
     def update_sounds(self, dt):
-        for sound in self.sounds.values():
-            sound.position = self.absolute_position
+        sounds = self.__dict__["sounds"]
+        if not sounds:
+            return
+        pos = None
+        for sound in sounds.values():
+            if not sound.nonpositionable:
+                if pos is None:
+                    pos = self.absolute_position
+                sound.position = pos
             sound.render()
 
     def update(self, dt):
@@ -463,7 +506,17 @@ class PointContainer(GameObject, list):
 
 class Region(PointContainer):
     def is_point_inside(self, p):
-        return _inside(self._world_points(self), p)
+        if not self:
+            return False
+        pts = self._world_points_xy([(q.x, q.y) for q in self])
+        px, py = p.x, p.y
+        inside = False
+        ax, ay = pts[-1]
+        for bx, by in pts:
+            if (ay > py) != (by > py) and px < (bx - ax) * (py - ay) / (by - ay) + ax:
+                inside = not inside
+            ax, ay = bx, by
+        return inside
 
     def is_inside(self, obj):
         return self.is_point_inside(obj.absolute_position)
@@ -574,24 +627,32 @@ class AnimatedObject(GameObject):
 
     def update(self, dt):
         self.begin_update()
-        if self.is_inside_zregion:
-            self.is_inside_zregion = False
-            if self._state is not None:
-                seq_name = self.states[self._state].sequence
+        d = self.__dict__
+        if d["is_inside_zregion"]:
+            d["is_inside_zregion"] = False
+            st = self._state
+            if st is not None:
+                seq_name = d["states"][st].__dict__["sequence"]
                 if seq_name:
-                    self.sequences[seq_name]._update_quad(self)
+                    d["sequences"][seq_name]._update_quad(self)
             self.update_children(dt)
             self.end_update()
             return
-        self.update_sounds(dt)
-        if self._state is not None:
-            current = self.states[self._state]
-            nxt = current.link()
-            if nxt is not None and nxt != self._state:
+        if d["sounds"]:
+            self.update_sounds(dt)
+        st = self._state
+        if st is not None:
+            current = d["states"][st]
+            cd = current.__dict__
+            nxt = cd["link"]()
+            if nxt is not None and nxt != st:
                 self.state = nxt
-            current.on_update(dt)
-            if current.sequence:
-                self.sequences[current.sequence].render(dt, self)
+                current = d["states"][self._state]
+                cd = current.__dict__
+            cd["on_update"](dt)
+            seq_name = cd["sequence"]
+            if seq_name:
+                d["sequences"][seq_name].render(dt, self)
         self.update_children(dt)
         self.end_update()
 
@@ -723,25 +784,30 @@ class Sequence:
             self.bounding_box = vec2(*first_bounds)
 
     def _corners(self, width, height, owner, position=None):
-        base = self.position if position is None else position
-        left, right = (width, 0) if self.horizontal_flip else (0, width)
-        top, bottom = (height, 0) if self.vertical_flip else (0, height)
-        points = [base + vec2(x, y) for x, y in
-                  ((left, top), (right, top), (right, bottom), (left, bottom))]
-        if owner is not None:
-            points = owner._world_points(points)
-        return [(p.x, p.y) for p in points]
+        sd = self.__dict__
+        base = sd["position"] if position is None else position
+        bx, by = base.x, base.y
+        left, right = (bx + width, bx) if sd["horizontal_flip"] else (bx, bx + width)
+        top, bottom = (by + height, by) if sd["vertical_flip"] else (by, by + height)
+        pts = ((left, top), (right, top), (right, bottom), (left, bottom))
+        return owner._world_points_xy(pts) if owner is not None else list(pts)
 
     def _update_quad(self, owner, position=None):
-        self._quad = self._corners(self.bounding_box.x, self.bounding_box.y, owner, position)
+        bb = self.__dict__["bounding_box"]
+        self._quad = self._corners(bb.x, bb.y, owner, position)
 
     def _submit(self, image, owner, position=None):
         w, h, rgba = image
+        sd = self.__dict__
+        bb = sd["bounding_box"]
         # DDS padding belongs to the texture quad, not to the hit box.
-        self._quad = self._corners(self.bounding_box.x, self.bounding_box.y, owner, position)
-        if self.visible and self.opacity > 0:
-            quad = self._quad if (w, h) == (self.bounding_box.x, self.bounding_box.y) else self._corners(w, h, owner, position)
-            session._draw(rgba, (w, h), quad, self.opacity, self.layer)
+        quad = self._corners(bb.x, bb.y, owner, position)
+        self._quad = quad
+        opacity = sd["opacity"]
+        if sd["visible"] and opacity > 0:
+            if (w, h) != (bb.x, bb.y):
+                quad = self._corners(w, h, owner, position)
+            session._draw(rgba, (w, h), quad, opacity, sd["layer"])
 
     def is_inside(self, point):
         if not self.visible or not self._quad:
@@ -756,30 +822,36 @@ class Sequence:
         return 0 <= u < 1 and 0 <= v < 1
 
     def render(self, dt, owner=None):
-        prev = self.frame
-        if self.is_playing:
-            self._phase += dt * self.fps
-            steps = int(self._phase)
-            self._phase -= steps
-            self.frame += -steps if self.reversed else steps
-            self.is_over = not 0 <= self.frame < self.frame_count
-            if self.looped:
-                self.frame %= self.frame_count
-            elif self.is_over:
-                self.frame = 0 if self.reversed else self.frame_count - 1
+        sd = self.__dict__
+        if sd["is_playing"]:
+            prev = sd["frame"]
+            phase = self._phase + dt * sd["fps"]
+            steps = int(phase)
+            self._phase = phase - steps
+            rev = sd["reversed"]
+            fc = len(self.frames)
+            frame = prev + (-steps if rev else steps)
+            is_over = not 0 <= frame < fc
+            sd["is_over"] = is_over
+            if sd["looped"]:
+                sd["frame"] = frame % fc
+            elif is_over:
+                sd["frame"] = 0 if rev else fc - 1
                 self.stop()
-            if self._video_sound is not None and self.is_playing:
+            else:
+                sd["frame"] = frame
+            if self._video_sound is not None and sd["is_playing"]:
                 self._video_sound.render()
             if steps > 0 and self._frame_sounds:
-                if self.looped:
+                if sd["looped"]:
                     played = (
-                        (prev - k if self.reversed else prev + k) % self.frame_count
-                        for k in range(min(steps, self.frame_count))
+                        (prev - k if rev else prev + k) % fc
+                        for k in range(min(steps, fc))
                     )
-                elif self.reversed:
+                elif rev:
                     played = range(prev, max(prev - steps, -1), -1)
                 else:
-                    played = range(prev, min(prev + steps, self.frame_count))
+                    played = range(prev, min(prev + steps, fc))
                 for idx in played:
                     if idx in self._frame_sounds:
                         snd = _random.choice(self._frame_sounds[idx])
@@ -787,9 +859,11 @@ class Sequence:
                             snd.position = owner.absolute_position
                         snd.rewind()
                         snd.play()
-        if self._images:
-            self._submit(self._images[self.frame], owner)
-        return self.frames[self.frame]
+        imgs = self._images
+        f = sd["frame"]
+        if imgs:
+            self._submit(imgs[f], owner)
+        return self.frames[f]
 
 
 class VideoSequence(Sequence):

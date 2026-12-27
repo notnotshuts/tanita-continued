@@ -75,3 +75,7 @@ LayerImage и AnimatedObject передают кадры через Sequence.ren
 ## T25 · Градусы поворота, ZRegion и завершение вентиляции
 
 `GameObject._world`, `_world_points`, `absolute_rotation`, `Path.update` и `PathFindRegion._route_point` переведены с радиан на градусы (с нормализацией `absolute_rotation` в `[0, 360)`), в соответствии с `GameObject_.cpp`. В `AnimatedObject.update` при `is_inside_zregion=True` теперь вызывается `Sequence._update_quad`, сохраняя корректный `is_inside`. `GameObject.set_effect_sequence` поддерживает как 2-аргументную, так и 4-аргументную эталонную сигнатуру.
+
+## VM03 · Оптимизация горячих путей VM, сцены и SpriteBatch
+
+`_compile_hot` в `py24.py` поддерживает функции до 4096 байтов (включая циклы `FOR_ITER`/`SETUP_LOOP`/`BREAK_LOOP`/`CONTINUE_LOOP`/`JUMP_ABSOLUTE`, `BUILD_TUPLE`/`BUILD_LIST`/`BUILD_MAP`, `STORE_SUBSCR`/`DELETE_SUBSCR`, срезы, kwargs, локальные переменные `v0..vN` и аргументы по умолчанию). Функции без `eval`/`locals`/`globals` не используют `_FRAME_STACK`. `_load_attr` отсеивает обычные атрибуты без `isinstance`. В `api.py` добавлен `_world_points_xy` (без аллокаций `vec2` на каждом уровне иерархии) и прямой доступ к `__dict__` в горячих методах. В `scene::SpriteBatch` реализован LRU по меткам обращения без линейного поиска, а сортировка слоёв пропускается для уже упорядоченных команд. В `tanita-play` добавлен флаг `--bench`.

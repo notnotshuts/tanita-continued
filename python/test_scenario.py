@@ -512,8 +512,8 @@ for _i in range(25):
     assert _fn_div(-5, 2) == -2
     assert _hot_env(5, {"a": 7}) == 112
     assert _cold_loop([1, 2, 3, 4]) == 3
-assert all(f._compiled is not None for f in (_fn_div, _fn_jif, _hot_env))
-assert _cold_loop._compiled is None
+assert all(f._compiled is not None for f in (_fn_div, _fn_jif, _cold_loop))
+assert _hot_env._compiled is None and _hot_env._needs_frame
 _hot_env.__globals__["G"] = 200
 assert _hot_env(5, {"a": 7}) == 212
 assert _fn_div(a=5) == 3
@@ -785,3 +785,50 @@ _zanim.position = t.vec2(100, 50)
 _zanim.is_inside_zregion = True
 _zanim.update(0)
 assert _zseq.is_inside(t.vec2(105, 60)) and not _zanim.is_inside_zregion
+
+# VM03: compiled loop, subscript, tuple/list/map, default args, and eval fallback.
+import types as _types
+def _vm_loop_src(n, mult=2):
+    d = {}
+    out = []
+    for i in range(n):
+        if i == 1:
+            continue
+        if i == 4:
+            break
+        d[i] = i * mult
+        out.append((i, d[i]))
+    return out
+_vm_loop_py24 = py24.Py24Code(
+    2, 5, 6, 0,
+    bytes([
+        104, 0, 0, 125, 2, 0,          # 0..6   d = {}
+        103, 0, 0, 125, 3, 0,          # 6..12  out = []
+        120, 89, 0,                    # 12..15 SETUP_LOOP -> 104
+        116, 0, 0, 124, 0, 0, 131, 1, 0, 68,  # 15..25 iter(range(n))
+        93, 75, 0,                     # 25..28 FOR_ITER -> 103
+        125, 4, 0,                     # 28..31 i = next
+        124, 4, 0, 100, 0, 0, 106, 2, 0, 111, 4, 0, 1, 113, 25, 0, 1,  # 31..48 if i == 1: continue
+        124, 4, 0, 100, 1, 0, 106, 2, 0, 111, 2, 0, 1, 80, 1,          # 48..63 if i == 4: break
+        124, 4, 0, 124, 1, 0, 20, 124, 2, 0, 124, 4, 0, 60,            # 63..77 d[i] = i * mult
+        124, 3, 0, 105, 1, 0, 124, 4, 0, 124, 2, 0, 124, 4, 0, 25, 102, 2, 0, 131, 1, 0, 1,  # 77..100 out.append((i, d[i]))
+        113, 25, 0,                    # 100..103 JUMP_ABSOLUTE -> 25
+        87,                            # 103..104 POP_BLOCK
+        124, 3, 0, 83,                 # 104..108 return out
+    ]),
+    (1, 4), ("range", "append"), ("n", "mult", "d", "out", "i"), (), (), "t", "vm_loop", 1, b"",
+)
+_vm_fn = py24.Py24Function(_vm_loop_py24, {"range": range}, (2,))
+for _ in range(10):
+    assert _vm_fn(6) == [(0, 0), (2, 4), (3, 6)]
+assert _vm_fn._compiled is not None
+assert _vm_fn(3, 5) == [(0, 0), (2, 10)]
+_vm_eval_code = py24.Py24Code(
+    1, 1, 2, 0,
+    bytes([116, 0, 0, 100, 0, 0, 131, 1, 0, 83]),
+    ("x + 1",), ("eval",), ("x",), (), (), "t", "vm_eval", 1, b"",
+)
+_vm_eval_fn = py24.Py24Function(_vm_eval_code, {})
+for _ in range(10):
+    assert _vm_eval_fn(41) == 42
+assert _vm_eval_fn._compiled is None and _vm_eval_fn._needs_frame

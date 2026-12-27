@@ -1,6 +1,6 @@
 //! Reusable GPU sprite batcher with stable layer sorting and bounded LRU texture cache.
 use macroquad::prelude::*;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 
 pub struct SpriteCmd<'a> {
     pub key: usize,
@@ -17,67 +17,52 @@ pub(crate) fn sort_indices(layers: &[i32]) -> Vec<usize> {
     order
 }
 
-struct LruEntry {
-    id: (usize, [u16; 2]),
+struct CacheEntry<T> {
+    texture: T,
     bytes: usize,
-}
-
-struct LruTracker {
-    order: VecDeque<LruEntry>,
-    used: usize,
-    max_entries: usize,
-    max_bytes: usize,
-}
-
-impl LruTracker {
-    fn new(max_entries: usize, max_bytes: usize) -> Self {
-        Self {
-            order: VecDeque::new(),
-            used: 0,
-            max_entries,
-            max_bytes,
-        }
-    }
-    fn touch(&mut self, id: (usize, [u16; 2])) -> bool {
-        if let Some(i) = self.order.iter().position(|e| e.id == id) {
-            let entry = self.order.remove(i).unwrap();
-            self.order.push_back(entry);
-            true
-        } else {
-            false
-        }
-    }
-    fn insert(&mut self, id: (usize, [u16; 2]), bytes: usize) -> Vec<(usize, [u16; 2])> {
-        let mut evicted = Vec::new();
-        while self.used + bytes > self.max_bytes || self.order.len() >= self.max_entries {
-            let Some(old) = self.order.pop_front() else {
-                break;
-            };
-            self.used -= old.bytes;
-            evicted.push(old.id);
-        }
-        if bytes <= self.max_bytes {
-            self.used += bytes;
-            self.order.push_back(LruEntry { id, bytes });
-        }
-        evicted
-    }
+    stamp: u64,
 }
 
 pub struct SpriteBatch {
-    lru: LruTracker,
-    textures: HashMap<(usize, [u16; 2]), Texture2D>,
+    textures: HashMap<(usize, [u16; 2]), CacheEntry<Texture2D>>,
+    used_bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+    tick: u64,
     meshes: Vec<Mesh>,
 }
 
 impl Default for SpriteBatch {
     fn default() -> Self {
         Self {
-            lru: LruTracker::new(256, resources::MAX_BYTES),
             textures: HashMap::new(),
+            used_bytes: 0,
+            max_entries: 256,
+            max_bytes: resources::MAX_BYTES,
+            tick: 0,
             meshes: Vec::new(),
         }
     }
+}
+
+fn evict_oldest<T>(
+    textures: &mut HashMap<(usize, [u16; 2]), CacheEntry<T>>,
+    used_bytes: &mut usize,
+    max_entries: usize,
+    max_bytes: usize,
+    incoming: usize,
+) -> Vec<(usize, [u16; 2])> {
+    let mut evicted = Vec::new();
+    while *used_bytes + incoming > max_bytes || textures.len() >= max_entries {
+        let Some((&old_id, _)) = textures.iter().min_by_key(|(_, e)| e.stamp) else {
+            break;
+        };
+        if let Some(removed) = textures.remove(&old_id) {
+            *used_bytes -= removed.bytes;
+            evicted.push(old_id);
+        }
+    }
+    evicted
 }
 
 impl SpriteBatch {
@@ -85,27 +70,48 @@ impl SpriteBatch {
         self.meshes.clear();
     }
     fn texture(&mut self, sprite: &SpriteCmd<'_>) -> Texture2D {
+        self.tick = self.tick.wrapping_add(1);
         let id = (sprite.key, sprite.size);
-        if self.lru.touch(id)
-            && let Some(tex) = self.textures.get(&id)
-        {
-            return tex.clone();
+        if let Some(entry) = self.textures.get_mut(&id) {
+            entry.stamp = self.tick;
+            return entry.texture.clone();
         }
         let texture = Texture2D::from_rgba8(sprite.size[0], sprite.size[1], sprite.pixels);
-        for old in self.lru.insert(id, sprite.pixels.len()) {
-            self.textures.remove(&old);
-        }
-        if sprite.pixels.len() <= self.lru.max_bytes {
-            self.textures.insert(id, texture.clone());
+        let bytes = sprite.pixels.len();
+        if bytes <= self.max_bytes {
+            evict_oldest(
+                &mut self.textures,
+                &mut self.used_bytes,
+                self.max_entries,
+                self.max_bytes,
+                bytes,
+            );
+            self.used_bytes += bytes;
+            self.textures.insert(
+                id,
+                CacheEntry {
+                    texture: texture.clone(),
+                    bytes,
+                    stamp: self.tick,
+                },
+            );
         }
         texture
     }
     pub fn prepare(&mut self, commands: Vec<SpriteCmd<'_>>) {
         self.clear();
-        let layers: Vec<i32> = commands.iter().map(|c| c.layer).collect();
-        let order = sort_indices(&layers);
+        let already_sorted = commands.windows(2).all(|w| w[0].layer <= w[1].layer);
+        let order = if already_sorted {
+            None
+        } else {
+            let layers: Vec<i32> = commands.iter().map(|c| c.layer).collect();
+            Some(sort_indices(&layers))
+        };
         let uv = [vec2(0., 0.), vec2(1., 0.), vec2(1., 1.), vec2(0., 1.)];
-        for i in order {
+        let count = commands.len();
+        self.meshes.reserve(count);
+        for k in 0..count {
+            let i = order.as_ref().map_or(k, |o| o[k]);
             let sprite = &commands[i];
             let texture = self.texture(sprite);
             let tint = Color::new(1., 1., 1., sprite.opacity);
@@ -135,12 +141,29 @@ mod tests {
     #[test]
     fn sort_and_lru() {
         assert_eq!(sort_indices(&[5, -1, 5, 0]), vec![1, 3, 0, 2]);
-        let mut lru = LruTracker::new(2, 100);
-        assert!(lru.insert((1, [4, 4]), 60).is_empty());
-        assert!(lru.insert((2, [4, 4]), 30).is_empty());
-        assert!(lru.touch((1, [4, 4])));
-        let evicted = lru.insert((3, [4, 4]), 30);
+        let mut map = HashMap::new();
+        let mut used = 0usize;
+        map.insert(
+            (1, [4, 4]),
+            CacheEntry {
+                texture: (),
+                bytes: 60,
+                stamp: 1,
+            },
+        );
+        used += 60;
+        map.insert(
+            (2, [4, 4]),
+            CacheEntry {
+                texture: (),
+                bytes: 30,
+                stamp: 2,
+            },
+        );
+        used += 30;
+        map.get_mut(&(1, [4, 4])).unwrap().stamp = 3;
+        let evicted = evict_oldest(&mut map, &mut used, 2, 100, 30);
         assert_eq!(evicted, vec![(2, [4, 4])]);
-        assert_eq!(lru.used, 90);
+        assert_eq!(used, 60);
     }
 }

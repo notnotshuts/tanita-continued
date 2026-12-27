@@ -421,7 +421,7 @@ _INPLACE = {
 }
 
 
-def _exec_code(code, globals_ns, locals_ns, fast_locals=None, cells=None, is_gen=False):
+def _exec_code(code, globals_ns, locals_ns, fast_locals=None, cells=None, is_gen=False, needs_frame=True):
     bc = code.co_code
     consts = code.co_consts
     names = code.co_names
@@ -451,11 +451,12 @@ def _exec_code(code, globals_ns, locals_ns, fast_locals=None, cells=None, is_gen
     frame_entry = (globals_ns, _get_locals)
 
     def run():
-        _FRAME_STACK.append(frame_entry)
+        if needs_frame:
+            _FRAME_STACK.append(frame_entry)
         try:
             return (yield from _run_inner())
         finally:
-            if _FRAME_STACK and _FRAME_STACK[-1] is frame_entry:
+            if needs_frame and _FRAME_STACK and _FRAME_STACK[-1] is frame_entry:
                 _FRAME_STACK.pop()
 
     def _run_inner():
@@ -815,10 +816,13 @@ def _load_global(ns, name):
         raise NameError(f"global name {name!r} is not defined") from None
 
 
+_PY2_DICT_ATTRS = frozenset(("has_key", "iterkeys", "iteritems", "itervalues"))
+
+
 def _load_attr(obj, name):
-    if isinstance(obj, dict) and name in ("has_key", "iterkeys", "iteritems", "itervalues"):
+    if name in _PY2_DICT_ATTRS and isinstance(obj, dict):
         return _py2_dict_attr(obj, name)
-    if isinstance(obj, list) and name == "sort":
+    if name == "sort" and isinstance(obj, list):
         return _py2_list_sort(obj)
     return getattr(obj, name)
 
@@ -831,46 +835,70 @@ def _unpack(items, count):
 
 
 def _compile_hot(code):
-    """Lower bounded, forward-only functions to CPython. No game strings in source.
+    """Lower bounded Python 2.4 functions to CPython. No game strings in source.
 
-    A taken branch skips whole blocks until the target offset. Keep the actual
-    operand stack and Python 2 truth tests. Reject unsupported code before any
-    side effects, never retry a failed call in the interpreter.
+    Rejects unsupported code before side effects; never retries a failed call.
+    Uses a linear layout when forward-only and a block dispatcher for loops.
     """
     bc = code.co_code
-    if not 0 < len(bc) <= 1024 or code.co_cellvars or code.co_freevars:
+    if not 0 < len(bc) <= 4096 or code.co_cellvars or code.co_freevars:
         return None
+    if any(k in code.co_names for k in ("eval", "locals", "globals")):
+        return None
+    n_pos = code.co_argcount
+    n_locals = len(code.co_varnames)
     blocks = {}
     targets = {0}
+    has_loop = False
     ip = 0
     while ip < len(bc):
         start = ip
         op = bc[ip]
         ip += 1
+        arg = 0
         if op >= 90:
             if ip + 2 > len(bc):
                 return None
             arg = bc[ip] | (bc[ip + 1] << 8)
             ip += 2
         if op == 124:
-            line = f"push(fast[{arg}] if fast[{arg}] is not _UNSET else _unbound(names_local[{arg}]))"
+            if arg < n_pos:
+                line = f"push(v{arg})"
+            else:
+                line = f"push(v{arg} if v{arg} is not _UNSET else _ub(names_local[{arg}]))"
         elif op == 125:
-            line = f"fast[{arg}] = pop()"
+            line = f"v{arg} = pop()"
+        elif op == 126:
+            line = f"v{arg} = _UNSET"
         elif op == 100:
             line = f"push(consts[{arg}])"
         elif op == 105:
-            line = f"s[-1] = _load_attr(s[-1], names[{arg}])"
+            line = f"s[-1] = _la(s[-1], names[{arg}])"
         elif op == 95:
             line = f"setattr(pop(), names[{arg}], pop())"
         elif op == 116:
-            line = f"push(_load_global(ns, names[{arg}]))"
-        elif op == 131 and arg <= 16:
-            if arg:
-                line = f"args = s[-{arg}:]; del s[-{arg}:]; push(pop()(*args)); del args"
+            line = f"push(_lg(ns, names[{arg}]))"
+        elif op == 97:
+            line = f"ns[names[{arg}]] = pop()"
+        elif op == 131:
+            np_ = arg & 0xFF
+            nk_ = (arg >> 8) & 0xFF
+            if np_ > 16 or nk_ > 16:
+                return None
+            if nk_ == 0:
+                if np_:
+                    line = f"args = s[-{np_}:]; del s[-{np_}:]; push(pop()(*args)); del args"
+                else:
+                    line = "push(pop()())"
             else:
-                line = "push(pop()())"
+                line = (f"kw = {{}}; "
+                        f"[_kw for _ in range({nk_}) for _v in (pop(),) for _k in (pop(),) for _kw in (kw.__setitem__(_k, _v),)]; "
+                        + (f"args = s[-{np_}:]; del s[-{np_}:]; push(pop()(*args, **kw)); del args, kw"
+                           if np_ else "push(pop()(**kw)); del kw"))
         elif op == 83:
             line = "return pop()"
+        elif op == 9:
+            line = "pass"
         elif op == 1:
             line = "pop()"
         elif op == 2:
@@ -879,34 +907,131 @@ def _compile_hot(code):
             line = "s[-1], s[-2], s[-3] = s[-2], s[-3], s[-1]"
         elif op == 4:
             line = "push(s[-1])"
+        elif op == 99:
+            line = f"s.extend(s[-{arg}:])"
         elif op == 92:
             line = f"s.extend(_unpack(pop(), {arg}))"
+        elif op == 102:
+            line = f"s[-{arg}:] = [tuple(s[-{arg}:])]" if arg else "push(())"
+        elif op == 103:
+            line = f"s[-{arg}:] = [s[-{arg}:]]" if arg else "push([])"
+        elif op == 104:
+            line = "push({})"
+        elif op == 60:
+            line = "k = pop(); o = pop(); o[k] = pop(); del k, o"
+        elif op == 61:
+            line = "k = pop(); o = pop(); del o[k]; del k, o"
+        elif 30 <= op <= 33:
+            off = op - 30
+            p_stop = "pop()" if (off & 2) else "None"
+            p_start = "pop()" if (off & 1) else "None"
+            line = f"st2 = {p_stop}; st1 = {p_start}; s[-1] = _sl(s[-1], st1, st2); del st1, st2"
         elif op in _UNARY:
             line = f"s[-1] = _UNARY[{op}](s[-1])"
         elif op in _BINARY or op in _INPLACE:
             table = "_BINARY" if op in _BINARY else "_INPLACE"
             line = f"b = pop(); s[-1] = {table}[{op}](s[-1], b); del b"
         elif op == 106:
-            line = f"b = pop(); s[-1] = _py2_compare({arg}, s[-1], b); del b"
+            line = f"b = pop(); s[-1] = _cmp({arg}, s[-1], b); del b"
+        elif op == 68:
+            line = "s[-1] = iter(s[-1])"
+        elif op == 120:
+            has_loop = True
+            target = ip + arg
+            targets.update((target, ip))
+            line = f"bstack.append(({target}, len(s)))"
+        elif op == 87:
+            has_loop = True
+            line = "bstack.pop()"
+        elif op == 93:
+            has_loop = True
+            target = ip + arg
+            targets.update((target, ip))
+            line = ("try: push(next(s[-1]))\n"
+                    f"except StopIteration: pop(); pc = {target}; continue")
+        elif op == 80:
+            has_loop = True
+            line = "btgt, bh = bstack.pop(); del s[bh:]; pc = btgt; continue"
+        elif op == 119:
+            has_loop = True
+            targets.add(arg)
+            line = f"pc = {arg}; continue"
+        elif op == 113:
+            if arg <= start:
+                has_loop = True
+            targets.add(arg)
+            line = (110, arg)
         elif op in (110, 111, 112):
             target = ip + arg
             targets.update((target, ip))
-            test = {110: "", 111: "if not s[-1]: ", 112: "if s[-1]: "}[op]
-            line = f"{test}pc = {target}"
+            line = (op, target)
         else:
             return None
         blocks[start] = line
 
     if not targets.issubset(blocks.keys() | {ip}):
         return None
-    lines = ["def run(ns, fast, consts, names, names_local):",
-             "    s = []", "    push, pop = s.append, s.pop", "    pc = 0"]
-    indent = "    "
-    for offset, line in blocks.items():
-        if offset and offset in targets:
-            lines.append(f"    if pc <= {offset}:")
-            indent = "        "
-        lines.append(indent + line)
+    params = [f"v{i}" for i in range(n_pos)]
+    extra_locals = [f"v{i}" for i in range(n_pos, n_locals)]
+    helper_sig = (
+        "ns, consts, names, names_local, "
+        "_lg=_load_global, _la=_load_attr, _cmp=_py2_compare, "
+        "_UNARY=_UNARY, _BINARY=_BINARY, _INPLACE=_INPLACE, "
+        "_UNSET=_UNSET, _unpack=_unpack, _sl=_py2_slice, _ub=_unbound"
+    )
+    sig = f"({', '.join(params + [helper_sig])})" if params else f"({helper_sig})"
+    lines = [f"def run{sig}:", "    s = []", "    push, pop = s.append, s.pop"]
+    for i in range(0, len(extra_locals), 8):
+        chunk = extra_locals[i:i + 8]
+        lines.append(f"    {', '.join(chunk)} = {', '.join(['_UNSET'] * len(chunk))}")
+    if not has_loop:
+        lines.append("    pc = 0")
+        indent = "    "
+        for offset, line in blocks.items():
+            if offset and offset in targets:
+                lines.append(f"    if pc <= {offset}:")
+                indent = "        "
+            if isinstance(line, tuple):
+                op, target = line
+                test = {110: "", 111: "if not s[-1]: ", 112: "if s[-1]: "}[op]
+                lines.append(f"{indent}{test}pc = {target}")
+            else:
+                lines.append(indent + line)
+    else:
+        lines.append("    bstack = []")
+        lines.append("    pc = 0")
+        ordered = sorted(blocks.items())
+        # Group sequential instructions into basic blocks keyed by start offset.
+        bblocks = []
+        cur_off = None
+        cur_lines = []
+        for idx, (offset, line) in enumerate(ordered):
+            if cur_off is None or offset in targets:
+                if cur_off is not None:
+                    cur_lines.append(f"pc = {offset}; continue")
+                    bblocks.append((cur_off, cur_lines))
+                cur_off = offset
+                cur_lines = []
+            if isinstance(line, tuple):
+                op, target = line
+                if op == 110:
+                    cur_lines.append(f"pc = {target}; continue")
+                elif op == 111:
+                    cur_lines.append(f"if not s[-1]: pc = {target}; continue")
+                else:
+                    cur_lines.append(f"if s[-1]: pc = {target}; continue")
+            else:
+                cur_lines.extend(line.splitlines())
+        if cur_off is not None:
+            bblocks.append((cur_off, cur_lines))
+        lines.append("    while True:")
+        for bi, (off, blines) in enumerate(bblocks):
+            kw = "if" if bi == 0 else "elif"
+            lines.append(f"        {kw} pc == {off}:")
+            for bl in blines:
+                lines.append(f"            {bl}")
+        lines.append("        else:")
+        lines.append("            return None")
     scope = {}
     exec(compile("\n".join(lines), "<py24-hot>", "exec"), globals(), scope)
     return scope["run"]
@@ -918,8 +1043,9 @@ def _unbound(name):
 
 class Py24Function:
     def __init__(self, code, globals_ns, defaults=(), closure=()):
-        self._warmup = 12
+        self._warmup = 6
         self._compiled = None
+        self._needs_frame = any(k in code.co_names for k in ("eval", "locals", "globals"))
         self.__code__ = code
         self.__globals__ = globals_ns
         self.__defaults__ = defaults
@@ -938,23 +1064,22 @@ class Py24Function:
     def __call__(self, *args, **kwargs):
         code = self.__code__
         n_pos = code.co_argcount
-        varnames = code.co_varnames
-        if (len(args) == n_pos and not kwargs and not code.co_cellvars and
+        defaults = self.__defaults__
+        n_def = len(defaults)
+        if (not kwargs and n_pos - n_def <= len(args) <= n_pos and not code.co_cellvars and
                 not code.co_freevars and not code.co_flags & (_CO_GENERATOR | _CO_VARARGS | _CO_VARKEYWORDS)):
-            fast = list(args) + [_UNSET] * (len(varnames) - n_pos)
+            if len(args) < n_pos:
+                args = args + defaults[len(args) - (n_pos - n_def):]
             if self._warmup:
                 self._warmup -= 1
-                if not self._warmup:
+                if not self._warmup and not self._needs_frame:
                     self._compiled = _compile_hot(code)
             if self._compiled is not None:
-                def snapshot():
-                    return {k: v for k, v in zip(varnames, fast) if v is not _UNSET}
-                _FRAME_STACK.append((self.__globals__, snapshot))
-                try:
-                    return self._compiled(self.__globals__, fast, code.co_consts, code.co_names, varnames)
-                finally:
-                    _FRAME_STACK.pop()
-            return _exec_code(code, self.__globals__, {}, fast, [])
+                return self._compiled(*args, self.__globals__, code.co_consts, code.co_names, code.co_varnames)
+            varnames = code.co_varnames
+            fast = list(args) + [_UNSET] * (len(varnames) - n_pos)
+            return _exec_code(code, self.__globals__, {}, fast, [], needs_frame=self._needs_frame)
+        varnames = code.co_varnames
         fast = [_UNSET] * len(varnames)
         defaults = self.__defaults__
         def_offset = n_pos - len(defaults)
