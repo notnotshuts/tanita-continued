@@ -639,7 +639,31 @@ assert not _hits_rect(route, 17, 19, 0, 12)
 route = floor.find_path(walker.position, t.vec2(8, 70))
 assert route and route[-1].x == 8 and 39 <= route[-1].y < 40
 floor.block_regions["static"] = _rect_rgn(0, 0, 8, 8)
-assert not floor.find_path(walker.position, t.vec2(10, 4))
+escape = floor.find_path(walker.position, t.vec2(10, 4))
+assert len(escape) == 2 and escape[0] == walker.position
+assert 8 < escape[-1].x < 8.1 and floor.is_point_inside(escape[-1])
+assert floor.find_path(escape[-1], t.vec2(10, 4))[-1] == t.vec2(10, 4)
+
+narrow = _make_walk()
+narrow.block_regions["north"] = _rect_rgn(16, 0, 24, 17)
+narrow.block_regions["south"] = _rect_rgn(16, 18, 24, 40)
+for start, end in [(4, 36), (36, 4)]:
+    path = narrow.find_path(t.vec2(start, 4), t.vec2(end, 4))
+    assert len(path) >= 4 and path[-1] == t.vec2(end, 4)
+    assert not _hits_rect(path, 16, 24, 0, 17)
+    assert not _hits_rect(path, 16, 24, 18, 40)
+narrow.block_regions["seal"] = _rect_rgn(19, 16, 20, 19)
+assert not narrow.find_path(t.vec2(4, 4), t.vec2(36, 4))
+
+overlap = _make_walk()
+overlap.block_regions["one"] = _rect_rgn(1, 1, 10, 10)
+overlap.block_regions["two"] = _rect_rgn(2, 1, 14, 11)
+overlap.block_regions["wall"] = _rect_rgn(0.5, 0, 1.5, 40)
+exit_path = overlap.find_path(t.vec2(3, 5), t.vec2(38, 5))
+assert len(exit_path) == 2 and overlap.is_point_inside(exit_path[-1])
+assert not _hits_rect(exit_path, 0.5, 1.5, 0, 40)
+overlap.block_regions["all"] = _rect_rgn(0, 0, 40, 40)
+assert not overlap.find_path(t.vec2(3, 5), t.vec2(38, 5))
 
 # T22: tuple-of-pairs sound sequences trigger frame 0 even when animation steps past or ends.
 s_anim = t.AnimatedObject()

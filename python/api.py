@@ -1141,7 +1141,7 @@ def _point_in_poly(px, py, poly):
     return inside
 
 
-def _segment_clear(ax, ay, bx, by, outer, blocks):
+def _segment_clear(ax, ay, bx, by, outer, blocks, trapped=()):
     def point_ok(px, py):
         return _point_in_poly(px, py, outer) and not any(_point_in_poly(px, py, blk) for blk in blocks)
 
@@ -1163,7 +1163,7 @@ def _segment_clear(ax, ay, bx, by, outer, blocks):
             if abs(denom) > 1e-12:
                 t = (qx * ey - qy * ex) / denom
                 u = (qx * dy - qy * dx) / denom
-                if 1e-9 < t < 1.0 - 1e-9 and 1e-9 < u < 1.0 - 1e-9:
+                if not trapped and 1e-9 < t < 1.0 - 1e-9 and 1e-9 < u < 1.0 - 1e-9:
                     return False
                 if -1e-9 <= t <= 1.0 + 1e-9 and -1e-9 <= u <= 1.0 + 1e-9:
                     ts.append(min(1.0, max(0.0, t)))
@@ -1176,10 +1176,17 @@ def _segment_clear(ax, ay, bx, by, outer, blocks):
                     if 0.0 < tv < 1.0:
                         ts.append(tv)
     ts.sort()
+    allowed = {id(poly) for poly in trapped}
     for t0, t1 in zip(ts, ts[1:]):
         if t1 - t0 > 1e-9:
             tm = 0.5 * (t0 + t1)
-            if not point_ok(ax + dx * tm, ay + dy * tm):
+            x, y = ax + dx * tm, ay + dy * tm
+            if trapped:
+                inside = {id(poly) for poly in blocks if _point_in_poly(x, y, poly)}
+                if not inside <= allowed or not _point_in_poly(x, y, outer):
+                    return False
+                allowed = inside
+            elif not point_ok(x, y):
                 return False
     return True
 
@@ -1223,6 +1230,69 @@ def _project_goal(a, b, outer, blocks):
     return None
 
 
+def _escape_block(a, b, outer, blocks, trapped):
+    # Only the initial stretch may lie inside the starting obstacles. Return
+    # a short recovery path, so a new search cannot cut through a wall.
+    candidates = []
+    for edges, _ in trapped:
+        for x, y, x2, y2, *_ in edges:
+            dx, dy = x2 - x, y2 - y
+            length = _math.hypot(dx, dy)
+            if not length:
+                continue
+            t = max(0, min(1, ((a.x-x)*dx + (a.y-y)*dy) / length**2))
+            for u in (t, 0):
+                px, py = x+u*dx, y+u*dy
+                for sign in (-1, 1):
+                    p = vec2(px - sign*dy/length*0.01, py + sign*dx/length*0.01)
+                    candidates.append((_math.hypot(p.x-a.x, p.y-a.y),
+                                       _math.hypot(p.x-b.x, p.y-b.y), p))
+    for _, _, p in sorted(candidates, key=lambda item: item[:2]):
+        if not _point_in_poly(p.x, p.y, outer) or any(
+                _point_in_poly(p.x, p.y, poly) for poly in blocks):
+            continue
+        if _segment_clear(a.x, a.y, p.x, p.y, outer, blocks, trapped):
+            return p
+
+
+def _corner_route(a, b, outer, blocks, clear):
+    # A thin corridor can fall between every grid row. Try a bounded
+    # visibility graph around polygon corners, checking each full segment.
+    from collections import deque
+    nodes = [a]
+    seen = set()
+    for edges, _ in (outer, *blocks):
+        for x, y, *_ in edges:
+            for dx, dy in ((-1,-1), (-1,1), (1,-1), (1,1)):
+                p = vec2(x + dx*0.01, y + dy*0.01)
+                key = (p.x, p.y)
+                if key in seen or not _point_in_poly(*key, outer):
+                    continue
+                if any(_point_in_poly(*key, block) for block in blocks):
+                    continue
+                seen.add(key)
+                nodes.append(p)
+                if len(nodes) > 512:
+                    return []
+    todo = deque([0])
+    prev = {0: None}
+    remaining = set(range(1, len(nodes)))
+    while todo:
+        i = todo.popleft()
+        if clear(nodes[i], b):
+            chain = [b]
+            while i is not None:
+                chain.append(nodes[i])
+                i = prev[i]
+            return chain[::-1]
+        for j in sorted(remaining):
+            if clear(nodes[i], nodes[j]):
+                prev[j] = i
+                todo.append(j)
+                remaining.remove(j)
+    return []
+
+
 class PathFindRegion(Region):
     block_regions = _Field()
 
@@ -1259,6 +1329,7 @@ class PathFindRegion(Region):
         if not _point_in_poly(a.x, a.y, outer):
             return result
         blocks = []
+        trapped = []
         for region in _iter_regions(self.block_regions):
             block = _poly_data(region)
             if block is None:
@@ -1269,8 +1340,14 @@ class PathFindRegion(Region):
                 owner = region.parent
                 if owner is not None and owner.absolute_position == a:
                     continue
-                return result
+                trapped.append(block)
             blocks.append(block)
+        if trapped:
+            exit_point = _escape_block(a, b, outer, blocks, trapped)
+            if exit_point is not None:
+                result.push(self._route_point(a))
+                result.push(self._route_point(exit_point))
+            return result
         if not _point_in_poly(b.x, b.y, outer) or any(_point_in_poly(b.x, b.y, blk) for blk in blocks):
             b = _project_goal(a, b, outer, blocks)
             if b is None:
@@ -1312,6 +1389,9 @@ class PathFindRegion(Region):
                     prev[nxt] = cell
                     pts[nxt] = np
                     todo.append(nxt)
+        if not result:
+            for p in _corner_route(a, b, outer, blocks, clear):
+                result.push(self._route_point(p))
         return result
 
 
