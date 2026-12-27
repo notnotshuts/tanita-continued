@@ -1108,6 +1108,7 @@ def boot_game(game_dir):
     conf = _parse_config(root)
     import importlib as _importlib
     Lib = _importlib.import_module("Lib")
+    Tanita2._text_viewport = (conf["width"], conf["height"])
     Lib.configure(conf)
     engine = _importlib.import_module("Lib.engine")
     engine.on_init(0)

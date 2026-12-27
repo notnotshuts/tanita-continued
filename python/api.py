@@ -1301,13 +1301,16 @@ class LayerImage(GameObject):
         super()._release()
 
 
+_text_viewport = None
+
+
 class TextRenderObject(GameObject):
     def __init__(self):
         super().__init__()
         self._sequence = None
         self._glyphs = {}
         self._widths = [0] * 256
-        self._text = ""
+        self._codes = b""
         self._width = 0.0
         self._center_align = False
 
@@ -1353,7 +1356,7 @@ class TextRenderObject(GameObject):
         self._sequence = seq
 
     def setText(self, text):
-        self._text = str(text)
+        self._codes = str(text).split("\0", 1)[0].encode("cp1251", "replace")
 
     def setTextWidth(self, width):
         w = float(width)
@@ -1369,23 +1372,46 @@ class TextRenderObject(GameObject):
 
     def update(self, dt):
         self.begin_update()
-        if self._sequence is not None and self._text:
-            codes = list(self._text.encode("cp1251", "replace"))
-            align = 0.0
-            if self._center_align and codes:
-                total = sum(self._widths[c] for c in codes)
-                if self._width * 0.75 < total < self._width:
-                    align = (self._width - total) / len(codes)
-            x = self._sequence.position.x
-            y = self._sequence.position.y
-            for c in codes:
-                glyph = self._glyphs.get(c)
-                if glyph is not None:
-                    self._sequence._submit(glyph, self, vec2(x, y))
-                x += self._widths[c] + align
+        seq = self._sequence
+        if seq is not None and seq.visible and seq.opacity > 0 and self._codes:
+            self._draw_text(seq)
         self.update_children(dt)
         self.update_sounds(dt)
         self.end_update()
+
+    def _draw_text(self, seq):
+        # T2 applies glyph advances along the screen X axis after transforming
+        # the origin. Keep the actual texture bounds for partial visibility.
+        total = sum(self._widths[c] for c in self._codes)
+        align = 0.0
+        if self._center_align and self._width * 0.75 < total < self._width:
+            align = (self._width - total) / len(self._codes)
+        bw, bh = seq.bounding_box.x, seq.bounding_box.y
+        seq._quad = [(p.x, p.y) for p in (
+            self._world(seq.position + vec2(x, y))
+            for x, y in ((0, 0), (bw, 0), (bw, bh), (0, bh))
+        )]
+        quads = {}
+        offset = 0.0
+        for c in self._codes:
+            glyph = self._glyphs.get(c)
+            if glyph is not None:
+                w, h, rgba = glyph
+                if (w, h) not in quads:
+                    left, right = (w, 0) if seq.horizontal_flip else (0, w)
+                    top, bottom = (h, 0) if seq.vertical_flip else (0, h)
+                    quad = [self._world(seq.position + vec2(x, y)) for x, y in
+                            ((left, top), (right, top), (right, bottom), (left, bottom))]
+                    xs, ys = [p.x for p in quad], [p.y for p in quad]
+                    quads[w, h] = quad, min(xs), max(xs), min(ys), max(ys)
+                quad, x0, x1, y0, y1 = quads[w, h]
+                if _text_viewport is None or (
+                    x1 + offset > 0 and x0 + offset < _text_viewport[0] and
+                    y1 > 0 and y0 < _text_viewport[1]
+                ):
+                    corners = [(p.x + offset, p.y) for p in quad]
+                    session._draw(rgba, (w, h), corners, seq.opacity, seq.layer)
+            offset += self._widths[c] + align
 
     def _release(self):
         self._sequence = None

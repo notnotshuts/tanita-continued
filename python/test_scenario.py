@@ -380,6 +380,19 @@ with TemporaryDirectory() as fd:
     txt.update(0)
     assert txt.sequence is not None and t.session.pending_sprites == 2
     txt.disableCenterAlign()
+    t._text_viewport = (20, 10)
+    txt.setText("A" * 5000)
+    for x, y, expected in ((0, 0, 2), (-1, 0, 3), (0, 10, 0), (20, 0, 0), (19, -1, 1)):
+        txt.position = t.vec2(x, y)
+        t.session.begin_frame()
+        txt.update(0)
+        assert t.session.pending_sprites == expected
+    txt.setText("A\0B")
+    txt.position = t.vec2(1, 1)
+    t.session.begin_frame()
+    txt.update(0)
+    assert t.session.pending_sprites == 1 and txt.sequence.is_inside(t.vec2(2, 2))
+    t._text_viewport = None
     txt._release()
     assert txt.sequence is None
 
