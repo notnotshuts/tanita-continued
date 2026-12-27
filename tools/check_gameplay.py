@@ -1,4 +1,4 @@
-"""Optional T22/T23 gameplay test. Requires trusted game data and the Tanita2 extension."""
+"""Optional T22–T24 gameplay test. Requires trusted game data and the Tanita2 extension."""
 import argparse
 import json
 import os
@@ -93,14 +93,55 @@ def play(root, stage, mode):
         frames(50)
         wait_ready()
 
-    def save():
+    def check_tube2(taken):
+        tube = world.environment.triggers.game.tray.tube2
+        items = [name for name, _ in world.environment.tray.tray.objBoard.items]
+        if bool(tube.is_taken) != taken or bool(tube.in_tray) != taken or tube.is_applied or items.count("tube2") != int(taken):
+            raise RuntimeError(f"unexpected Tube2 state: taken={taken}, items={items}")
+        if type(world.location).__name__ == "Location03":
+            item = world.location.objects["Main"].objects.get("Item_tube2")
+            # Pickup disables the object. On re-entry the script omits it entirely.
+            expected = None if stage == "river" else ("Disabled" if taken else "Stay")
+            actual = item.state if item is not None else None
+            if actual != expected:
+                raise RuntimeError(f"expected Tube2 {expected}, got {actual}")
+        print(f"{mode}/{stage}: tube2 taken={taken}", flush=True)
+
+    def visit_river():
+        wait_ready()
+        check_tube2(False)
+        click(380, 555)
+        frames(65)
+        click(80, 560)
+        frames(70)
+        wait_ready()
+        item = world.location.objects["Main"].objects["Item_tube2"]
+        click(round(item.absolute_position.x + 54), round(item.absolute_position.y + 49))
+        frames(65)
+        wait_ready()
+        check_tube2(True)
+        click(round(world.location.position.x + 290), 515)
+        frames(100)
+        wait_ready()
+        save("Location03")
+
+    def return_from_river():
+        check_tube2(True)
+        for x, y in ((951, 546), (960, 550), (980, 540)):
+            click(x, y)
+            frames(85)
+            wait_ready()
+        check_location("Location01")
+        check_tube2(True)
+
+    def save(location="Location02"):
         saved = position()
         engine.on_keypress(27)
         frames(40)
         settings = world.environment.settings
         slot = settings.params["save_data"][0]
-        if slot["current_location.name"] != "Location02" or not Path(settings.file).is_file():
-            raise RuntimeError("missing Location02 save")
+        if slot["current_location.name"] != location or not Path(settings.file).is_file():
+            raise RuntimeError(f"missing {location} save")
         checkpoint.write_text(json.dumps(saved))
 
     checkpoint = Path("checkpoint.json")
@@ -131,9 +172,11 @@ def play(root, stage, mode):
         else:
             click(300, 725)
             frames(45)
-            check_location("Location02")
+            check_location("Location03" if stage == "river" else "Location02")
             if position() != json.loads(checkpoint.read_text()):
                 raise RuntimeError(f"loaded position {position()} differs from {checkpoint.read_text()}")
+            if stage == "river":
+                return return_from_river()
             if stage == "verify":
                 check_tube(True)
             click(650, 370)
@@ -154,6 +197,7 @@ def play(root, stage, mode):
                 click(965, 480)
                 frames(95)
                 check_location("Location03")
+                visit_river()
     finally:
         t._stop_media()
         engine.on_cleanup()
@@ -170,13 +214,13 @@ def main():
     for mode in modes:
         with tempfile.TemporaryDirectory() as profile:
             env = dict(os.environ, HOME=profile, APPDATA=profile, USERPROFILE=profile)
-            for stage in ("start", "resume", "verify"):
+            for stage in ("start", "resume", "verify", "river"):
                 subprocess.run([sys.executable, str(Path(__file__).resolve()), str(root), stage, mode],
                                cwd=profile, env=env, check=True)
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 4 and sys.argv[2] in ("start", "resume", "verify") and sys.argv[3] in ("wait", "click"):
+    if len(sys.argv) == 4 and sys.argv[2] in ("start", "resume", "verify", "river") and sys.argv[3] in ("wait", "click"):
         play(sys.argv[1], sys.argv[2], sys.argv[3])
     else:
         main()
