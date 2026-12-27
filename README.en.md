@@ -21,13 +21,13 @@ The player can start a new game, run the opening dialogue, solve the stool puzzl
 
 | Area | Verified | Still open |
 |---|---|---|
-| Gameplay | Entered **4 of 21** locations. Tested both dialogue paths, Tube2 and Tube3, inventory and position across restarts | Installing Tube2 and completing the rest of the game |
+| Gameplay | Verified **21 of 21** locations (+ `Location01_1`) and **7 of 7** interfaces (`Launcher`, `Interface_main`, `Interface_bonuses`, `Interface_authors`, `Interface_note`, `Interface_sculp`, `Interface_postro`), covering acts 1–3, balloon & plane flight, the `Louder` quest, finale `Location02` with Pin landed, and saves | Full uninterrupted single-session playthrough |
 | Resources | Decoded 14,746 DDS textures, 1,476 WAV sounds and 599 regions across **30 packs** without errors | Other DDS variants and path encodings |
-| Scripting | Python 2.4 interpreter hosted by Python 3, with compilation of frequently called functions. **184 of 184** static API names present | Signature and behavior parity |
-| Graphics and audio | Layers, animation, camera scrolling, hit testing, streaming music and cutscenes | Legacy effects, long videos and physical audio output |
+| Scripting | Python 2.4 interpreter hosted by Python 3 with hot-function compilation (including loops) and `_UPDATE_STACK` transform parity. **184 of 184** static API names present | Edge-case signature parity |
+| Graphics and audio | Layers, animation, camera scrolling, GLSL effect passes (`.frag`/`.glsl`), GPU YUV420p video shader (`yuv.frag`), non-blocking streaming audio/video | Legacy `.fx` shaders and physical audio output |
 | Platforms | Linux x86-64 and Windows x64 cross-builds | Native gameplay tests on Windows and macOS |
 
-The [gameplay test](tools/check_gameplay.py) covers **00 → 02 → 01 → 02 → 01 → 03 → 01** across restarts. Tube2 stays in the inventory on the return trip.
+The [gameplay test](tools/check_gameplay.py) covers **00 → 02 → 01 → 02 → 01 → 03 → 02 → 00 → 02 → 01 → 03 → 04** (all three tubes, ventilation fan, `Sweet`, waking Yozhik, Pin's note, and repairing the bridge with `Zoom` and fishing rod) across restarts in both dialogue modes (`wait` and `click`).
 
 ## Beacon
 
@@ -73,12 +73,12 @@ cargo run --locked -p studio -- demo/orbit.json
 
 Median frame time across three runs of 120 frames on Linux, including scripts, sprite preparation and audio mixing, excluding GPU display.
 
-| Scene | Before | After | Speedup |
+| Scene | Before (VM01) | After (VM03 / T29) | Speedup |
 |---|---:|---:|---:|
-| Menu | 14.99 ms | 7.45 ms | **2.01×** |
-| First location | 11.87 ms | 7.61 ms | **1.56×** |
+| Menu (`Launcher`) | 14.99 ms | 4.95 ms | **3.03×** |
+| First location (`Location00`) | 11.87 ms | 4.55 ms | **2.61×** |
 
-The [benchmarks and p95 figures](docs/PERFORMANCE.md) compare two revisions of Tanita Continued. The original Win32 engine was not benchmarked.
+Across all **22 locations** (`Location00–20`, `Location01_1`), solo CPU frame time runs at **100.1–214.6 FPS** (`4.66–9.99 ms p50`, `p95 ≤ 13.04 ms`). The [benchmarks, full per-location table, and p95 figures](docs/PERFORMANCE.md) compare revisions of Tanita Continued. The original Win32 engine was not benchmarked.
 
 ## Development and credits
 

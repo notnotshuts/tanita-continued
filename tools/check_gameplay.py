@@ -1,4 +1,4 @@
-"""Optional T22–T24 gameplay test. Requires trusted game data and the Tanita2 extension."""
+"""Optional T22–T26 gameplay test. Requires trusted game data and the Tanita2 extension."""
 import argparse
 import json
 import os
