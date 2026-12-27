@@ -267,6 +267,27 @@ impl Runtime {
     }
 }
 
+fn capture_image(frame: Image, width: u32, height: u32) -> image::RgbaImage {
+    let mut pixels =
+        image::RgbaImage::from_raw(u32::from(frame.width), u32::from(frame.height), frame.bytes)
+            .expect("macroquad RGBA buffer");
+    image::imageops::flip_vertical_in_place(&mut pixels);
+    if width == 0 || (width, height) == pixels.dimensions() {
+        pixels
+    } else {
+        image::imageops::resize(
+            &pixels,
+            width,
+            height,
+            image::imageops::FilterType::Triangle,
+        )
+    }
+}
+
+fn save_capture(frame: Image, path: &Path, width: u32, height: u32) -> image::ImageResult<()> {
+    capture_image(frame, width, height).save_with_format(path, image::ImageFormat::Png)
+}
+
 fn window() -> Conf {
     Conf {
         window_title: "Tanita2 Player".into(),
@@ -340,6 +361,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         clear_background(BLACK);
         batch.draw();
         set_default_camera();
+        let request = Python::attach(|py| rt.session.borrow_mut(py).take_screenshot());
+        if let Some((path, width, height)) = request
+            && let Err(err) = save_capture(
+                target.texture.get_texture_data(),
+                Path::new(&path),
+                width,
+                height,
+            )
+        {
+            eprintln!("failed to save screenshot {path}: {err}");
+        }
         clear_background(BLACK);
         draw_texture_ex(
             &target.texture,
@@ -356,7 +388,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let done = quit || args.frames.is_some_and(|n| frame >= n);
         if done {
             if let Some(path) = &args.capture {
-                get_screen_data().export_png(&path.to_string_lossy());
+                save_capture(get_screen_data(), path, 0, 0)?;
             }
             next_frame().await;
             break;
@@ -373,4 +405,17 @@ fn menu_pointer_tracks_letterbox() {
     let pos = map_mouse(dest, (200. + 200. * 900. / GAME_H, 725. * 900. / GAME_H));
     assert_eq!(pos, (200., 725.));
     assert_eq!(map_mouse(dest, (0., 0.)), (0., 0.));
+}
+
+#[test]
+fn screenshot_flips_and_scales() {
+    let frame = Image {
+        width: 1,
+        height: 2,
+        bytes: vec![0, 0, 255, 255, 255, 0, 0, 255],
+    };
+    let pixels = capture_image(frame, 2, 4);
+    assert_eq!(pixels.dimensions(), (2, 4));
+    assert_eq!(pixels.get_pixel(0, 0).0, [255, 0, 0, 255]);
+    assert_eq!(pixels.get_pixel(1, 3).0, [0, 0, 255, 255]);
 }

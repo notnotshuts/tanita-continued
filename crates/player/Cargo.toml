@@ -10,6 +10,7 @@ name = "tanita-play"
 path = "src/main.rs"
 
 [dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
 script = { path = "../script" }
 scene = { path = "../scene" }
 resources = { path = "../resources" }

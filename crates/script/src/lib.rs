@@ -78,7 +78,7 @@ pub struct Session {
     game_root: Option<std::path::PathBuf>,
     cursor_visible: bool,
     cursor_accel: [f32; 2],
-    screenshot_path: Option<String>,
+    screenshot: Option<(String, u32, u32)>,
     paused: bool,
     quit: bool,
 }
@@ -92,13 +92,16 @@ impl Default for Session {
             game_root: None,
             cursor_visible: true,
             cursor_accel: [1.0, 1.0],
-            screenshot_path: None,
+            screenshot: None,
             paused: false,
             quit: false,
         }
     }
 }
 impl Session {
+    pub fn take_screenshot(&mut self) -> Option<(String, u32, u32)> {
+        self.screenshot.take()
+    }
     pub fn quit_requested(&self) -> bool {
         self.quit
     }
@@ -179,16 +182,21 @@ impl Session {
     }
     #[pyo3(signature=(path, width=0, height=0))]
     fn save_screenshot(&mut self, path: &str, width: u32, height: u32) -> PyResult<()> {
-        let _ = (width, height);
+        if (width == 0) != (height == 0) || width > 4096 || height > 4096 {
+            return Err(PyValueError::new_err(
+                "expected native size or dimensions in 1..4096",
+            ));
+        }
         if path.is_empty() || path.contains('\0') {
             return Err(PyValueError::new_err("invalid screenshot path"));
         }
-        self.screenshot_path = Some(path.to_owned());
+        self.screenshot
+            .get_or_insert_with(|| (path.to_owned(), width, height));
         Ok(())
     }
     #[getter]
     fn screenshot_request(&self) -> Option<String> {
-        self.screenshot_path.clone()
+        self.screenshot.as_ref().map(|(path, _, _)| path.clone())
     }
     #[getter]
     fn pending_sprites(&self) -> usize {
@@ -426,4 +434,18 @@ fn padded_texture_keeps_native_quad_and_logical_hit_box() {
         assert_eq!(session.sprites[0].corners[2], [14., 24.]);
         assert_eq!(session.sprites[0].layer, 7);
     });
+}
+
+#[test]
+fn screenshot_request_consumed_once() {
+    let mut session = Session::default();
+    session.save_screenshot("small.png", 256, 192).unwrap();
+    session.save_screenshot("later.png", 0, 0).unwrap();
+    assert_eq!(
+        session.take_screenshot(),
+        Some(("small.png".into(), 256, 192))
+    );
+    assert!(session.take_screenshot().is_none());
+    assert!(session.save_screenshot("bad.png", 0, 64).is_err());
+    assert!(session.save_screenshot("bad.png", 4097, 64).is_err());
 }
