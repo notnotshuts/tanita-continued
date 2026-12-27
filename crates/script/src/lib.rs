@@ -66,6 +66,7 @@ pub struct Sprite {
     pub pixels: Py<pyo3::types::PyBytes>,
     pub size: [u16; 2],
     pub corners: [[f32; 2]; 4],
+    pub uvs: [[f32; 2]; 4],
     pub opacity: f32,
     pub layer: i32,
     pub is_yuv: bool,
@@ -304,7 +305,7 @@ impl Session {
         }
     }
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature=(pixels, size, corners, opacity, layer=0, yuv=false, tex_id=0))]
+    #[pyo3(signature=(pixels, size, corners, opacity, layer=0, yuv=false, tex_id=0, uvs=None))]
     fn _draw(
         &mut self,
         pixels: &Bound<'_, pyo3::types::PyBytes>,
@@ -314,12 +315,15 @@ impl Session {
         layer: i32,
         yuv: bool,
         tex_id: u64,
+        uvs: Option<[[f32; 2]; 4]>,
     ) -> PyResult<()> {
         let [w, h] = size;
+        let uvs = uvs.unwrap_or([[0., 0.], [1., 0.], [1., 1.], [0., 1.]]);
         if !(1..=8192).contains(&w)
             || !(1..=8192).contains(&h)
             || pixels.as_bytes().len() != usize::from(w) * usize::from(h) * 4
             || !corners.iter().flatten().all(|v| v.is_finite())
+            || !uvs.iter().flatten().all(|v| v.is_finite())
             || !opacity.is_finite()
         {
             return Err(PyValueError::new_err("invalid sprite"));
@@ -331,6 +335,7 @@ impl Session {
             pixels: pixels.clone().unbind(),
             size,
             corners,
+            uvs,
             opacity: opacity.clamp(0., 1.),
             layer,
             is_yuv: yuv,
@@ -443,6 +448,17 @@ fn _archive_texture<'py>(
         pyo3::types::PyBytes::new(py, &tex.pixels),
     ))
 }
+#[pyfunction]
+#[pyo3(signature=(session, directory, frame, kind=1))]
+fn _archive_texture_bounds(
+    session: &Session,
+    directory: u32,
+    frame: Option<u32>,
+    kind: u32,
+) -> PyResult<(u32, u32, u32, u32)> {
+    let [w, h, bw, bh] = resources::texture_bounds(&session.load_archive(directory, frame, kind)?)?;
+    Ok((w, h, bw, bh))
+}
 #[pyclass(module = "Tanita2")]
 struct VideoStream {
     stream: media::StreamVideo,
@@ -507,6 +523,7 @@ pub fn tanita2(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_archive_points, m)?)?;
     m.add_function(wrap_pyfunction!(_texture, m)?)?;
     m.add_function(wrap_pyfunction!(_archive_texture, m)?)?;
+    m.add_function(wrap_pyfunction!(_archive_texture_bounds, m)?)?;
     m.add_class::<VideoStream>()?;
     let code = std::ffi::CString::new(include_str!("../../../python/api.py")).unwrap();
     m.py().run(&code, Some(&m.dict()), None)
@@ -607,6 +624,7 @@ fn effect_shader_validation_and_span() {
                 0,
                 false,
                 0,
+                None,
             )
             .unwrap();
         session._end_effect();

@@ -266,6 +266,7 @@ impl Runtime {
                         },
                         size: sp.size,
                         corners: sp.corners,
+                        uvs: sp.uvs,
                         opacity: sp.opacity,
                         layer: sp.layer,
                         is_yuv: sp.is_yuv,

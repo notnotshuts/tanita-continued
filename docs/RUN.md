@@ -1,21 +1,20 @@
 # Tanita Continued · сборка для локальных испытаний
 
-Для запуска из исходников см. [README](../README.md). В корне проекта можно собрать все программы через `cargo build --release --locked --bins`. На Linux со звуком добавьте `--features beacon/audio,player/audio` и установите SDL2. Для запуска плеера нужны Python 3.12 и FFmpeg в PATH. Используйте доверенные сценарии и отдельные резервные копии сохранений.
+Для запуска из исходников см. [README](../README.md). В корне проекта можно собрать все программы через `cargo build --release --locked --bins`. На Linux со звуком добавьте `--features player/audio` и установите SDL2. Для запуска плеера нужны Python 3.12 и FFmpeg в PATH. Используйте доверенные сценарии и отдельные резервные копии сохранений.
 
-Локальные тестовые архивы создаются командой `python3 tools/package.py`. При стандартной сборке под Windows нужны установленные Python и FFmpeg. Вложение CPython и SDL2 выполняется отдельно, автоматическая сборка Windows их не добавляет.
+При стандартной сборке под Windows нужны установленные Python и FFmpeg. Вложение CPython и SDL2 выполняется отдельно, автоматическая сборка Windows их не добавляет.
 
 ## Программы
-- `./tanita-play [game_dir]` (`tanita-play.exe`) — запуск игры в окне `1024×768` (выполняет оригинальные `Scripts1..4.pak` с Python 2.4 `.pyc` через встроенный VM `py24.py`, рендерит спрайты и выводит звук SDL2; поддерживает `--frames N` и `--capture out.png`).
+- `./tanita-play [game_dir]` (`tanita-play.exe`) — запуск игры в окне `1024×768` (выполняет оригинальные `Scripts1..4.pak` с Python 2.4 `.pyc` через встроенный VM `py24.py`, рендерит спрайты и выводит звук SDL2; поддерживает `--frames N`, `--capture out.png` и `--bench`).
 - `./tanita` (`tanita.exe`) — контрольная симуляция без окна.
 - `./tanita-inspect <Data_dir>` (`tanita-inspect.exe`) — проверка `Resource.toc` и всех `Resource*.pak` (поддерживает `--sample N`).
 - `./studio demo/orbit.json` (`studio.exe`) — просмотр/редактирование сцены. См. [STUDIO.md](STUDIO.md).
-- `./beacon` (`beacon.exe`) — демо-квест (линза → маяк; A/D — дублируют клики, R — сброс, Esc — выход, `--replay` — автопрогон).
 
 ## Как подключить свои ассеты и запустить игру
-1. Распакуйте `tanita-continued-win64.zip` (Windows) или `tanita-continued-linux.zip` (Linux) в отдельную папку.
+1. Распакуйте релизный архив в отдельную папку.
 2. Скопируйте рядом с `tanita-play.exe` (`tanita-play`) папки `Data/` (`Resource.toc`, `Resource*.pak`, `Scripts*.pak`), `Music/`, `Video/` и файл `config.info` из вашей копии игры — либо передайте путь к папке игры аргументом или через переменную среды `TANITA_GAME` / `TANITA_DATA`:
    - Windows: двойной клик по `tanita-play.exe` (или `.\tanita-play.exe "C:\Games\MyGame"`)
-   - Windows PowerShell (инспекция/редактор/Beacon): `$env:TANITA_DATA="C:\Games\MyGame\Data"; .\tanita-inspect.exe "$env:TANITA_DATA"`, `.\studio.exe my.json`, `$env:TANITA_SCRIPT="C:\Games\MyGame\quest.py"; .\beacon.exe`
+   - Windows PowerShell (инспекция/редактор): `$env:TANITA_DATA="C:\Games\MyGame\Data"; .\tanita-inspect.exe "$env:TANITA_DATA"`, `.\studio.exe my.json`
    - Linux: `./tanita-play /path/to/game`
 3. В своих Python 3 сценариях используйте `Tanita2.mount_archive(path)` и `Tanita2.ResourceId(name_or_hash, kind)`.
 4. Для потоковых `Music/*.ogg` и `Video/*.ogm` (включая `xOggS` с ведущим `'x'`) передавайте прямой путь в `add_music` / `add_streaming_sound` / `media::StreamVideo`.

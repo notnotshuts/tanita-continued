@@ -100,6 +100,27 @@ pub fn texture(bytes: &[u8]) -> Result<Texture> {
     Ok(Texture { pixels, bounds })
 }
 
+pub fn texture_bounds(bytes: &[u8]) -> Result<[u32; 4]> {
+    require(bytes.len() <= MAX_BYTES)?;
+    if bytes.starts_with(b"DDS ") {
+        require(bytes.len() >= 128)?;
+        let h = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+        let w = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
+        require(w > 0 && h > 0 && u64::from(w) * u64::from(h) <= MAX_BYTES as u64 / 4)?;
+        let v = u32::from_le_bytes(bytes[36..40].try_into().unwrap());
+        let bounds = if v != 0 { [v & 65535, v >> 16] } else { [w, h] };
+        return Ok([w, h, bounds[0], bounds[1]]);
+    }
+    if bytes.starts_with(b"\x89PNG") {
+        let (w, h) = image::ImageReader::with_format(Cursor::new(bytes), image::ImageFormat::Png)
+            .into_dimensions()
+            .map_err(io::Error::other)?;
+        require(w > 0 && h > 0 && u64::from(w) * u64::from(h) <= MAX_BYTES as u64 / 4)?;
+        return Ok([w, h, w, h]);
+    }
+    Err(invalid("format does not match resource type"))
+}
+
 pub fn wav(mut bytes: Vec<u8>) -> Result<Vec<u8>> {
     require(bytes.len() >= 12 && bytes.len() <= MAX_BYTES && bytes.get(8..12) == Some(b"WAVE"))?;
     if bytes.starts_with(b"RIFF") {
@@ -146,5 +167,24 @@ pub fn parse(kind: u32, bytes: Vec<u8>) -> Result<Asset> {
         6 if bytes.starts_with(b"RGN0") => Ok(Asset::Points(points(&bytes)?)),
         6 => Ok(Asset::Ogg(ogg(bytes)?)),
         _ => Err(invalid("format does not match resource type")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn texture_bounds_without_decode() {
+        let mut dds = vec![0u8; 128];
+        dds[..4].copy_from_slice(b"DDS ");
+        dds[12..16].copy_from_slice(&64u32.to_le_bytes());
+        dds[16..20].copy_from_slice(&128u32.to_le_bytes());
+        dds[36..40].copy_from_slice(&(100u32 | (50u32 << 16)).to_le_bytes());
+        assert_eq!(texture_bounds(&dds).unwrap(), [128, 64, 100, 50]);
+        let img = image::RgbaImage::new(3, 5);
+        let mut png = Vec::new();
+        img.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        assert_eq!(texture_bounds(&png).unwrap(), [3, 5, 3, 5]);
     }
 }

@@ -7,6 +7,7 @@ pub struct SpriteCmd<'a> {
     pub key: usize,
     pub size: [u16; 2],
     pub corners: [[f32; 2]; 4],
+    pub uvs: [[f32; 2]; 4],
     pub opacity: f32,
     pub layer: i32,
     pub is_yuv: bool,
@@ -45,6 +46,7 @@ struct CacheEntry<T> {
 
 struct DrawMesh {
     mesh: Mesh,
+    tex_key: (usize, [u16; 2]),
     is_yuv: bool,
 }
 
@@ -164,19 +166,43 @@ impl SpriteBatch {
             let layers: Vec<i32> = commands.iter().map(|c| c.layer).collect();
             Some(sort_indices(&layers))
         };
-        let uv = [vec2(0., 0.), vec2(1., 0.), vec2(1., 1.), vec2(0., 1.)];
+        let boundaries: HashSet<usize> = if has_spans {
+            spans.iter().flat_map(|sp| [sp.start, sp.end]).collect()
+        } else {
+            HashSet::new()
+        };
         let count = commands.len();
         self.meshes.reserve(count);
         for k in 0..count {
             let i = order.as_ref().map_or(k, |o| o[k]);
             let sprite = &commands[i];
-            let texture = self.texture(sprite);
+            let tex_key = (sprite.key, sprite.size);
             let tint = Color::new(1., 1., 1., sprite.opacity);
+            if !sprite.is_yuv
+                && !boundaries.contains(&k)
+                && let Some(prev) = self.meshes.last_mut()
+                && !prev.is_yuv
+                && prev.tex_key == tex_key
+            {
+                let base = prev.mesh.vertices.len() as u16;
+                prev.mesh.vertices.extend(
+                    sprite
+                        .corners
+                        .iter()
+                        .zip(sprite.uvs)
+                        .map(|(&[x, y], [u, v])| Vertex::new2(vec3(x, y, 0.), vec2(u, v), tint)),
+                );
+                prev.mesh
+                    .indices
+                    .extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+                continue;
+            }
+            let texture = self.texture(sprite);
             let vertices = sprite
                 .corners
                 .iter()
-                .zip(uv)
-                .map(|(&[x, y], uv)| Vertex::new2(vec3(x, y, 0.), uv, tint))
+                .zip(sprite.uvs)
+                .map(|(&[x, y], [u, v])| Vertex::new2(vec3(x, y, 0.), vec2(u, v), tint))
                 .collect();
             self.meshes.push(DrawMesh {
                 mesh: Mesh {
@@ -184,6 +210,7 @@ impl SpriteBatch {
                     indices: vec![0, 1, 2, 0, 2, 3],
                     texture: Some(texture),
                 },
+                tex_key,
                 is_yuv: sprite.is_yuv,
             });
         }

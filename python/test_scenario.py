@@ -118,10 +118,13 @@ log = t._PythonLogger()
 log.traceback("line")
 assert log.engine_traceback() == "line\n" and not log.engine_traceback()
 
-import Core
+import Core, struct
 root = Path(Core.__file__).resolve().parents[2] / "demo"
 zone = t.Region()
-zone.load(t.ResourceId(str(root/"lens.rgn"), t.ResourceType.RESOURCE_TYPE_RGN))
+with TemporaryDirectory() as _rgn_dir:
+    _rgn_path = Path(_rgn_dir) / "lens.rgn"
+    _rgn_path.write_bytes(b"RGN0" + struct.pack("<I8f", 4, 280, 380, 344, 380, 344, 444, 280, 444))
+    zone.load(t.ResourceId(str(_rgn_path), t.ResourceType.RESOURCE_TYPE_RGN))
 assert len(zone) == 4 and zone.is_point_inside(t.vec2(312, 410))
 layer = t.LayerImage()
 layer.load_image(str(root/"assets/coral.dds"))

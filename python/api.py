@@ -1,5 +1,6 @@
 """Python conveniences built over native Tanita2 types."""
 from collections import OrderedDict as _OrderedDict
+import gc as _gc
 import math as _math
 from pathlib import Path as _Path
 import random as _random
@@ -723,8 +724,8 @@ def _alloc_tex_id():
 
 
 _ARCHIVE_IMAGE_LIMIT = 64 << 20
-_ARCHIVE_EAGER_LIMIT = 256 << 10
-_ARCHIVE_GLOBAL_BUDGET = 48 << 20
+_ARCHIVE_EAGER_LIMIT = 64 << 10
+_ARCHIVE_GLOBAL_BUDGET = 32 << 20
 
 
 class _ArchiveCache:
@@ -862,12 +863,17 @@ class Sequence:
     def load_archive(self, rid):
         dir_hash = _resolve_dir_hash(rid.path)
         kind = int(rid.kind)
-        images, seen, total = [], {}, 0
-        first_bounds = None
-        eager_limit = min(_ARCHIVE_IMAGE_LIMIT, _ARCHIVE_EAGER_LIMIT)
         for index in self.frames:
             if not isinstance(index, int) or isinstance(index, bool) or index < 0:
                 raise ValueError("expected nonnegative frame indices")
+        if _ARCHIVE_IMAGE_LIMIT >= _ARCHIVE_EAGER_LIMIT and len(self.frames) > 1:
+            _, _, bw, bh = _archive_texture_bounds(session, dir_hash, self.frames[0], kind)
+            self._images = _ArchiveFrames(self.frames, dir_hash, kind)
+            self.bounding_box = vec2(bw, bh)
+            return
+        images, seen, total = [], {}, 0
+        first_bounds = None
+        eager_limit = min(_ARCHIVE_IMAGE_LIMIT, _ARCHIVE_EAGER_LIMIT)
         for index in self.frames:
             if index in seen:
                 images.append(seen[index])
@@ -1029,6 +1035,10 @@ class Location(GameObject):
 
     def on_update(self, dt):
         self.update(dt)
+
+    def _release(self):
+        super()._release()
+        _gc.collect()
 
 
 class KeyPoint:
@@ -1682,6 +1692,7 @@ class TextRenderObject(GameObject):
     def __init__(self):
         super().__init__()
         self._sequence = None
+        self._atlas = None
         self._glyphs = {}
         self._widths = [0] * 256
         self._codes = b""
@@ -1697,7 +1708,7 @@ class TextRenderObject(GameObject):
         if len(widths) > 256:
             raise ValueError("expected at most 256 glyph metrics")
         self._widths = widths + [0] * (256 - len(widths))
-        glyphs = {}
+        raw_glyphs = {}
         first_bounds = (0, 0)
         if _is_archive_id(directory_path):
             dir_hash = _resolve_dir_hash(directory_path.path)
@@ -1707,7 +1718,7 @@ class TextRenderObject(GameObject):
                     w, h, bw, bh, rgba = _archive_texture(session, dir_hash, i, kind)
                 except OSError:
                     continue
-                glyphs[i] = (w, h, rgba, _alloc_tex_id())
+                raw_glyphs[i] = (w, h, rgba)
                 if not first_bounds[0]:
                     first_bounds = (bw, bh)
         else:
@@ -1719,11 +1730,43 @@ class TextRenderObject(GameObject):
                 if not p.is_file():
                     continue
                 w, h, bw, bh, rgba = _texture(str(p))
-                glyphs[i] = (w, h, rgba, _alloc_tex_id())
+                raw_glyphs[i] = (w, h, rgba)
                 if not first_bounds[0]:
                     first_bounds = (bw, bh)
-        if not glyphs:
+        if not raw_glyphs:
             raise ValueError("no font glyphs loaded")
+        # Shelf-pack all glyphs into one RGBA atlas so text draws batch into 1 mesh.
+        max_w = max(w for w, _, _ in raw_glyphs.values())
+        atlas_w = max(1, min(1024, max(max_w, 256)))
+        placements = {}
+        x = y = shelf_h = used_w = 0
+        for i in sorted(raw_glyphs, key=lambda k: (-raw_glyphs[k][1], k)):
+            w, h, _ = raw_glyphs[i]
+            if x > 0 and x + w > atlas_w:
+                x = 0
+                y += shelf_h
+                shelf_h = 0
+            placements[i] = (x, y)
+            x += w
+            if x > used_w:
+                used_w = x
+            if h > shelf_h:
+                shelf_h = h
+        atlas_w = max(1, used_w)
+        atlas_h = max(1, y + shelf_h)
+        buf = bytearray(atlas_w * atlas_h * 4)
+        glyphs = {}
+        inv_w, inv_h = 1.0 / atlas_w, 1.0 / atlas_h
+        for i, (w, h, rgba) in raw_glyphs.items():
+            px0, py0 = placements[i]
+            row_bytes = w * 4
+            dst_stride = atlas_w * 4
+            for row in range(h):
+                src_off = row * row_bytes
+                dst_off = (py0 + row) * dst_stride + px0 * 4
+                buf[dst_off:dst_off + row_bytes] = rgba[src_off:src_off + row_bytes]
+            glyphs[i] = (w, h, px0 * inv_w, py0 * inv_h, (px0 + w) * inv_w, (py0 + h) * inv_h)
+        self._atlas = (atlas_w, atlas_h, bytes(buf), _alloc_tex_id())
         self._glyphs = glyphs
         seq = Sequence(directory_path, tuple(sorted(glyphs)))
         seq.bounding_box = vec2(*first_bounds)
@@ -1772,6 +1815,7 @@ class TextRenderObject(GameObject):
         seq._quad = self._world_points_xy(((px, py), (px + bw, py), (px + bw, py + bh), (px, py + bh)))
         hflip, vflip = sd["horizontal_flip"], sd["vertical_flip"]
         opacity, layer = sd["opacity"], sd["layer"]
+        aw, ah, atlas_rgba, atlas_id = self._atlas
         glyphs = self._glyphs
         viewport = _text_viewport
         draw = session._draw
@@ -1780,7 +1824,7 @@ class TextRenderObject(GameObject):
         for c in codes:
             glyph = glyphs.get(c)
             if glyph is not None:
-                w, h, rgba, tex_id = glyph
+                w, h, u0, v0, u1, v1 = glyph
                 qinfo = quads.get((w, h))
                 if qinfo is None:
                     left, right = (px + w, px) if hflip else (px, px + w)
@@ -1795,11 +1839,15 @@ class TextRenderObject(GameObject):
                     x1 + offset > 0 and x0 + offset < viewport[0] and
                     y1 > 0 and y0 < viewport[1]
                 ):
-                    draw(rgba, (w, h), [(qx + offset, qy) for qx, qy in quad], opacity, layer, False, tex_id)
+                    draw(
+                        atlas_rgba, (aw, ah), [(qx + offset, qy) for qx, qy in quad],
+                        opacity, layer, False, atlas_id, ((u0, v0), (u1, v0), (u1, v1), (u0, v1)),
+                    )
             offset += widths[c] + align
 
     def _release(self):
         self._sequence = None
+        self._atlas = None
         self._glyphs.clear()
         super()._release()
 

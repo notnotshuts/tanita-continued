@@ -96,3 +96,19 @@ Linux x86_64, AMD EPYC 7713, CPython 3.12, один и тот же release-мо�
 | Xvfb `tanita-play --bench` | `step 7,01 / p95 16,49 / total 9,53` | **`step 6,55 / p95 9,94 / total 8,53`** | **152,8 est. CPU FPS** |
 
 Ограничение `SpriteBatch`: `max_entries=512`, `max_bytes=48 МиБ` (с автоматическим освобождением старых GPU-текстур через `Drop` у `TextureSlotGuarded` в macroquad).
+
+## 2026-12-27 · Финальный проход (zero-decode границы, атлас шрифтов, батчинг квадов, VM05)
+
+Изменения: `resources::texture_bounds` читает размеры/bounds DDS и PNG без декодирования пикселей (`_ARCHIVE_EAGER_LIMIT=64 КиБ`, `_ARCHIVE_GLOBAL_BUDGET=32 МиБ`, `_gc.collect()` в `Location._release`); `TextRenderObject` упаковывает глифы в один RGBA-атлас с UV-координатами; `SpriteBatch` склеивает соседние квады одной текстуры в один `Mesh` (вне границ `EffectSpan`); VM05 поддерживает замыкания `LOAD_DEREF` (`op=136`) и инлайнит `BINARY_SUBSCR`/`ADD`/`SUBTRACT`/`MULTIPLY` и `is`/`is not`/`in`/`not in`/`==`/`!=`.
+
+| Метрика | База (T29) | Промежуточно (VM04) | Финал (VM05 + atlas) |
+|---|---:|---:|---:|
+| RSS `Launcher` | 305,4 МиБ | 189,1 МиБ | **167,4 МиБ** (−45%) |
+| RSS `Location04` | 722,5 МиБ | 274,3 МиБ | **248,5 МиБ** (−66%) |
+| Пик RSS `Location04` | 722,3 МиБ | 567,4 МиБ | **248,2 МиБ** (−66%, без пика загрузки) |
+| RGBA в `Location04` | 521,2 МиБ | 21,8 + 48,0 МиБ LRU | **15,1 + 31,4 МиБ LRU** (11,2× меньше) |
+| `Launcher` (60 к.) | 4,91 мс | — | **5,41 мс** (`p95 7,51`, 184,8 FPS) |
+| `Location00` (60 к.) | 6,72 мс | — | **5,77 мс** (`p95 8,73`, 173,3 FPS) |
+| `Location04` (60 к.) | 6,91 мс | 6,92 мс | **6,99 мс** (`p95 10,13`, 143,1 FPS) |
+| `Interface_authors` (60 к.) | 14,74 мс | 9,15 мс | **10,25 мс** (`p95 13,64`, 97,6 FPS) |
+| Xvfb `tanita-play --bench` | `7,01 / p95 16,49 / total 9,53` | `6,55 / p95 9,94 / total 8,53` | **`7,05 / p95 11,34 / total 8,95`** (141,8 FPS) |

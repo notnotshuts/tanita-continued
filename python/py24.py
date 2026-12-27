@@ -861,7 +861,7 @@ def _compile_hot(code):
     Uses a linear layout when forward-only and a block dispatcher for loops.
     """
     bc = code.co_code
-    if not 0 < len(bc) <= 4096 or code.co_cellvars or code.co_freevars:
+    if not 0 < len(bc) <= 4096 or code.co_cellvars:
         return None
     if any(k in code.co_names for k in ("eval", "locals", "globals")):
         return None
@@ -890,6 +890,8 @@ def _compile_hot(code):
             line = f"v{arg} = pop()"
         elif op == 126:
             line = f"v{arg} = _UNSET"
+        elif op == 136:
+            line = f"push(freevars[{arg}].value)"
         elif op == 100:
             line = f"push(consts[{arg}])"
         elif op == 105:
@@ -959,11 +961,32 @@ def _compile_hot(code):
             line = f"st2 = {p_stop}; st1 = {p_start}; s[-1] = _sl(s[-1], st1, st2); del st1, st2"
         elif op in _UNARY:
             line = f"s[-1] = _UNARY[{op}](s[-1])"
+        elif op == 25:
+            line = "b = pop(); s[-1] = s[-1][b]; del b"
+        elif op == 23:
+            line = "b = pop(); s[-1] = s[-1] + b; del b"
+        elif op == 24:
+            line = "b = pop(); s[-1] = s[-1] - b; del b"
+        elif op == 20:
+            line = "b = pop(); s[-1] = s[-1] * b; del b"
         elif op in _BINARY or op in _INPLACE:
             table = "_BINARY" if op in _BINARY else "_INPLACE"
             line = f"b = pop(); s[-1] = {table}[{op}](s[-1], b); del b"
         elif op == 106:
-            line = f"b = pop(); s[-1] = _cmp({arg}, s[-1], b); del b"
+            if arg == 8:
+                line = "b = pop(); s[-1] = s[-1] is b; del b"
+            elif arg == 9:
+                line = "b = pop(); s[-1] = s[-1] is not b; del b"
+            elif arg == 6:
+                line = "b = pop(); s[-1] = s[-1] in b; del b"
+            elif arg == 7:
+                line = "b = pop(); s[-1] = s[-1] not in b; del b"
+            elif arg == 2:
+                line = "b = pop(); s[-1] = s[-1] == b; del b"
+            elif arg == 3:
+                line = "b = pop(); s[-1] = s[-1] != b; del b"
+            else:
+                line = f"b = pop(); s[-1] = _cmp({arg}, s[-1], b); del b"
         elif op == 68:
             line = "s[-1] = iter(s[-1])"
         elif op == 120:
@@ -1005,7 +1028,7 @@ def _compile_hot(code):
     params = [f"v{i}" for i in range(n_pos)]
     extra_locals = [f"v{i}" for i in range(n_pos, n_locals)]
     helper_sig = (
-        "ns, consts, names, names_local, "
+        "ns, consts, names, names_local, freevars, "
         "_lg=_load_global, _la=_load_attr, _ga=getattr, _sa=setattr, _rv=_raise_varargs, "
         "_cmp=_py2_compare, _UNARY=_UNARY, _BINARY=_BINARY, _INPLACE=_INPLACE, "
         "_UNSET=_UNSET, _unpack=_unpack, _sl=_py2_slice, _ub=_unbound"
@@ -1081,7 +1104,6 @@ class Py24Function:
         self._min_pos = self._n_pos - len(defaults)
         self._simple = not (
             code.co_cellvars
-            or code.co_freevars
             or (code.co_flags & (_CO_GENERATOR | _CO_VARARGS | _CO_VARKEYWORDS))
         )
         self.__code__ = code
@@ -1110,10 +1132,10 @@ class Py24Function:
                 if not self._warmup and not self._needs_frame:
                     self._compiled = _compile_hot(code)
             if self._compiled is not None:
-                return self._compiled(*args, self.__globals__, code.co_consts, code.co_names, code.co_varnames)
+                return self._compiled(*args, self.__globals__, code.co_consts, code.co_names, code.co_varnames, self.__closure__)
             varnames = code.co_varnames
             fast = list(args) + [_UNSET] * (len(varnames) - n_pos)
-            return _exec_code(code, self.__globals__, {}, fast, [], needs_frame=self._needs_frame)
+            return _exec_code(code, self.__globals__, {}, fast, self.__closure__, needs_frame=self._needs_frame)
         varnames = code.co_varnames
         fast = [_UNSET] * len(varnames)
         defaults = self.__defaults__

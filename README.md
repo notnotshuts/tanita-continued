@@ -1,69 +1,42 @@
 <h1 align="center">Tanita Continued</h1>
-<p align="center"><b>Движок квестов Tanita2 на Rust с поддержкой оригинальных сценариев Python 2.4</b></p>
+<p align="center"><b>Движок Tanita2 на Rust для «Смешарики. Параллельные миры» (Python 2.4 VM, OpenGL, SDL2)</b></p>
 
-[![Альфа · 184 из 184 имён API · 16 821 проверенная запись · MIT](docs/status.svg)](docs/COMPATIBILITY.md)
+[![Linux x86-64 · 184/184 API · 16 821 ресурс · MIT](docs/status.svg)](docs/COMPATIBILITY.md)
 
-<p align="center"><a href="README.en.md">English</a> · <a href="#запуск">Запуск</a> · <a href="docs/COMPATIBILITY.md">Совместимость</a> · <a href="docs/PERFORMANCE.md">Замеры</a> · <a href="docs/ROADMAP.md">План разработки</a></p>
+<p align="center"><a href="README.en.md">English</a> · <a href="#запуск">Запуск</a> · <a href="#производительность">Замеры</a> · <a href="docs/COMPATIBILITY.md">Совместимость</a> · <a href="docs/ROADMAP.md">План</a></p>
 
-## Смешарики. Параллельные миры
-
-Уже можно начать новую игру, пройти первый диалог, решить головоломку с табуретом, установить деталь механизма и продолжить с сохранённой позиции. Плеер читает сценарии прямо из оригинальных архивов игры.
-
-| Первые шаги Кроша и Ёжика | Двор у мастерской |
+| Мастерская | Двор |
 |:---:|:---:|
-| [![Крош и Ёжик в мастерской](docs/screenshots/parallel-workshop.png)](docs/screenshots/parallel-workshop.png) | [![Локация с открытой дверью и Крошем](docs/screenshots/parallel-yard.png)](docs/screenshots/parallel-yard.png) |
-| **Главное меню** | **Механизм после загрузки сохранения** |
-| [![Главное меню игры](docs/screenshots/parallel-menu.png)](docs/screenshots/parallel-menu.png) | [![Крош у механизма после загрузки](docs/screenshots/parallel-machine.png)](docs/screenshots/parallel-machine.png) |
+| [![Крош и Ёжик в мастерской](docs/screenshots/parallel-workshop.png)](docs/screenshots/parallel-workshop.png) | [![Крош во дворе](docs/screenshots/parallel-yard.png)](docs/screenshots/parallel-yard.png) |
+| **Главное меню** | **Механизм после загрузки** |
+| [![Главное меню игры](docs/screenshots/parallel-menu.png)](docs/screenshots/parallel-menu.png) | [![Крош у механизма](docs/screenshots/parallel-machine.png)](docs/screenshots/parallel-machine.png) |
 
-*Кадры из tanita-play на Linux, 1024 × 768. Нажмите на кадр, чтобы открыть оригинал. Для запуска нужна своя копия игры.*
+*Снимки из `tanita-play` на Linux, 1024×768. Игровые архивы в репозиторий не входят — нужна своя копия игры.*
 
-## Что уже работает
+## Что готово
 
-| Компонент | Проверено | Что осталось |
-|---|---|---|
-| Игровой процесс | Проверены **21 из 21** локации (+ `Location01_1`) и все **7 из 7** интерфейсов (`Launcher`, `Interface_main`, `Interface_bonuses`, `Interface_authors`, `Interface_note`, `Interface_sculp`, `Interface_postro`), включая акты 1–3, шар, самолёт Пина, квест с `Louder`, финал `Location02` с приземлившимся Пином и сохранения | Длинный ручной прогон всей игры от начала до конца без переключений сохранений |
-| Ресурсы | **30 архивов**, 14 746 текстур DDS, 1 476 звуков WAV и 599 регионов. При декодировании выборки ошибок нет | Другие варианты DDS и кодировки путей |
-| Сценарии | Интерпретатор Python 2.4 на базе Python 3 с компиляцией горячих функций (включая циклы) и стеком преобразований `_UPDATE_STACK`. Доступны **184 из 184** имён API | Сверка редких сигнатур с оригиналом |
-| Графика и звук | Слои, анимации, прокрутка камеры, GLSL-эффекты (`.frag`/`.glsl`), GPU YUV420p видеошейдер (`yuv.frag`), неблокирующие потоки аудио/видео | Устаревшие `.fx`-эффекты, проверка физического звука |
-| Платформы | Linux x86-64, кросс-сборка для Windows x64 | Нативные прогоны игры на Windows и macOS |
-
-[Автотест прохождения](tools/check_gameplay.py) проверяет маршрут **00 → 02 → 01 → 02 → 01 → 03 → 02 → 00 → 02 → 01 → 03 → 04** (установка всех трёх трубок, вентилятор, `Sweet`, пробуждение Ёжика, записка Пина и ремонт мостика через `Zoom` и удочку) с перезапусками в обоих режимах диалога (`wait` и `click`).
-
-## Beacon
-
-В тумане потерялся паром. Найдите линзу на причале и верните её на маяк. Этот короткий квест входит в репозиторий и запускается без файлов «Смешариков».
-
-| Найти линзу | Зажечь маяк |
-|:---:|:---:|
-| [![Линза на причале](docs/screenshots/beacon-pier.png)](docs/screenshots/beacon-pier.png) | [![Луч маяка над бухтой](docs/beacon.png)](docs/beacon.png) |
+| Компонент | Статус |
+|---|---|
+| Ресурсы | **30 паков**, `Resource.toc` (16 821 запись, 0 ошибок), 14 746 DDS (`DXT3`), 1 476 WAV, 599 `RGN0`, чтение границ без декодирования |
+| Python 2.4 VM | Clean-room VM с компиляцией горячих функций (циклы, замыкания, `RAISE_VARARGS`, inline ops), **184/184** имён API, `_UPDATE_STACK` |
+| Навигация и физика | `Path` с ускорением/реверсом, `PathFindRegion` с точными пересечениями, обходом коридоров `< 4 px`, 3-проходным `_project_goal` и выходом из `BlockRegion` |
+| Графика и шейдеры | `SpriteBatch` с O(1) LRU (48 MiB), склейкой соседних квадов, атласом шрифтов `TextRenderObject`, GLSL-эффектами (`.frag`/`.glsl`) и GPU YUV420p видео (`yuv.frag`) |
+| Аудио и видео | Неблокирующие `StreamVoice` (кольцевой буфер 48 000 кадров) и `StreamVideo` (prefetch 2 кадра), поддержка `xOggS` / Theora / Vorbis |
+| Игра | **21/21** локация (+ `Location01_1`), **7/7** интерфейсов (`Launcher`, `Interface_main`, `bonuses`, `authors`, `note`, `sculp`, `postro`), акты 1–3, сохранения, ролики |
+| Редактор | [Tanita Studio](docs/STUDIO.md) (JSON-сцены, инспектор, пути, регионы, просмотр) |
 
 ## Запуск
 
-Нужны стабильный Rust с Cargo, Python 3.12 с заголовками, FFmpeg и OpenGL. Для Ubuntu 24.04 установите зависимости и запустите Beacon из корня проекта.
+Нужны Rust, Python 3.12 с заголовками, FFmpeg, SDL2 и OpenGL.
 
 ```sh
-sudo apt-get update
 sudo apt-get install build-essential pkg-config python3-dev ffmpeg libsdl2-dev libgl1 libx11-6 libxi6
-cargo run --locked --release -p beacon --features audio
-```
-
-В Beacon нажмите на линзу, затем на маяк. **R** начинает заново, **Esc** закрывает окно. Для запуска без звука уберите `--features audio`.
-
-### Запуск своей копии игры
-
-Укажите каталог, в котором находятся `Data/`, `Music/`, `Video/` и `config.info`.
-
-```sh
 cargo run --locked --release -p player --features audio -- "/path/to/game"
 ```
 
-Сделайте резервную копию сохранений. Запускайте только доверенные сценарии, они получают права текущего пользователя. [Подробная инструкция](docs/RUN.md)
+В каталоге игры должны быть `Data/`, `Music/`, `Video/` и `config.info`. Сделайте резервную копию сохранений. Подробнее: [docs/RUN.md](docs/RUN.md).
 
-## Tanita Studio
-
-В редакторе можно расставить объекты, задать путь и границы региона, а затем посмотреть движение в сцене. Studio сохраняет сцены в JSON. Импорт проектов старого редактора пока не поддерживается.
-
-[![Редактор Tanita Studio с открытой сценой Orbit](docs/screenshots/studio.png)](docs/STUDIO.md)
+Редактор сцен:
 
 ```sh
 cargo run --locked -p studio -- demo/orbit.json
@@ -71,21 +44,21 @@ cargo run --locked -p studio -- demo/orbit.json
 
 ## Производительность
 
-Время одного кадра без вывода на экран, медиана трёх серий по 120 кадров на Linux. Замер включает сценарии, подготовку спрайтов и микширование звука.
+Замеры на Linux x86-64 (CPU + микширование аудио, без вывода на экран; оригинальный Win32-движок не измерялся).
 
-| Сцена | До оптимизации (VM01) | После (VM03 / T29) | Ускорение |
-|---|---:|---:|---:|
-| Меню (`Launcher`) | 14,99 мс | 4,95 мс | **3,03×** |
-| Первая локация (`Location00`) | 11,87 мс | 4,55 мс | **2,61×** |
+| Метрика | Было | Стало |
+|---|---:|---:|
+| RSS `Launcher` | 305,4 МиБ | **167,4 МиБ** (−45%) |
+| RSS `Location04` | 722,5 МиБ | **248,5 МиБ** (−66%) |
+| `Launcher` (p50) | 14,99 мс | **5,41 мс** (184,8 FPS) |
+| `Location00` (p50) | 11,87 мс | **5,77 мс** (173,3 FPS) |
+| `Interface_authors` (p50) | 14,74 мс | **10,25 мс** (97,6 FPS) |
+| Xvfb `tanita-play --bench` | `7,01 мс` (`p95 16,49`) | **`7,05 мс` (`p95 11,34`, 141,8 FPS)** |
 
-На одиночных прогонах все **22 локации** (`Location00–20`, `Location01_1`) работают на **100,1–214,6 CPU FPS** (`4,66–9,99 мс p50`, `p95 ≤ 13,04 мс`). [Методика, таблица по всем локациям и p95](docs/PERFORMANCE.md) сравнивают версии Tanita Continued. FPS оригинального движка Win32 здесь не измерялся.
+На всех **22 локациях** (`Location00–20`, `Location01_1`) движок стабильно держит **100–215 CPU FPS**. Подробности: [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
 
-## Разработка и авторство
+## Документация и лицензия
 
-[SDK](docs/SDK.md) · [Архитектура](docs/ARCHITECTURE.md) · [Известные ограничения](docs/ISSUES.md) · [Как помочь](CONTRIBUTING.md) · [Безопасность](SECURITY.md)
+[Архитектура](docs/ARCHITECTURE.md) · [Совместимость](docs/COMPATIBILITY.md) · [Ограничения](docs/ISSUES.md) · [План](docs/ROADMAP.md) · [Лицензии](docs/LICENSES.md) · [Безопасность](SECURITY.md)
 
-Независимая реализация по опубликованным интерфейсам [движка Tanita2](https://github.com/jirnov/tanita2_engine) и [редактора](https://github.com/jirnov/tanita2_editor_python) Евгения Жирнова. В исходниках T2 указана Trickster Games, 2007.
-
-[MIT](LICENSE) · [Лицензия оригинала](docs/LICENSE.upstream) · [Сторонние компоненты](docs/LICENSES.md)
-
-Кадры из «Смешарики. Параллельные миры» иллюстрируют совместимость. Права на игру и персонажей принадлежат их правообладателям. Лицензия кода на них не распространяется. Игровые архивы в проект не входят.
+Независимая реализация по открытым интерфейсам [tanita2_engine](https://github.com/jirnov/tanita2_engine) и [tanita2_editor_python](https://github.com/jirnov/tanita2_editor_python). Код под [MIT](LICENSE) ([уведомление оригинала](docs/LICENSE.upstream)). Права на игру и персонажей принадлежат правообладателям.
