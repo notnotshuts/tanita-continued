@@ -133,7 +133,7 @@ assert layer.sequence is None
 t.session.begin_frame()
 parent = t.GameObject()
 parent.position = t.vec2(100, 80)
-parent.rotation = 1.57079632679
+parent.rotation = 90.0
 parent.scale = t.vec2(2, 3)
 parent.objects["sprite"] = layer
 layer.direct_load_image(root/"assets/coral.dds")
@@ -198,7 +198,7 @@ vp.reversed = True
 vp.attach(actor_v)
 vp.update(2/3)
 assert abs(actor_v.position.x - 10) < 1e-4
-assert abs(abs(actor_v.rotation - rot_fwd) - math.pi) < 1e-4
+assert abs(abs(actor_v.rotation - rot_fwd) - 180.0) < 1e-3
 vp.update(2/3)
 assert abs(actor_v.position.x - 0) < 1e-4 and vp.key_points["start"].reached and not vp.is_playing
 
@@ -341,7 +341,11 @@ eff.set_effect_int("mode", 2)
 eff.set_effect_vec2("dir", t.vec2(1, 0))
 eff.set_effect_vector("tint", (1, 0, 0, 1))
 eff.set_effect_matrix("m", (1, 0, 0, 1))
+eff.set_effect_sequence("mask", "mask_size", 1, layer.sequence)
 assert eff.enable_effect and eff._effect_technique == "Soft" and eff._effect_params["mode"] == 2
+assert eff._effect_params["mask"] == ("mask_size", 1, layer.sequence)
+eff.set_effect_sequence("mask", layer.sequence)
+assert eff._effect_params["mask"] is layer.sequence
 eff.begin_update()
 eff.end_update()
 
@@ -758,8 +762,26 @@ _root, _leaf = t.GameObject(), t.Region()
 _root.objects["leaf"] = _leaf
 _leaf.extend([t.vec2(1, 3), t.vec2(-5, 6), t.vec2(17, 0)])
 _leaf.scale = t.vec2(-0.25, 3)
-_leaf.rotation = 0.73
-for _angle in (0, 0.4, -0.2):
+_leaf.rotation = 42.0
+for _angle in (0, 23.0, -11.5):
     _root.position.x += 11
     _root.rotation = _angle
     assert _leaf._world_points(_leaf) == [_leaf._world(p) for p in _leaf]
+
+# Upstream degrees normalization for absolute_rotation and ZRegion quad refresh.
+_rot_a = t.GameObject()
+_rot_b = t.GameObject()
+_rot_a.objects["b"] = _rot_b
+_rot_a.rotation = 30.0
+_rot_b.rotation = -45.0
+assert abs(_rot_b.absolute_rotation - 345.0) < 1e-3
+_zanim = t.AnimatedObject()
+_zseq = t.Sequence("z", 1)
+_zseq.bounding_box = t.vec2(10, 20)
+_zanim.sequences["s"] = _zseq
+_zanim.states["s"] = t.State("s")
+_zanim.state = "s"
+_zanim.position = t.vec2(100, 50)
+_zanim.is_inside_zregion = True
+_zanim.update(0)
+assert _zseq.is_inside(t.vec2(105, 60)) and not _zanim.is_inside_zregion

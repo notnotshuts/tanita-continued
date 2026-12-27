@@ -298,8 +298,13 @@ class GameObject:
     def set_effect_vec2(self, name, value):
         self._effect_params[str(name)] = vec2(value)
 
-    def set_effect_sequence(self, name, seq):
-        self._effect_params[str(name)] = seq
+    def set_effect_sequence(self, name, seq, index=None, sequence=None):
+        if sequence is not None:
+            self._effect_params[str(name)] = (str(seq), int(index), sequence)
+        elif index is not None:
+            raise TypeError("set_effect_sequence expects (name, seq) or (param_name, size_param_name, index, seq)")
+        else:
+            self._effect_params[str(name)] = seq
 
     def begin_update(self):
         pass
@@ -314,14 +319,18 @@ class GameObject:
 
     @property
     def absolute_rotation(self):
-        return self.rotation + (self.parent.absolute_rotation if self.parent is not None else 0)
+        a = self._world(vec2(0, 0))
+        b = self._world(vec2(1, 0))
+        result = _math.degrees(_math.atan2(b.y - a.y, b.x - a.x))
+        return result + 360.0 if result < 0 else result
 
     def _world(self, p):
         rotation, scale = self.rotation, self.scale
         if rotation == 0 and scale.x == scale.y == 1:
             q = self.position + p
         else:
-            c, s = _math.cos(rotation), _math.sin(rotation)
+            rad = _math.radians(rotation)
+            c, s = _math.cos(rad), _math.sin(rad)
             x, y = p.x * scale.x, p.y * scale.y
             q = self.position + vec2(c*x-s*y, s*x+c*y)
         parent = self.parent
@@ -339,7 +348,8 @@ class GameObject:
             if angle == 0 and sx == sy == 1:
                 points = [pos + p for p in points]
             else:
-                c, s = _math.cos(angle), _math.sin(angle)
+                rad = _math.radians(angle)
+                c, s = _math.cos(rad), _math.sin(rad)
                 points = [pos + vec2(c*x-s*y, s*x+c*y)
                           for x, y in ((p.x*sx, p.y*sy) for p in points)]
             node = node.parent
@@ -566,6 +576,10 @@ class AnimatedObject(GameObject):
         self.begin_update()
         if self.is_inside_zregion:
             self.is_inside_zregion = False
+            if self._state is not None:
+                seq_name = self.states[self._state].sequence
+                if seq_name:
+                    self.sequences[seq_name]._update_quad(self)
             self.update_children(dt)
             self.end_update()
             return
@@ -708,23 +722,25 @@ class Sequence:
         if first_bounds is not None:
             self.bounding_box = vec2(*first_bounds)
 
+    def _corners(self, width, height, owner, position=None):
+        base = self.position if position is None else position
+        left, right = (width, 0) if self.horizontal_flip else (0, width)
+        top, bottom = (height, 0) if self.vertical_flip else (0, height)
+        points = [base + vec2(x, y) for x, y in
+                  ((left, top), (right, top), (right, bottom), (left, bottom))]
+        if owner is not None:
+            points = owner._world_points(points)
+        return [(p.x, p.y) for p in points]
+
+    def _update_quad(self, owner, position=None):
+        self._quad = self._corners(self.bounding_box.x, self.bounding_box.y, owner, position)
+
     def _submit(self, image, owner, position=None):
         w, h, rgba = image
-        base = self.position if position is None else position
-
-        def corners(width, height):
-            left, right = (width, 0) if self.horizontal_flip else (0, width)
-            top, bottom = (height, 0) if self.vertical_flip else (0, height)
-            points = [base + vec2(x, y) for x, y in
-                      ((left, top), (right, top), (right, bottom), (left, bottom))]
-            if owner is not None:
-                points = owner._world_points(points)
-            return [(p.x, p.y) for p in points]
-
         # DDS padding belongs to the texture quad, not to the hit box.
-        self._quad = corners(self.bounding_box.x, self.bounding_box.y)
+        self._quad = self._corners(self.bounding_box.x, self.bounding_box.y, owner, position)
         if self.visible and self.opacity > 0:
-            quad = self._quad if (w, h) == (self.bounding_box.x, self.bounding_box.y) else corners(w, h)
+            quad = self._quad if (w, h) == (self.bounding_box.x, self.bounding_box.y) else self._corners(w, h, owner, position)
             session._draw(rgba, (w, h), quad, self.opacity, self.layer)
 
     def is_inside(self, point):
@@ -1100,7 +1116,7 @@ class Path(PointContainer):
             else:
                 self._place_abs(obj, new_pos)
         if self.affect_rotation and last_delta is not None:
-            angle = _math.atan2(last_delta.y, last_delta.x)
+            angle = _math.degrees(_math.atan2(last_delta.y, last_delta.x))
             if self._angle is None:
                 self._angle = obj.rotation - angle
             obj.rotation = angle + (self._angle if self.relative_rotation else 0)
@@ -1314,7 +1330,8 @@ class PathFindRegion(Region):
             node = node.parent
         for node in reversed(chain):
             q = p - node.position
-            c, s = _math.cos(node.rotation), _math.sin(node.rotation)
+            rad = _math.radians(node.rotation)
+            c, s = _math.cos(rad), _math.sin(rad)
             p = vec2((c*q.x + s*q.y) / node.scale.x, (c*q.y - s*q.x) / node.scale.y)
         return p + self.position
 

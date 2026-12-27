@@ -125,6 +125,84 @@ def play(root, stage, mode):
         wait_ready()
         save("Location03")
 
+    def rcenter(obj, name):
+        region = obj.objects[name]
+        pts = region._world_points(region)
+        return (round(sum(p.x for p in pts) / len(pts)), round(sum(p.y for p in pts) / len(pts)))
+
+    def select_item(item_name):
+        tray = world.environment.tray.tray
+        if tray.objBoard.objects["Positions"].objects["Item1"].absolute_position.x < 0:
+            click(60, 700)
+            frames(20)
+        items = [name for name, _ in tray.objBoard.items]
+        idx = items.index(item_name)
+        pos = tray.objBoard.objects["Positions"].objects[f"Item{idx+1}"].absolute_position
+        click(round(pos.x), round(pos.y))
+        frames(5)
+
+    def finish_machine():
+        click(round(world.location.position.x + 885), 330)
+        frames(95)
+        check_location("Location02")
+        wait_ready()
+        main = world.location.objects["Main"].objects
+        tubes = main["Tubes"].objects
+        select_item("tube2")
+        click(*rcenter(tubes["Tube2"], "Click"))
+        frames(75)
+        wait_ready()
+        click(*rcenter(main["Item_tube1"], "Take"))
+        frames(75)
+        wait_ready()
+        select_item("tube1")
+        click(*rcenter(tubes["Tube1"], "Click"))
+        frames(75)
+        wait_ready()
+        click(*rcenter(main["Button"], "Click"))
+        frames(120)
+        wait_ready()
+        click(*rcenter(main["Sweet"], "Click"))
+        frames(75)
+        wait_ready()
+        game = world.environment.triggers.game
+        if not (game.tray.tube1.is_applied and game.tray.tube2.is_applied and game.tray.tube3.is_applied and game.tray.sweet.is_taken):
+            raise RuntimeError("ventilation puzzle or sweet pickup failed")
+        print(f"{mode}/{stage}: tubes 1-3 applied, sweet taken", flush=True)
+        save("Location02")
+
+    def wake_ezhik():
+        game = world.environment.triggers.game
+        if not (game.tray.tube1.is_applied and game.tray.tube2.is_applied and game.tray.tube3.is_applied and game.tray.sweet.is_taken):
+            raise RuntimeError("machine/sweet state lost after restart")
+        click(*rcenter(world.location.objects["Junctions"].objects["Pass_location00"], "Click"))
+        frames(100)
+        check_location("Location00")
+        wait_ready()
+        ez = world.location.objects["Characters"].objects["Characters"].objects["Ezhik"]
+        select_item("sweet")
+        click(*rcenter(ez, "Click"))
+        frames(50)
+        objs = world.environment.dialog.objFrame.objects["Buttons"]._Buttons__objects
+        fant = next(o for o in objs if type(o).__name__ == "Fant")
+        click(*rcenter(fant, "Click"))
+        frames(30)
+        wait_ready()
+        if not game.tray.sweet.is_applied or ez.isStunned():
+            raise RuntimeError("Ezhik did not wake up after Fant")
+        click(*rcenter(world.location.objects["Junctions"].objects["Pass_location02"], "Click"))
+        frames(100)
+        check_location("Location02")
+        wait_ready()
+        if "Ezhik" not in world.location.objects["Characters"].objects["Characters"].objects:
+            raise RuntimeError("Ezhik did not follow to Location02")
+        click(*rcenter(world.location.objects["Main"].objects["Note"], "Click"))
+        frames(120)
+        wait_ready()
+        if not game.location02.zoom.is_applied:
+            raise RuntimeError("Pin note zoom did not activate")
+        print(f"{mode}/{stage}: Ezhik awake and Pin note read", flush=True)
+
     def return_from_river():
         check_tube2(True)
         for x, y in ((951, 546), (960, 550), (980, 540)):
@@ -133,6 +211,7 @@ def play(root, stage, mode):
             wait_ready()
         check_location("Location01")
         check_tube2(True)
+        finish_machine()
 
     def save(location="Location02"):
         saved = position()
@@ -177,6 +256,8 @@ def play(root, stage, mode):
                 raise RuntimeError(f"loaded position {position()} differs from {checkpoint.read_text()}")
             if stage == "river":
                 return return_from_river()
+            if stage == "wake":
+                return wake_ezhik()
             if stage == "verify":
                 check_tube(True)
             click(650, 370)
@@ -214,13 +295,13 @@ def main():
     for mode in modes:
         with tempfile.TemporaryDirectory() as profile:
             env = dict(os.environ, HOME=profile, APPDATA=profile, USERPROFILE=profile)
-            for stage in ("start", "resume", "verify", "river"):
+            for stage in ("start", "resume", "verify", "river", "wake"):
                 subprocess.run([sys.executable, str(Path(__file__).resolve()), str(root), stage, mode],
                                cwd=profile, env=env, check=True)
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 4 and sys.argv[2] in ("start", "resume", "verify", "river") and sys.argv[3] in ("wait", "click"):
+    if len(sys.argv) == 4 and sys.argv[2] in ("start", "resume", "verify", "river", "wake") and sys.argv[3] in ("wait", "click"):
         play(sys.argv[1], sys.argv[2], sys.argv[3])
     else:
         main()

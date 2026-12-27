@@ -42,4 +42,4 @@ VM01, API01 и VM02 — ускорены частые вызовы Python 2.4 и
 
 T24 — проверено в VM. Подбор Tube2 в Location03, сохранение и восстановление координат и инвентаря, возврат в Location01. Выходы в Location04 и Location20 на текущем этапе сюжета закрыты.
 
-T25 — предложение. Проверить доставку Tube2 в Location02, установку и сохранение состояния механизма.
+T25 — готово. Исправлены углы поворота в градусах (`GameObject._world`, `_world_points`, `absolute_rotation` в `[0, 360)`, `Path.update`, `PathFindRegion._route_point`), обновление `_quad` при `is_inside_zregion` и 4-аргументная форма `GameObject.set_effect_sequence`. Проверены установка `Tube2` и `Tube1` в `Location02`, кнопка вентилятора и подбор `Sweet`, сохранение и перезапуск, диалог `Fant` и пробуждение Ёжика в `Location00`, возврат в `Location02` с Ёжиком и чтение записки Пина (`location02.zoom.is_applied`).
