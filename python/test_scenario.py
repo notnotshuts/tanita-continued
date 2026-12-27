@@ -858,3 +858,30 @@ _dyn_orphan.update(0.016)
 assert round(_dyn_seen["pos"].x) == 20 and round(_dyn_seen["pos"].y) == 0
 assert round(_dyn_seen["pts"][1].x) == 30 and round(_dyn_seen["pts"][1].y) == 0
 assert not t._UPDATE_STACK
+
+t._ARCHIVE_CACHE.clear()
+t._ARCHIVE_CACHE.put((9, 0, 1), (1, 1, b"abcd", 1), 8)
+t._ARCHIVE_CACHE.put((9, 1, 1), (1, 1, b"efgh", 2), 8)
+assert t._ARCHIVE_CACHE.used_bytes == 8 and t._ARCHIVE_CACHE.get((9, 0, 1)) is not None
+t._ARCHIVE_CACHE.put((9, 2, 1), (1, 1, b"ijkl", 3), 8)
+assert t._ARCHIVE_CACHE.get((9, 1, 1)) is None and t._ARCHIVE_CACHE.get((9, 0, 1)) is not None
+t.unmount_archive()
+assert t._ARCHIVE_CACHE.used_bytes == 0
+t.session.begin_frame()
+t.session._draw(bytes([1, 2, 3, 255]), (1, 1), [(0., 0.), (1., 0.), (1., 1.), (0., 1.)], 1., 0, False, 42)
+assert t.session.pending_sprites == 1
+
+_vm_raise_code = py24.Py24Code(
+    1, 1, 2, 0,
+    bytes([124, 0, 0, 111, 10, 0, 1, 116, 0, 0, 100, 0, 0, 130, 2, 0, 1, 124, 0, 0, 83]),
+    ("boom",), ("ValueError",), ("flag",), (), (), "t", "vm_raise", 1, b"",
+)
+_vm_raise_fn = py24.Py24Function(_vm_raise_code, {"ValueError": ValueError})
+for _ in range(8):
+    assert _vm_raise_fn(False) is False
+assert _vm_raise_fn._compiled is not None
+try:
+    _vm_raise_fn(True)
+    raise AssertionError("expected ValueError")
+except ValueError as err:
+    assert str(err) == "boom"

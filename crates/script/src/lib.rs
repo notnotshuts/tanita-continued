@@ -69,6 +69,7 @@ pub struct Sprite {
     pub opacity: f32,
     pub layer: i32,
     pub is_yuv: bool,
+    pub tex_id: u64,
 }
 #[derive(Clone, Debug)]
 pub enum ScriptUniform {
@@ -302,7 +303,8 @@ impl Session {
             }
         }
     }
-    #[pyo3(signature=(pixels, size, corners, opacity, layer=0, yuv=false))]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature=(pixels, size, corners, opacity, layer=0, yuv=false, tex_id=0))]
     fn _draw(
         &mut self,
         pixels: &Bound<'_, pyo3::types::PyBytes>,
@@ -311,6 +313,7 @@ impl Session {
         opacity: f32,
         layer: i32,
         yuv: bool,
+        tex_id: u64,
     ) -> PyResult<()> {
         let [w, h] = size;
         if !(1..=8192).contains(&w)
@@ -331,6 +334,7 @@ impl Session {
             opacity: opacity.clamp(0., 1.),
             layer,
             is_yuv: yuv,
+            tex_id,
         });
         Ok(())
     }
@@ -602,6 +606,7 @@ fn effect_shader_validation_and_span() {
                 1.,
                 0,
                 false,
+                0,
             )
             .unwrap();
         session._end_effect();

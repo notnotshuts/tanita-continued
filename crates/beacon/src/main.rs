@@ -45,7 +45,11 @@ impl Quest {
                     let bytes = s.pixels.bind(py);
                     // Python reuses addresses of discarded video frames.
                     Ok(SpriteCmd {
-                        key: bytes.hash()? as usize,
+                        key: if s.tex_id != 0 {
+                            s.tex_id as usize
+                        } else {
+                            bytes.hash()? as usize
+                        },
                         size: s.size,
                         corners: s.corners,
                         opacity: s.opacity,

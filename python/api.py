@@ -1,4 +1,5 @@
 """Python conveniences built over native Tanita2 types."""
+from collections import OrderedDict as _OrderedDict
 import math as _math
 from pathlib import Path as _Path
 import random as _random
@@ -26,7 +27,11 @@ pause = session.pause
 resume = session.resume
 quit_game = session.quit_game
 mount_archive = session.mount_archive
-unmount_archive = session.unmount_archive
+
+
+def unmount_archive():
+    _ARCHIVE_CACHE.clear()
+    session.unmount_archive()
 show_cursor = session.show_cursor
 setCursorAcceleration = session.set_cursor_acceleration
 save_screenshot = session.save_screenshot
@@ -381,14 +386,17 @@ class GameObject:
         return points
 
     def _world_points_xy(self, points):
-        # Float tuple transform avoiding per-level PyO3 vec2 allocations on hot sprite draws.
+        # Float tuple transform avoiding per-level PyO3 vec2 allocations and merging offsets.
         node = self
         gw = GameObject._world
         rad_fn = _math.radians
         cos_fn = _math.cos
         sin_fn = _math.sin
+        ox = oy = 0.0
         while node is not None:
             if type(node)._world is not gw:
+                if ox != 0.0 or oy != 0.0:
+                    points = [(x + ox, y + oy) for x, y in points]
                 return [(q.x, q.y) for q in (node._world(vec2(x, y)) for x, y in points)]
             d = node.__dict__
             pos = d["position"]
@@ -397,15 +405,20 @@ class GameObject:
             sx, sy = scale.x, scale.y
             angle = d["rotation"]
             if angle == 0 and sx == 1 and sy == 1:
-                if px != 0 or py != 0:
-                    points = [(x + px, y + py) for x, y in points]
+                ox += px
+                oy += py
             else:
+                if ox != 0.0 or oy != 0.0:
+                    points = [(x + ox, y + oy) for x, y in points]
+                    ox = oy = 0.0
                 rad = rad_fn(angle)
                 c, s = cos_fn(rad), sin_fn(rad)
                 points = [(px + c * (x * sx) - s * (y * sy), py + s * (x * sx) + c * (y * sy))
                           for x, y in points]
             parent_ref = d.get("_parent") or d.get("_dyn_parent")
             node = parent_ref() if parent_ref is not None else None
+        if ox != 0.0 or oy != 0.0:
+            return [(x + ox, y + oy) for x, y in points]
         return points
 
     @property
@@ -414,11 +427,11 @@ class GameObject:
 
     def update_children(self, dt):
         objs = self.__dict__["objects"]
-        if not objs:
+        n = len(objs)
+        if not n:
             return
-        for key, child in list(objs.items()):
-            if objs.get(key) is not child:
-                continue
+        if n == 1:
+            key, child = next(iter(objs.items()))
             fn = getattr(child, "update", None)
             if callable(fn):
                 child._updating = True
@@ -427,6 +440,21 @@ class GameObject:
                 finally:
                     child._updating = False
                     if (objs.get(key) is not child and child.parent is self
+                            and not any(v is child for v in objs.values())):
+                        child._parent = None
+            return
+        objs_get = objs.get
+        for key, child in list(objs.items()):
+            if objs_get(key) is not child:
+                continue
+            fn = getattr(child, "update", None)
+            if callable(fn):
+                child._updating = True
+                try:
+                    fn(dt)
+                finally:
+                    child._updating = False
+                    if (objs_get(key) is not child and child.parent is self
                             and not any(v is child for v in objs.values())):
                         child._parent = None
 
@@ -680,11 +708,60 @@ class AnimatedObject(GameObject):
             self.end_update()
 
 
+    def _release(self):
+        self.sequences.clear()
+        super()._release()
+
+
+_NEXT_TEX_ID = 0
+
+
+def _alloc_tex_id():
+    global _NEXT_TEX_ID
+    _NEXT_TEX_ID += 1
+    return _NEXT_TEX_ID
+
+
 _ARCHIVE_IMAGE_LIMIT = 64 << 20
+_ARCHIVE_EAGER_LIMIT = 256 << 10
+_ARCHIVE_GLOBAL_BUDGET = 48 << 20
+
+
+class _ArchiveCache:
+    """Global bounded LRU cache of decoded archive RGBA frames."""
+    def __init__(self):
+        self._items = _OrderedDict()
+        self.used_bytes = 0
+
+    def get(self, key):
+        item = self._items.get(key)
+        if item is not None:
+            self._items.move_to_end(key)
+        return item
+
+    def put(self, key, item, budget):
+        size = len(item[2])
+        if size > budget:
+            return
+        old = self._items.pop(key, None)
+        if old is not None:
+            self.used_bytes -= len(old[2])
+        while self._items and self.used_bytes + size > budget:
+            _, evicted = self._items.popitem(last=False)
+            self.used_bytes -= len(evicted[2])
+        self._items[key] = item
+        self.used_bytes += size
+
+    def clear(self):
+        self._items.clear()
+        self.used_bytes = 0
+
+
+_ARCHIVE_CACHE = _ArchiveCache()
 
 
 class _ArchiveFrames:
-    """Decode oversized animations on demand, retaining only the current frame."""
+    """Decode archive animations on demand through the global bounded LRU cache."""
     def __init__(self, frames, directory, kind):
         self.frames = frames
         self.directory = directory
@@ -693,14 +770,19 @@ class _ArchiveFrames:
 
     def __getitem__(self, frame):
         index = self.frames[frame]
-        if index != self.index:
-            self.image = self.index = None
+        if index == self.index and self.image is not None:
+            return self.image
+        key = (self.directory, index, self.kind)
+        item = _ARCHIVE_CACHE.get(key)
+        if item is None:
             w, h, _, _, rgba = _archive_texture(session, self.directory, index, self.kind)
             if len(rgba) > _ARCHIVE_IMAGE_LIMIT:
                 raise ValueError("frame exceeds 64 MiB")
-            self.image = (w, h, rgba)
-            self.index = index
-        return self.image
+            item = (w, h, rgba, _alloc_tex_id())
+            _ARCHIVE_CACHE.put(key, item, min(_ARCHIVE_GLOBAL_BUDGET, _ARCHIVE_IMAGE_LIMIT))
+        self.image = item
+        self.index = index
+        return item
 
 
 class Sequence:
@@ -768,7 +850,7 @@ class Sequence:
             total += len(rgba)
             if total > 64 << 20:
                 raise ValueError("sequence exceeds 64 MiB")
-            item = (w, h, rgba)
+            item = (w, h, rgba, _alloc_tex_id())
             seen[index] = item
             images.append(item)
             if first_bounds is None:
@@ -782,6 +864,7 @@ class Sequence:
         kind = int(rid.kind)
         images, seen, total = [], {}, 0
         first_bounds = None
+        eager_limit = min(_ARCHIVE_IMAGE_LIMIT, _ARCHIVE_EAGER_LIMIT)
         for index in self.frames:
             if not isinstance(index, int) or isinstance(index, bool) or index < 0:
                 raise ValueError("expected nonnegative frame indices")
@@ -790,18 +873,23 @@ class Sequence:
                 images.append(seen[index])
                 continue
             w, h, bw, bh, rgba = _archive_texture(session, dir_hash, index, kind)
+            if first_bounds is None:
+                first_bounds = (bw, bh)
             total += len(rgba)
-            if total > _ARCHIVE_IMAGE_LIMIT:
-                if first_bounds is None or len(rgba) > _ARCHIVE_IMAGE_LIMIT:
+            if total > eager_limit:
+                if len(rgba) > _ARCHIVE_IMAGE_LIMIT:
                     raise ValueError("frame exceeds 64 MiB")
+                if _ARCHIVE_IMAGE_LIMIT >= _ARCHIVE_EAGER_LIMIT:
+                    budget = min(_ARCHIVE_GLOBAL_BUDGET, _ARCHIVE_IMAGE_LIMIT)
+                    for idx, cached in seen.items():
+                        _ARCHIVE_CACHE.put((dir_hash, idx, kind), cached, budget)
+                    _ARCHIVE_CACHE.put((dir_hash, index, kind), (w, h, rgba, _alloc_tex_id()), budget)
                 self._images = _ArchiveFrames(self.frames, dir_hash, kind)
                 self.bounding_box = vec2(*first_bounds)
                 return
-            item = (w, h, rgba)
+            item = (w, h, rgba, _alloc_tex_id())
             seen[index] = item
             images.append(item)
-            if first_bounds is None:
-                first_bounds = (bw, bh)
         self._images = tuple(images)
         if first_bounds is not None:
             self.bounding_box = vec2(*first_bounds)
@@ -820,7 +908,11 @@ class Sequence:
         self._quad = self._corners(bb.x, bb.y, owner, position)
 
     def _submit(self, image, owner, position=None, yuv=False):
-        w, h, rgba = image
+        if len(image) == 4:
+            w, h, rgba, tex_id = image
+        else:
+            w, h, rgba = image
+            tex_id = 0
         sd = self.__dict__
         bb = sd["bounding_box"]
         # DDS padding belongs to the texture quad, not to the hit box.
@@ -830,7 +922,7 @@ class Sequence:
         if sd["visible"] and opacity > 0:
             if (w, h) != (bb.x, bb.y):
                 quad = self._corners(w, h, owner, position)
-            session._draw(rgba, (w, h), quad, opacity, sd["layer"], yuv)
+            session._draw(rgba, (w, h), quad, opacity, sd["layer"], yuv, tex_id)
 
     def is_inside(self, point):
         if not self.visible or not self._quad:
@@ -921,7 +1013,7 @@ class VideoSequence(Sequence):
                     return
                 if self._image is not None:
                     self.frame += 1
-                self._image = (*self._stream.size, pixels)
+                self._image = (*self._stream.size, pixels, _alloc_tex_id())
             if self._video_sound is not None:
                 self._video_sound.render()
         if self._image is not None:
@@ -1554,7 +1646,7 @@ class LayerImage(GameObject):
             )
             self.sequence = Sequence(path, (rgba,))
             self.sequence.bounding_box = vec2(bw, bh)
-            self.sequence._images = ((w, h, rgba),)
+            self.sequence._images = ((w, h, rgba, _alloc_tex_id()),)
             return
         if isinstance(path, ResourceId):
             path = path.path
@@ -1564,7 +1656,7 @@ class LayerImage(GameObject):
         w, h, bw, bh, rgba = _texture(str(path))
         self.sequence = Sequence(path, (rgba,))
         self.sequence.bounding_box = vec2(bw, bh)
-        self.sequence._images = ((w, h, rgba),)
+        self.sequence._images = ((w, h, rgba, _alloc_tex_id()),)
 
     def update(self, dt):
         self.begin_update()
@@ -1613,7 +1705,7 @@ class TextRenderObject(GameObject):
                     w, h, bw, bh, rgba = _archive_texture(session, dir_hash, i, kind)
                 except OSError:
                     continue
-                glyphs[i] = (w, h, rgba)
+                glyphs[i] = (w, h, rgba, _alloc_tex_id())
                 if not first_bounds[0]:
                     first_bounds = (bw, bh)
         else:
@@ -1625,7 +1717,7 @@ class TextRenderObject(GameObject):
                 if not p.is_file():
                     continue
                 w, h, bw, bh, rgba = _texture(str(p))
-                glyphs[i] = (w, h, rgba)
+                glyphs[i] = (w, h, rgba, _alloc_tex_id())
                 if not first_bounds[0]:
                     first_bounds = (bw, bh)
         if not glyphs:
@@ -1664,36 +1756,45 @@ class TextRenderObject(GameObject):
     def _draw_text(self, seq):
         # T2 applies glyph advances along the screen X axis after transforming
         # the origin. Keep the actual texture bounds for partial visibility.
-        total = sum(self._widths[c] for c in self._codes)
+        codes = self._codes
+        widths = self._widths
+        total = sum(widths[c] for c in codes)
         align = 0.0
         if self._center_align and self._width * 0.75 < total < self._width:
-            align = (self._width - total) / len(self._codes)
-        bw, bh = seq.bounding_box.x, seq.bounding_box.y
-        seq._quad = [(p.x, p.y) for p in (
-            self._world(seq.position + vec2(x, y))
-            for x, y in ((0, 0), (bw, 0), (bw, bh), (0, bh))
-        )]
+            align = (self._width - total) / len(codes)
+        sd = seq.__dict__
+        pos = sd["position"]
+        px, py = pos.x, pos.y
+        bb = sd["bounding_box"]
+        bw, bh = bb.x, bb.y
+        seq._quad = self._world_points_xy(((px, py), (px + bw, py), (px + bw, py + bh), (px, py + bh)))
+        hflip, vflip = sd["horizontal_flip"], sd["vertical_flip"]
+        opacity, layer = sd["opacity"], sd["layer"]
+        glyphs = self._glyphs
+        viewport = _text_viewport
+        draw = session._draw
         quads = {}
         offset = 0.0
-        for c in self._codes:
-            glyph = self._glyphs.get(c)
+        for c in codes:
+            glyph = glyphs.get(c)
             if glyph is not None:
-                w, h, rgba = glyph
-                if (w, h) not in quads:
-                    left, right = (w, 0) if seq.horizontal_flip else (0, w)
-                    top, bottom = (h, 0) if seq.vertical_flip else (0, h)
-                    quad = [self._world(seq.position + vec2(x, y)) for x, y in
-                            ((left, top), (right, top), (right, bottom), (left, bottom))]
-                    xs, ys = [p.x for p in quad], [p.y for p in quad]
-                    quads[w, h] = quad, min(xs), max(xs), min(ys), max(ys)
-                quad, x0, x1, y0, y1 = quads[w, h]
-                if _text_viewport is None or (
-                    x1 + offset > 0 and x0 + offset < _text_viewport[0] and
-                    y1 > 0 and y0 < _text_viewport[1]
+                w, h, rgba, tex_id = glyph
+                qinfo = quads.get((w, h))
+                if qinfo is None:
+                    left, right = (px + w, px) if hflip else (px, px + w)
+                    top, bottom = (py + h, py) if vflip else (py, py + h)
+                    quad = self._world_points_xy(((left, top), (right, top), (right, bottom), (left, bottom)))
+                    xs = (quad[0][0], quad[1][0], quad[2][0], quad[3][0])
+                    ys = (quad[0][1], quad[1][1], quad[2][1], quad[3][1])
+                    qinfo = (quad, min(xs), max(xs), min(ys), max(ys))
+                    quads[(w, h)] = qinfo
+                quad, x0, x1, y0, y1 = qinfo
+                if viewport is None or (
+                    x1 + offset > 0 and x0 + offset < viewport[0] and
+                    y1 > 0 and y0 < viewport[1]
                 ):
-                    corners = [(p.x + offset, p.y) for p in quad]
-                    session._draw(rgba, (w, h), corners, seq.opacity, seq.layer)
-            offset += self._widths[c] + align
+                    draw(rgba, (w, h), [(qx + offset, qy) for qx, qy in quad], opacity, layer, False, tex_id)
+            offset += widths[c] + align
 
     def _release(self):
         self._sequence = None

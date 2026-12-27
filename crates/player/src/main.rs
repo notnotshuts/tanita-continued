@@ -259,7 +259,11 @@ impl Runtime {
                     let bytes = sp.pixels.bind(py);
                     // Python reuses addresses of discarded video frames.
                     Ok(SpriteCmd {
-                        key: bytes.hash()? as usize,
+                        key: if sp.tex_id != 0 {
+                            sp.tex_id as usize
+                        } else {
+                            bytes.hash()? as usize
+                        },
                         size: sp.size,
                         corners: sp.corners,
                         opacity: sp.opacity,

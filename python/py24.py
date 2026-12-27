@@ -834,6 +834,26 @@ def _unpack(items, count):
     return reversed(values)
 
 
+def _raise_varargs(argc, vals):
+    if argc == 0:
+        raise RuntimeError("No active exception to reraise")
+    if argc == 1:
+        exc = vals[0]
+        if isinstance(exc, type) and issubclass(exc, BaseException):
+            raise exc()
+        raise exc if isinstance(exc, BaseException) else RuntimeError(str(exc))
+    if argc == 2:
+        typ, val = vals
+        if isinstance(typ, type) and issubclass(typ, BaseException):
+            raise typ(val) if not isinstance(val, typ) else val
+        raise RuntimeError(f"{typ}: {val}")
+    typ, val, tb = vals
+    if isinstance(typ, type) and issubclass(typ, BaseException):
+        exc = typ(val) if not isinstance(val, typ) else val
+        raise exc.with_traceback(tb)
+    raise RuntimeError(f"{typ}: {val}")
+
+
 def _compile_hot(code):
     """Lower bounded Python 2.4 functions to CPython. No game strings in source.
 
@@ -873,11 +893,15 @@ def _compile_hot(code):
         elif op == 100:
             line = f"push(consts[{arg}])"
         elif op == 105:
-            line = f"s[-1] = _la(s[-1], names[{arg}])"
+            aname = code.co_names[arg]
+            if aname in _PY2_DICT_ATTRS or aname == "sort":
+                line = f"s[-1] = _la(s[-1], names[{arg}])"
+            else:
+                line = f"s[-1] = _ga(s[-1], names[{arg}])"
         elif op == 95:
-            line = f"setattr(pop(), names[{arg}], pop())"
+            line = f"_sa(pop(), names[{arg}], pop())"
         elif op == 116:
-            line = f"push(_lg(ns, names[{arg}]))"
+            line = f"_gv = ns.get(names[{arg}], _UNSET); push(_gv if _gv is not _UNSET else _lg(ns, names[{arg}]))"
         elif op == 97:
             line = f"ns[names[{arg}]] = pop()"
         elif op == 131:
@@ -895,6 +919,13 @@ def _compile_hot(code):
                         f"[_kw for _ in range({nk_}) for _v in (pop(),) for _k in (pop(),) for _kw in (kw.__setitem__(_k, _v),)]; "
                         + (f"args = s[-{np_}:]; del s[-{np_}:]; push(pop()(*args, **kw)); del args, kw"
                            if np_ else "push(pop()(**kw)); del kw"))
+        elif op == 130:
+            if not 0 <= arg <= 3:
+                return None
+            if arg == 0:
+                line = "_rv(0, ())"
+            else:
+                line = f"_rv({arg}, s[-{arg}:])"
         elif op == 83:
             line = "return pop()"
         elif op == 9:
@@ -975,8 +1006,8 @@ def _compile_hot(code):
     extra_locals = [f"v{i}" for i in range(n_pos, n_locals)]
     helper_sig = (
         "ns, consts, names, names_local, "
-        "_lg=_load_global, _la=_load_attr, _cmp=_py2_compare, "
-        "_UNARY=_UNARY, _BINARY=_BINARY, _INPLACE=_INPLACE, "
+        "_lg=_load_global, _la=_load_attr, _ga=getattr, _sa=setattr, _rv=_raise_varargs, "
+        "_cmp=_py2_compare, _UNARY=_UNARY, _BINARY=_BINARY, _INPLACE=_INPLACE, "
         "_UNSET=_UNSET, _unpack=_unpack, _sl=_py2_slice, _ub=_unbound"
     )
     sig = f"({', '.join(params + [helper_sig])})" if params else f"({helper_sig})"
@@ -1046,6 +1077,13 @@ class Py24Function:
         self._warmup = 6
         self._compiled = None
         self._needs_frame = any(k in code.co_names for k in ("eval", "locals", "globals"))
+        self._n_pos = code.co_argcount
+        self._min_pos = self._n_pos - len(defaults)
+        self._simple = not (
+            code.co_cellvars
+            or code.co_freevars
+            or (code.co_flags & (_CO_GENERATOR | _CO_VARARGS | _CO_VARKEYWORDS))
+        )
         self.__code__ = code
         self.__globals__ = globals_ns
         self.__defaults__ = defaults
@@ -1063,13 +1101,10 @@ class Py24Function:
 
     def __call__(self, *args, **kwargs):
         code = self.__code__
-        n_pos = code.co_argcount
-        defaults = self.__defaults__
-        n_def = len(defaults)
-        if (not kwargs and n_pos - n_def <= len(args) <= n_pos and not code.co_cellvars and
-                not code.co_freevars and not code.co_flags & (_CO_GENERATOR | _CO_VARARGS | _CO_VARKEYWORDS)):
+        n_pos = self._n_pos
+        if not kwargs and self._simple and self._min_pos <= len(args) <= n_pos:
             if len(args) < n_pos:
-                args = args + defaults[len(args) - (n_pos - n_def):]
+                args = args + self.__defaults__[len(args) - self._min_pos:]
             if self._warmup:
                 self._warmup -= 1
                 if not self._warmup and not self._needs_frame:

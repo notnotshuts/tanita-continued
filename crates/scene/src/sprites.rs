@@ -57,6 +57,7 @@ pub struct SpriteBatch {
     meshes: Vec<DrawMesh>,
     spans: Vec<EffectSpan>,
     yuv_material: Option<Material>,
+    video_tex: Option<(Texture2D, [u16; 2])>,
     effect_materials: HashMap<String, Material>,
     bad_effects: HashSet<String>,
     effect_target: Option<RenderTarget>,
@@ -68,12 +69,13 @@ impl Default for SpriteBatch {
         Self {
             textures: HashMap::new(),
             used_bytes: 0,
-            max_entries: 256,
-            max_bytes: resources::MAX_BYTES,
+            max_entries: 512,
+            max_bytes: 48 << 20,
             tick: 0,
             meshes: Vec::new(),
             spans: Vec::new(),
             yuv_material: None,
+            video_tex: None,
             effect_materials: HashMap::new(),
             bad_effects: HashSet::new(),
             effect_target: None,
@@ -88,7 +90,7 @@ fn evict_oldest<T>(
     max_entries: usize,
     max_bytes: usize,
     incoming: usize,
-) -> Vec<(usize, [u16; 2])> {
+) -> Vec<((usize, [u16; 2]), T)> {
     let mut evicted = Vec::new();
     while *used_bytes + incoming > max_bytes || textures.len() >= max_entries {
         let Some((&old_id, _)) = textures.iter().min_by_key(|(_, e)| e.stamp) else {
@@ -96,7 +98,7 @@ fn evict_oldest<T>(
         };
         if let Some(removed) = textures.remove(&old_id) {
             *used_bytes -= removed.bytes;
-            evicted.push(old_id);
+            evicted.push((old_id, removed.texture));
         }
     }
     evicted
@@ -108,6 +110,17 @@ impl SpriteBatch {
         self.spans.clear();
     }
     fn texture(&mut self, sprite: &SpriteCmd<'_>) -> Texture2D {
+        if sprite.is_yuv {
+            if let Some((tex, sz)) = &mut self.video_tex
+                && *sz == sprite.size
+            {
+                tex.update_from_bytes(sprite.size[0].into(), sprite.size[1].into(), sprite.pixels);
+                return tex.clone();
+            }
+            let tex = Texture2D::from_rgba8(sprite.size[0], sprite.size[1], sprite.pixels);
+            self.video_tex = Some((tex.clone(), sprite.size));
+            return tex;
+        }
         self.tick = self.tick.wrapping_add(1);
         let id = (sprite.key, sprite.size);
         if let Some(entry) = self.textures.get_mut(&id) {
@@ -117,13 +130,14 @@ impl SpriteBatch {
         let texture = Texture2D::from_rgba8(sprite.size[0], sprite.size[1], sprite.pixels);
         let bytes = sprite.pixels.len();
         if bytes <= self.max_bytes {
-            evict_oldest(
+            // Macroquad schedules GPU texture deletion when TextureSlotGuarded drops.
+            drop(evict_oldest(
                 &mut self.textures,
                 &mut self.used_bytes,
                 self.max_entries,
                 self.max_bytes,
                 bytes,
-            );
+            ));
             self.used_bytes += bytes;
             self.textures.insert(
                 id,
@@ -375,7 +389,7 @@ mod tests {
         used += 30;
         map.get_mut(&(1, [4, 4])).unwrap().stamp = 3;
         let evicted = evict_oldest(&mut map, &mut used, 2, 100, 30);
-        assert_eq!(evicted, vec![(2, [4, 4])]);
+        assert_eq!(evicted, vec![((2, [4, 4]), ())]);
         assert_eq!(used, 60);
     }
 }

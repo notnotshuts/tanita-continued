@@ -87,3 +87,7 @@ LayerImage и AnimatedObject передают кадры через Sequence.ren
 ## T28 · Динамический стек преобразований при `update`
 
 Как в `GameObject_.cpp`, `GameObject.begin_update` сохраняет вершину стека `_UPDATE_STACK` в `_dyn_parent` для объектов без статического `parent`, а `end_update` (в `try/finally` у `GameObject`, `AnimatedObject`, `LayerImage` и `TextRenderObject`) снимает объект со стека. `_world`, `_world_points` и `_world_points_xy` учитывают `_parent or _dyn_parent`, поэтому кнопки диалогов из `Buttons.pyc` наследуют сдвиг `Frame` (`x=180`).
+
+## Оптимизация RAM, CPU и GPU (VM04 + глобальный LRU-кеш)
+
+`python/api.py` ограничивает постоянный пул декодированных кадров архивных анимаций порогом `256 КиБ` на `Sequence` и направляет крупные анимации в глобальный ограниченный LRU-кеш `_ARCHIVE_CACHE` (`48 МиБ`, очищается в `unmount_archive()`). Каждое изображение и глиф получает монотонный `u64` `tex_id`, передаваемый в `Session._draw`, поэтому `player`/`beacon` используют его как ключ текстурного кеша вместо побайтового `bytes.hash()`. `scene::SpriteBatch` ограничивает VRAM бюджетом `48 МиБ` / `512` записей (старые `Texture2D` удаляются на GPU при `Drop` у `TextureSlotGuarded`) и переиспользует одну текстуру для YUV420p видео через `update_from_bytes`. В `py24.py` (VM04) `_compile_hot` поддерживает `RAISE_VARARGS` (`op=130`), вызывает `getattr` и `ns.get` напрямую на горячих путях и предвычисляет признаки вызова в `Py24Function`.
