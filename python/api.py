@@ -299,10 +299,18 @@ class GameObject:
         self._effect_params[str(name)] = value
 
     def set_effect_matrix(self, name, value):
-        self._effect_params[str(name)] = tuple(value)
+        # D3DX accepts up to sixteen components. Zero unused entries
+        # deterministically and preserve the matrix type for short tuples.
+        data = tuple(float(x) for x in tuple(value)[:16])
+        if not all(map(_math.isfinite, data)):
+            raise ValueError("effect matrix must be finite")
+        self._effect_params[str(name)] = data + (0.0,) * (16 - len(data))
 
     def set_effect_vector(self, name, value):
-        self._effect_params[str(name)] = tuple(float(x) for x in value)
+        data = tuple(float(x) for x in tuple(value)[:4])
+        if len(data) < 2 or not all(map(_math.isfinite, data)):
+            raise ValueError("expected at least two finite vector components")
+        self._effect_params[str(name)] = data
 
     def set_effect_vec2(self, name, value):
         self._effect_params[str(name)] = vec2(value)
@@ -699,8 +707,7 @@ class AnimatedObject(GameObject):
                 nxt = cd["link"]()
                 if nxt is not None and nxt != st:
                     self.state = nxt
-                    current = d["states"][self._state]
-                    cd = current.__dict__
+                # The native update retains the state captured before link().
                 cd["on_update"](dt)
                 seq_name = cd["sequence"]
                 if seq_name:
@@ -712,6 +719,8 @@ class AnimatedObject(GameObject):
 
     def _release(self):
         self.sequences.clear()
+        self.states.clear()
+        self._state = None
         super()._release()
 
 

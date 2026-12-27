@@ -1021,3 +1021,20 @@ with _tf_test.TemporaryDirectory() as _fx_dir:
     t.session.begin_frame()
     _fx_obj.update(0.016)
     assert t.session.pending_sprites == 1
+
+# The old state's update runs after link changes state, as in AnimatedObject_.cpp.
+_actor = t.AnimatedObject()
+_events = []
+_actor.states["a"] = t.State(None, on_update=lambda dt: _events.append("a"),
+                             on_exit=lambda: _events.append("exit"), link=lambda: "b")
+_actor.states["b"] = t.State(None, on_enter=lambda: _events.append("enter"),
+                             on_update=lambda dt: _events.append("b"))
+_actor.state = "a"
+_actor.update(0.05)
+_actor.update(0.05)
+assert _events == ["exit", "enter", "a", "b"]
+_actor._release()
+assert not _actor.states and _actor.state is None
+eff.set_effect_vector("rgb", [0.2, 0.3, 0.4])
+assert eff._effect_params["rgb"] == (0.2, 0.3, 0.4)
+assert eff._effect_params["m"] == (1, 0, 0, 1) + (0,) * 12

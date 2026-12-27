@@ -240,8 +240,11 @@ impl Runtime {
             let quit = s.quit_requested();
             show_mouse(s.cursor_visible());
             drop(s);
+            // End events arrive child-first. The stable range sort needs the
+            // parent first when nested effects cover exactly the same sprites.
             let spans = raw_effects
                 .into_iter()
+                .rev()
                 .map(|ef| EffectSpan {
                     start: ef.start,
                     end: ef.end,
@@ -255,6 +258,7 @@ impl Runtime {
                                 script::ScriptUniform::Float(x) => EffectUniform::Float(x),
                                 script::ScriptUniform::Int(x) => EffectUniform::Int(x),
                                 script::ScriptUniform::Vec2(x) => EffectUniform::Vec2(x),
+                                script::ScriptUniform::Vec3(x) => EffectUniform::Vec3(x),
                                 script::ScriptUniform::Vec4(x) => EffectUniform::Vec4(x),
                                 script::ScriptUniform::Mat4(x) => EffectUniform::Mat4(x),
                             };

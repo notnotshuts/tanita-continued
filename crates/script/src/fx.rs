@@ -1,4 +1,4 @@
-//! Minimal HLSL `.fx` pixel-shader translator targeting GLSL ES 1.00.
+//! Single-pass HLSL `.fx` pixel-shader translator targeting GLSL ES 1.00.
 
 fn strip_comments(src: &str) -> String {
     let bytes = src.as_bytes();
@@ -10,6 +10,7 @@ fn strip_comments(src: &str) -> String {
                 i += 1;
             }
         } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            out.push(' ');
             i += 2;
             while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
                 if bytes[i] == b'\n' {
@@ -54,7 +55,10 @@ fn replace_ident(src: &str, old: &str, new: &str) -> String {
     out
 }
 
-fn rewrite_saturate(src: &str) -> String {
+fn rewrite_saturate(src: &str, budget: usize) -> Option<String> {
+    if budget == 0 {
+        return None;
+    }
     let mut out = String::with_capacity(src.len());
     let bytes = src.as_bytes();
     let needle = b"saturate";
@@ -79,7 +83,7 @@ fn rewrite_saturate(src: &str) -> String {
                     k += 1;
                 }
                 if depth == 0 {
-                    let inner = rewrite_saturate(&src[start_inner..k - 1]);
+                    let inner = rewrite_saturate(&src[start_inner..k - 1], budget - 1)?;
                     out.push_str("clamp(");
                     out.push_str(inner.trim());
                     out.push_str(", 0.0, 1.0)");
@@ -92,7 +96,7 @@ fn rewrite_saturate(src: &str) -> String {
         out.push(ch);
         i += ch.len_utf8();
     }
-    out
+    Some(out)
 }
 
 fn find_matching_brace(src: &str, open_idx: usize) -> Option<usize> {
@@ -138,20 +142,6 @@ fn extract_pixel_fn_name(src: &str, technique: &str) -> Option<String> {
     };
 
     let lower = src.to_ascii_lowercase();
-    let tech_needle = format!("technique {}", technique.to_ascii_lowercase());
-    if !technique.is_empty() {
-        let mut search = 0;
-        while let Some(pos) = lower[search..].find(&tech_needle) {
-            let start = search + pos;
-            if let Some(brace) = src[start..].find('{').map(|i| start + i)
-                && let Some(close) = find_matching_brace(src, brace)
-                && let Some(name) = scan_block(&src[brace + 1..close])
-            {
-                return Some(name);
-            }
-            search = start + tech_needle.len();
-        }
-    }
     let mut search = 0;
     while let Some(pos) = lower[search..].find("technique") {
         let start = search + pos;
@@ -161,6 +151,10 @@ fn extract_pixel_fn_name(src: &str, technique: &str) -> Option<String> {
             .is_some_and(|b| b.is_ascii_whitespace() || *b == b'{');
         if next_ok
             && let Some(brace) = src[start..].find('{').map(|i| start + i)
+            && (technique.is_empty()
+                || src[start + "technique".len()..brace]
+                    .trim()
+                    .eq_ignore_ascii_case(technique))
             && let Some(close) = find_matching_brace(src, brace)
             && let Some(name) = scan_block(&src[brace + 1..close])
         {
@@ -206,6 +200,10 @@ fn find_fn_body(src: &str, preferred: Option<&str>) -> Option<(String, String)> 
                 if depth == 0 {
                     let params = src[j + 1..k - 1].to_owned();
                     let brace = src[k..].find('{').map(|b| k + b)?;
+                    if src[k..brace].contains(';') {
+                        off = after_name;
+                        continue;
+                    }
                     let close = find_matching_brace(src, brace)?;
                     return Some((params, src[brace + 1..close].to_owned()));
                 }
@@ -215,10 +213,8 @@ fn find_fn_body(src: &str, preferred: Option<&str>) -> Option<(String, String)> 
         None
     };
 
-    if let Some(name) = preferred
-        && let Some(found) = find_named(name)
-    {
-        return Some(found);
+    if let Some(name) = preferred {
+        return find_named(name);
     }
     if let Some(found) = find_named("ps_main") {
         return Some(found);
@@ -246,144 +242,32 @@ fn find_fn_body(src: &str, preferred: Option<&str>) -> Option<(String, String)> 
     None
 }
 
-fn parse_uniforms(src: &str) -> (Vec<(String, String)>, Option<String>) {
-    let mut uniforms = Vec::new();
-    let mut default_sampler = None;
-    let mut seen = std::collections::HashSet::new();
-    let mut brace_depth = 0usize;
-    let mut buf = String::new();
-    for ch in src.chars() {
-        match ch {
-            '{' => {
-                if brace_depth == 0 && default_sampler.is_none() {
-                    let stmt = buf.trim().to_owned();
-                    let mut tokens = stmt.split_whitespace();
-                    if let Some(mut ty) = tokens.next() {
-                        if matches!(ty, "uniform" | "extern" | "shared") {
-                            ty = tokens.next().unwrap_or("");
-                        }
-                        if matches!(ty, "sampler" | "sampler2D")
-                            && let Some(raw_name) = tokens.next()
-                        {
-                            let name = raw_name
-                                .split([':', '=', ';', '[', '('])
-                                .next()
-                                .unwrap_or("")
-                                .trim();
-                            if !name.is_empty() && name.bytes().all(is_ident_char) {
-                                default_sampler = Some(name.to_owned());
-                            }
-                        }
-                    }
-                }
-                brace_depth += 1;
-                buf.clear();
+// Keep sampler state blocks with their declarations. Skip functions and techniques.
+fn globals(src: &str) -> Option<Vec<&str>> {
+    let mut rest = src;
+    let mut result = Vec::new();
+    while let Some(i) = rest.find([';', '{']) {
+        if rest.as_bytes()[i] == b';' {
+            result.push(rest[..i].trim());
+            rest = &rest[i + 1..];
+        } else {
+            let end = find_matching_brace(rest, i)?;
+            if rest[..i].contains("sampler_state") {
+                result.push(rest[..=end].trim());
             }
-            '}' => {
-                brace_depth = brace_depth.saturating_sub(1);
-                buf.clear();
-            }
-            ';' if brace_depth == 0 => {
-                let stmt = buf.trim().to_owned();
-                buf.clear();
-                let mut tokens = stmt.split_whitespace();
-                let Some(mut ty) = tokens.next() else {
-                    continue;
-                };
-                if matches!(ty, "uniform" | "extern" | "shared" | "const") {
-                    let Some(next_ty) = tokens.next() else {
-                        continue;
-                    };
-                    if ty == "const" {
-                        continue;
-                    }
-                    ty = next_ty;
-                }
-                let Some(raw_name) = tokens.next() else {
-                    continue;
-                };
-                let name = raw_name
-                    .split([':', '=', ';', '[', '('])
-                    .next()
-                    .unwrap_or("")
-                    .trim();
-                if name.is_empty() || !name.bytes().all(is_ident_char) {
-                    continue;
-                }
-                let glsl_ty = match ty {
-                    "float" => "float",
-                    "int" => "int",
-                    "bool" => "int",
-                    "float2" => "vec2",
-                    "float3" => "vec3",
-                    "float4" => "vec4",
-                    "float4x4" => "mat4",
-                    "sampler" | "sampler2D" => {
-                        if default_sampler.is_none() {
-                            default_sampler = Some(name.to_owned());
-                        }
-                        continue;
-                    }
-                    "texture" => continue,
-                    _ => continue,
-                };
-                if !matches!(name, "TIME" | "TIME_DELTA" | "TEXTURE_SIZE" | "Texture")
-                    && seen.insert(name.to_owned())
-                {
-                    uniforms.push((glsl_ty.to_owned(), name.to_owned()));
-                }
-            }
-            _ if brace_depth == 0 => buf.push(ch),
-            _ => {}
+            rest = &rest[end + 1..];
         }
     }
-    (uniforms, default_sampler)
+    Some(result)
 }
 
-pub fn translate_fx_to_glsl(source: &str, technique: &str) -> Option<String> {
-    let cleaned = strip_comments(source);
-    let lower = cleaned.to_ascii_lowercase();
-    if lower.contains("asm {")
-        || lower.contains("asm{")
-        || lower.contains("asm\n")
-        || lower.contains("ps_1_")
-        || lower.contains("vs_1_")
-    {
-        return None;
-    }
-    let preferred = extract_pixel_fn_name(&cleaned, technique);
-    let (params, raw_body) = find_fn_body(&cleaned, preferred.as_deref())?;
-    let (uniforms, default_sampler) = parse_uniforms(&cleaned);
-
-    let mut body = raw_body;
-    // Map input UV parameter (e.g. `float2 tc : TEXCOORD0`) to built-in varying `uv`.
-    for param in params.split(',') {
-        let p_low = param.to_ascii_lowercase();
-        if p_low.contains("texcoord") {
-            let lhs = param.split(':').next().unwrap_or("").trim();
-            if let Some(pname) = lhs.split_whitespace().last()
-                && !pname.is_empty()
-                && pname != "uv"
-                && pname.bytes().all(is_ident_char)
-            {
-                body = replace_ident(&body, pname, "uv");
-            }
-        }
-        if p_low.contains("sampler")
-            && let Some(sname) = param.split_whitespace().last()
-            && !sname.is_empty()
-            && sname != "Texture"
-            && sname.bytes().all(is_ident_char)
-        {
-            body = replace_ident(&body, sname, "Texture");
-        }
-    }
-    if let Some(sampler_name) = default_sampler
-        && sampler_name != "Texture"
-    {
-        body = replace_ident(&body, &sampler_name, "Texture");
-    }
-    for (hlsl, glsl) in [
+fn types(src: &str) -> String {
+    let mut out = src.to_owned();
+    for (from, to) in [
+        ("half4", "vec4"),
+        ("half3", "vec3"),
+        ("half2", "vec2"),
+        ("half", "float"),
         ("float4x4", "mat4"),
         ("float4", "vec4"),
         ("float3", "vec3"),
@@ -392,42 +276,207 @@ pub fn translate_fx_to_glsl(source: &str, technique: &str) -> Option<String> {
         ("lerp", "mix"),
         ("frac", "fract"),
         ("rsqrt", "inversesqrt"),
+        ("ddx", "dFdx"),
+        ("ddy", "dFdy"),
     ] {
-        body = replace_ident(&body, hlsl, glsl);
+        out = replace_ident(&out, from, to);
     }
-    body = rewrite_saturate(&body);
-    let mut translated_lines = Vec::new();
-    for line in body.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("return")
-            && rest
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_whitespace() || c == '(')
+    out
+}
+
+pub fn translate_fx_to_glsl(source: &str, technique: &str, bound: &[&str]) -> Option<String> {
+    let cleaned = strip_comments(source.trim_start_matches('\u{feff}'));
+    let lower = cleaned.to_ascii_lowercase();
+    let preferred = extract_pixel_fn_name(&cleaned, technique);
+    if lower.contains("technique") && preferred.is_none() {
+        return None;
+    }
+    let normalized = replace_ident(&cleaned, "half4", "float4");
+    let (params, mut body) = find_fn_body(&normalized, preferred.as_deref())?;
+    if !body.contains("return") {
+        return None;
+    }
+    let mut declarations = String::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut primary = None;
+    let mut samplers = Vec::new();
+    for stmt in globals(&cleaned)? {
+        let mut words = stmt
+            .split_whitespace()
+            .skip_while(|x| matches!(*x, "uniform" | "extern" | "shared" | "static"));
+        let Some(ty) = words.next() else { continue };
+        if ty == "const" {
+            declarations.push_str(&format!(
+                "{};\n",
+                types(stmt.trim_start_matches("static ").trim())
+            ));
+            continue;
+        }
+        let Some(raw) = words.next() else { continue };
+        let name = raw.split([':', '=', '[', '(']).next()?;
+        if name.is_empty() || !name.bytes().all(is_ident_char) {
+            continue;
+        }
+        let semantic = stmt
+            .split_once(':')
+            .and_then(|(_, v)| v.split_whitespace().next())
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        match ty {
+            "texture" | "texture2D" => {
+                if semantic == "TEXTURE" {
+                    primary = Some(name);
+                }
+                continue;
+            }
+            "sampler" | "sampler2D" => {
+                let tex = stmt
+                    .split_once('<')
+                    .and_then(|(_, v)| v.split_once('>'))
+                    .map(|(v, _)| v.trim());
+                samplers.push((name, tex));
+                continue;
+            }
+            _ => {}
+        }
+        let glsl = types(ty);
+        if !matches!(
+            glsl.as_str(),
+            "int" | "bool" | "float" | "vec2" | "vec3" | "vec4" | "mat4"
+        ) {
+            continue;
+        }
+        let common = match semantic.as_str() {
+            "TIME" | "TIME_DELTA" => Some(semantic.as_str()),
+            "TEXTURE_SIZE" | "TEXTURESIZE" if glsl == "vec4" => {
+                Some("vec4(TEXTURE_SIZE, 0.0, 0.0)")
+            }
+            "TEXTURE_SIZE" | "TEXTURESIZE" => Some("TEXTURE_SIZE"),
+            _ => None,
+        };
+        if let Some(builtin) = common {
+            body = replace_ident(&body, name, builtin);
+        } else if !matches!(name, "TIME" | "TIME_DELTA" | "TEXTURE_SIZE" | "Texture")
+            && seen.insert(name)
         {
-            translated_lines.push(format!("    gl_FragColor ={rest}"));
-        } else {
-            translated_lines.push(line.to_owned());
+            declarations.push_str(&format!("uniform {glsl} {name};\n"));
         }
     }
+    let mut default_used = false;
+    for (name, tex) in samplers {
+        let target = if bound.contains(&name) {
+            name
+        } else if let Some(t) = tex.filter(|t| bound.contains(t)) {
+            t
+        } else if tex == primary && primary.is_some() || !default_used && primary.is_none() {
+            default_used = true;
+            "Texture"
+        } else {
+            tex.unwrap_or(name)
+        };
+        if target != "Texture" && seen.insert(target) {
+            declarations.push_str(&format!("uniform sampler2D {target};\n"));
+        }
+        body = replace_ident(&body, name, target);
+    }
+    for param in params.split(',') {
+        let lhs = param.split(':').next()?.trim();
+        let Some(name) = lhs.split_whitespace().last() else {
+            continue;
+        };
+        if !name.bytes().all(is_ident_char) {
+            return None;
+        }
+        if param.to_ascii_lowercase().contains("texcoord") {
+            body = replace_ident(&body, name, "uv");
+        } else if lhs.contains("sampler") {
+            body = replace_ident(&body, name, "Texture");
+        }
+    }
+    let body = rewrite_saturate(&types(&body), 64)?;
+    // D3DX matrices arrive in row-major order, uploaded as GLSL columns.
+    // Reversing the product accounts for this transpose.
+    if body.contains("mul(") || body.contains("mul ") {
+        declarations.push_str("vec4 mul(mat4 a, vec4 b) { return b * a; }\nvec4 mul(vec4 a, mat4 b) { return b * a; }\nmat4 mul(mat4 a, mat4 b) { return b * a; }\n");
+    }
+    let derivatives = if body.contains("dFdx") || body.contains("dFdy") {
+        "#extension GL_OES_standard_derivatives : enable\n"
+    } else {
+        ""
+    };
+    Some(format!(
+        "#version 100\n{derivatives}precision mediump float;
+varying lowp vec2 uv;
+uniform sampler2D Texture;
+uniform float TIME;
+uniform float TIME_DELTA;
+uniform vec2 TEXTURE_SIZE;
+{declarations}vec4 tanitaPixel() {{
+{body}
+}}
+void main() {{ gl_FragColor = tanitaPixel(); }}
+"
+    ))
+}
 
-    let mut out = String::from(
-        "#version 100\n\
-         precision mediump float;\n\
-         varying lowp vec2 uv;\n\
-         uniform sampler2D Texture;\n\
-         uniform float TIME;\n\
-         uniform float TIME_DELTA;\n\
-         uniform vec2 TEXTURE_SIZE;\n",
-    );
-    for (ty, name) in uniforms {
-        out.push_str(&format!("uniform {ty} {name};\n"));
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const MULTI: &str = r#"
+        texture frame : TEXTURE;
+        texture mask;
+        sampler image = sampler_state { Texture = <frame>; };
+        sampler coverage = sampler_state { Texture = <mask>; };
+        float clockTime : TIME;
+        float delta : TIME_DELTA;
+        float2 size : TEXTURE_SIZE;
+        float3 tint;
+        float4x4 transform;
+        float4 other() : COLOR { return float4(0.0); }
+        half4 shade(float2 tc : TEXCOORD0) : COLOR {
+            half4 c = tex2D(image,tc); if (c.a < delta) return c;
+            c.rgb *= tint * tex2D(coverage,tc + 1.0/size).r;
+            return mul(saturate(c * frac(clockTime)), transform);
+        }
+        technique RenderLarge {pass P {PixelShader = compile ps_2_0 other();}}
+        technique   Render {pass P {PixelShader = compile ps_2_0 shade();}}
+    "#;
+    #[test]
+    fn exact_technique_semantics_and_bindings() {
+        let glsl = translate_fx_to_glsl(MULTI, "Render", &["mask"]).unwrap();
+        for part in [
+            "uniform sampler2D mask;",
+            "texture2D(Texture,uv)",
+            "texture2D(mask,uv + 1.0/TEXTURE_SIZE)",
+            "if (c.a < TIME_DELTA) return c;",
+            "fract(TIME)",
+            "vec4 mul(vec4 a, mat4 b)",
+            "uniform vec3 tint;",
+        ] {
+            assert!(glsl.contains(part), "{glsl}");
+        }
+        assert!(!glsl.contains("return vec4(0.0)"));
+        assert!(translate_fx_to_glsl(MULTI, "Missing", &[]).is_none());
+        assert!(
+            translate_fx_to_glsl(&MULTI.replace("shade();", "missing();"), "Render", &[]).is_none()
+        );
     }
-    out.push_str("void main() {\n");
-    for line in translated_lines {
-        out.push_str(&line);
-        out.push('\n');
+    #[test]
+    fn nested_expressions_and_named_sampler() {
+        let src = "sampler2D s; float4 ps_main(float2 uv:TEXCOORD0):COLOR{return saturate(saturate(tex2D(s,uv)));}";
+        let glsl = translate_fx_to_glsl(src, "Render", &["s"]).unwrap();
+        assert!(glsl.contains("clamp(clamp(texture2D(s,uv)"));
+        assert!(glsl.contains("uniform sampler2D s;"));
+        assert!(
+            translate_fx_to_glsl(
+                &src.replace(
+                    "tex2D(s,uv)",
+                    &format!("{}1.0{}", "saturate(".repeat(80), ")".repeat(80))
+                ),
+                "Render",
+                &[]
+            )
+            .is_none()
+        );
     }
-    out.push_str("}\n");
-    Some(out)
 }

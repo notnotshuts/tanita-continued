@@ -30,6 +30,7 @@ pub enum EffectUniform {
     Float(f32),
     Int(i32),
     Vec2([f32; 2]),
+    Vec3([f32; 3]),
     Vec4([f32; 4]),
     Mat4([f32; 16]),
 }
@@ -410,7 +411,15 @@ impl SpriteBatch {
         self.yuv_material.as_ref()
     }
     fn compile_effect(&mut self, span: &EffectSpan) -> Option<Material> {
-        let mut cache_key = span.key.clone();
+        // Both shader source and binding layout can change between draws.
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        span.fragment.hash(&mut hash);
+        for (name, value) in &span.uniforms {
+            name.hash(&mut hash);
+            std::mem::discriminant(value).hash(&mut hash);
+        }
+        let mut cache_key = format!("{}#{:x}", span.key, hash.finish());
         if !span.textures.is_empty() {
             cache_key.push('|');
             for t in &span.textures {
@@ -438,6 +447,7 @@ impl SpriteBatch {
                 EffectUniform::Float(_) => UniformType::Float1,
                 EffectUniform::Int(_) => UniformType::Int1,
                 EffectUniform::Vec2(_) => UniformType::Float2,
+                EffectUniform::Vec3(_) => UniformType::Float3,
                 EffectUniform::Vec4(_) => UniformType::Float4,
                 EffectUniform::Mat4(_) => UniformType::Mat4,
             };
@@ -462,6 +472,9 @@ impl SpriteBatch {
             }
             Err(err) => {
                 eprintln!("effect shader '{}' disabled: {err}", span.key);
+                if self.bad_effects.len() >= 32 {
+                    self.bad_effects.clear();
+                }
                 self.bad_effects.insert(cache_key);
                 None
             }
@@ -584,6 +597,7 @@ impl SpriteBatch {
                     EffectUniform::Float(v) => mat.set_uniform(name, *v),
                     EffectUniform::Int(v) => mat.set_uniform(name, *v),
                     EffectUniform::Vec2(v) => mat.set_uniform(name, *v),
+                    EffectUniform::Vec3(v) => mat.set_uniform(name, *v),
                     EffectUniform::Vec4(v) => mat.set_uniform(name, *v),
                     EffectUniform::Mat4(v) => mat.set_uniform(name, Mat4::from_cols_array(v)),
                 }

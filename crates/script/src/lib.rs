@@ -110,6 +110,7 @@ pub enum ScriptUniform {
     Float(f32),
     Int(i32),
     Vec2([f32; 2]),
+    Vec3([f32; 3]),
     Vec4([f32; 4]),
     Mat4([f32; 16]),
 }
@@ -306,14 +307,6 @@ impl Session {
         }
         let raw_bytes = std::fs::read(&candidate)?;
         let raw_source = String::from_utf8_lossy(&raw_bytes).into_owned();
-        let fragment = if is_fx {
-            let Some(glsl) = fx::translate_fx_to_glsl(&raw_source, technique) else {
-                return Ok(false);
-            };
-            glsl
-        } else {
-            raw_source
-        };
         let mut uniforms = Vec::new();
         let mut textures = Vec::new();
         let push_seq_tex = |name: String,
@@ -323,6 +316,9 @@ impl Session {
                             textures: &mut Vec<ScriptEffectTexture>,
                             uniforms: &mut Vec<(String, ScriptUniform)>|
          -> PyResult<()> {
+            if matches!(name.as_str(), "Texture" | "_ScreenTexture") {
+                return Err(PyValueError::new_err("reserved texture binding"));
+            }
             let img = match index {
                 Some(i) => seq.call_method1("_current_image", (i,))?,
                 None => seq.call_method0("_current_image")?,
@@ -379,13 +375,37 @@ impl Session {
             } else if let Ok(vec) = v.extract::<Vector>() {
                 uniforms.push((name, ScriptUniform::Vec2([vec.x, vec.y])));
             } else if let Ok(seq) = v.extract::<Vec<f32>>() {
-                if seq.len() == 4 {
+                if seq.len() == 2 {
+                    uniforms.push((name, ScriptUniform::Vec2([seq[0], seq[1]])));
+                } else if seq.len() == 3 {
+                    uniforms.push((name, ScriptUniform::Vec3([seq[0], seq[1], seq[2]])));
+                } else if seq.len() == 4 {
                     uniforms.push((name, ScriptUniform::Vec4([seq[0], seq[1], seq[2], seq[3]])));
                 } else if seq.len() == 16 {
                     let mut m = [0.0f32; 16];
                     m.copy_from_slice(&seq);
                     uniforms.push((name, ScriptUniform::Mat4(m)));
                 }
+            }
+        }
+        let fragment = if is_fx {
+            let Some(glsl) = fx::translate_fx_to_glsl(
+                &raw_source,
+                technique,
+                &textures.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            ) else {
+                return Ok(false);
+            };
+            glsl
+        } else {
+            raw_source
+        };
+        // D3DX permits a vec2 or a sequence size to feed a four-component uniform.
+        for (name, value) in &mut uniforms {
+            if let ScriptUniform::Vec2([x, y]) = *value
+                && fragment.contains(&format!("uniform vec4 {name};"))
+            {
+                *value = ScriptUniform::Vec4([x, y, 0., 0.]);
             }
         }
         self.effect_stack.push(ScriptEffectSpan {
@@ -813,12 +833,12 @@ fn fx_translator_and_compressed_draw_and_rmul() {
         }
         technique Render { pass P0 { PixelShader = compile ps_2_0 ps_tint(); } }
     ";
-    let glsl = fx::translate_fx_to_glsl(hlsl, "Render").unwrap();
+    let glsl = fx::translate_fx_to_glsl(hlsl, "Render", &[]).unwrap();
     assert!(glsl.contains("uniform float gain;"));
     assert!(glsl.contains("texture2D(Texture, uv)"));
     assert!(glsl.contains("clamp(mix("));
     assert!(glsl.contains("gl_FragColor ="));
-    assert!(fx::translate_fx_to_glsl("PixelShader = asm { ps_1_1 };", "Render").is_none());
+    assert!(fx::translate_fx_to_glsl("PixelShader = asm { ps_1_1 };", "Render", &[]).is_none());
 
     Python::attach(|py| {
         let m = PyModule::new(py, "Tanita2").unwrap();
@@ -871,6 +891,16 @@ fn fx_translator_and_compressed_draw_and_rmul() {
                 None,
             )
             .unwrap();
+        for name in ["Texture", "_ScreenTexture"] {
+            params.set_item(name, &seq).unwrap();
+            assert!(
+                session
+                    ._begin_effect(path.to_str().unwrap(), "Render", &params)
+                    .is_err()
+            );
+            params.del_item(name).unwrap();
+        }
+        params.set_item("rgb", [0.1f32, 0.2, 0.3]).unwrap();
         params.set_item("gTex", &seq).unwrap();
         params
             .set_item("gOther", ("gOtherSize", 0i64, &seq))
@@ -881,6 +911,12 @@ fn fx_translator_and_compressed_draw_and_rmul() {
                 .unwrap()
         );
         let span = session.effect_stack.pop().unwrap();
+        assert!(span.fragment.contains("texture2D(gTex, uv)"));
+        assert!(
+            span.uniforms
+                .iter()
+                .any(|(k, u)| k == "rgb" && matches!(u, ScriptUniform::Vec3(_)))
+        );
         assert_eq!(span.textures.len(), 2);
         assert_eq!(span.textures[0].format, PixelFormat::Dxt3);
         assert!(
