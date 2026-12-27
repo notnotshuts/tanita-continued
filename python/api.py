@@ -1164,7 +1164,8 @@ class Sequence:
                 self._c_frame = frame % fc
             elif is_over:
                 self._c_frame = 0 if rev else fc - 1
-                self.stop()
+                self._c_is_playing = False
+                self._phase = 0.0
             else:
                 self._c_frame = frame
             if self._video_sound is not None and self._c_is_playing:
@@ -1182,8 +1183,6 @@ class Sequence:
                 for idx in played:
                     if idx in self._frame_sounds:
                         snd = _random.choice(self._frame_sounds[idx])
-                        if owner is not None:
-                            snd.position = owner.absolute_position
                         snd.rewind()
                         snd.play()
         imgs = self._images

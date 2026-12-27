@@ -1063,22 +1063,26 @@ except AttributeError:
     pass
 assert _fu_objs[2].sequence is None and _fu_objs[3].sequence is None
 
-# Sequence: is_over clears on next render(), reversed frame=0 mirrors and stops, stop() rewinds frame sounds.
+# Sequence: natural end leaves frame sounds playing, preserves local position, is_over clears on next render(), reversed frame=0 mirrors and stops, stop() rewinds frame sounds.
 _seq_anim = t.AnimatedObject()
+_seq_anim.position = t.vec2(100, 200)
 _seq_anim.add_sound("s", str(root / "switch.wav"))
+_fsnd = _seq_anim.sounds["s"]
+_fsnd.position = t.vec2(5, 6)
 _seq_anim.add_sound_sequence("clip", root / "lens", (0, 1, 2), ((0, "s"),))
 _seq = _seq_anim.sequences["clip"]
 _seq.fps = 24
 _seq.play()
+_seq.render(1 / 24.0, _seq_anim)
+assert _fsnd.is_playing and _fsnd.position == t.vec2(5, 6)
 _seq.render(1.0, _seq_anim)
-assert _seq.is_over and not _seq.is_playing
+assert _seq.is_over and not _seq.is_playing and _fsnd.is_playing
 _seq.render(0.0, _seq_anim)
 assert not _seq.is_over
 _seq.reversed = True
 _seq.play()
 _seq.frame = 0
 assert _seq.frame == _seq.frame_count - 1 and not _seq.is_playing
-_fsnd = _seq_anim.sounds["s"]
 _fsnd.prolonged = False
 _fsnd.play()
 assert _fsnd.is_playing

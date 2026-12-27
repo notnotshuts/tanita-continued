@@ -432,13 +432,15 @@ async fn run_player() -> Result<(), Box<dyn std::error::Error>> {
         let audio_frames = ((dt * 48_000.0).round() as usize).clamp(1, 48_000);
         #[cfg(feature = "audio")]
         if let Some(q) = &audio {
-            if q.size() < 9600 * 4 {
-                let mix_n = if q.size() < 3200 * 4 {
-                    audio_frames.max(1600)
-                } else {
-                    audio_frames
-                };
-                q.queue_audio(&rt.mix_audio(mix_n)?)?;
+            // Stereo f32 = 8 bytes/frame. Mix every frame so Sound.is_over pulses once.
+            let mix_n = if q.size() == 0 {
+                audio_frames.max(1024)
+            } else {
+                audio_frames
+            };
+            let pcm = rt.mix_audio(mix_n)?;
+            if q.size() < 9600 * 8 {
+                q.queue_audio(&pcm)?;
             }
         } else {
             let _ = rt.mix_audio(audio_frames)?;
