@@ -1,6 +1,7 @@
 """Python conveniences built over native Tanita2 types."""
 from collections import OrderedDict as _OrderedDict
 import gc as _gc
+import heapq as _heapq
 import math as _math
 from pathlib import Path as _Path
 import random as _random
@@ -776,10 +777,10 @@ class _ArchiveFrames:
         key = (self.directory, index, self.kind)
         item = _ARCHIVE_CACHE.get(key)
         if item is None:
-            w, h, _, _, rgba = _archive_texture(session, self.directory, index, self.kind)
-            if len(rgba) > _ARCHIVE_IMAGE_LIMIT:
+            w, h, _, _, fmt, data = _archive_texture_raw(session, self.directory, index, self.kind)
+            if len(data) > _ARCHIVE_IMAGE_LIMIT:
                 raise ValueError("frame exceeds 64 MiB")
-            item = (w, h, rgba, _alloc_tex_id())
+            item = (w, h, data, _alloc_tex_id(), fmt)
             _ARCHIVE_CACHE.put(key, item, min(_ARCHIVE_GLOBAL_BUDGET, _ARCHIVE_IMAGE_LIMIT))
         self.image = item
         self.index = index
@@ -847,11 +848,11 @@ class Sequence:
             path = directory / f"{index}.dds"
             if not path.is_file():
                 path = directory / f"{index}.png"
-            w, h, bw, bh, rgba = _texture(str(path))
-            total += len(rgba)
+            w, h, bw, bh, fmt, data = _texture_raw(str(path))
+            total += len(data)
             if total > 64 << 20:
                 raise ValueError("sequence exceeds 64 MiB")
-            item = (w, h, rgba, _alloc_tex_id())
+            item = (w, h, data, _alloc_tex_id(), fmt)
             seen[index] = item
             images.append(item)
             if first_bounds is None:
@@ -878,22 +879,22 @@ class Sequence:
             if index in seen:
                 images.append(seen[index])
                 continue
-            w, h, bw, bh, rgba = _archive_texture(session, dir_hash, index, kind)
+            w, h, bw, bh, fmt, data = _archive_texture_raw(session, dir_hash, index, kind)
             if first_bounds is None:
                 first_bounds = (bw, bh)
-            total += len(rgba)
+            total += len(data)
             if total > eager_limit:
-                if len(rgba) > _ARCHIVE_IMAGE_LIMIT:
+                if len(data) > _ARCHIVE_IMAGE_LIMIT:
                     raise ValueError("frame exceeds 64 MiB")
                 if _ARCHIVE_IMAGE_LIMIT >= _ARCHIVE_EAGER_LIMIT:
                     budget = min(_ARCHIVE_GLOBAL_BUDGET, _ARCHIVE_IMAGE_LIMIT)
                     for idx, cached in seen.items():
                         _ARCHIVE_CACHE.put((dir_hash, idx, kind), cached, budget)
-                    _ARCHIVE_CACHE.put((dir_hash, index, kind), (w, h, rgba, _alloc_tex_id()), budget)
+                    _ARCHIVE_CACHE.put((dir_hash, index, kind), (w, h, data, _alloc_tex_id(), fmt), budget)
                 self._images = _ArchiveFrames(self.frames, dir_hash, kind)
                 self.bounding_box = vec2(*first_bounds)
                 return
-            item = (w, h, rgba, _alloc_tex_id())
+            item = (w, h, data, _alloc_tex_id(), fmt)
             seen[index] = item
             images.append(item)
         self._images = tuple(images)
@@ -913,12 +914,31 @@ class Sequence:
         bb = self.__dict__["bounding_box"]
         self._quad = self._corners(bb.x, bb.y, owner, position)
 
+    def _current_image(self, index=None):
+        imgs = self._images
+        if not imgs:
+            return None
+        f = self.__dict__["frame"] if index is None else int(index)
+        if not 0 <= f < len(imgs):
+            return None
+        img = imgs[f]
+        if len(img) == 5:
+            return img
+        if len(img) == 4:
+            return (*img, 0)
+        return (*img, 0, 0)
+
     def _submit(self, image, owner, position=None, yuv=False):
-        if len(image) == 4:
+        n = len(image)
+        if n == 5:
+            w, h, rgba, tex_id, fmt = image
+        elif n == 4:
             w, h, rgba, tex_id = image
+            fmt = 1 if yuv else 0
         else:
             w, h, rgba = image
             tex_id = 0
+            fmt = 1 if yuv else 0
         sd = self.__dict__
         bb = sd["bounding_box"]
         # DDS padding belongs to the texture quad, not to the hit box.
@@ -928,7 +948,7 @@ class Sequence:
         if sd["visible"] and opacity > 0:
             if (w, h) != (bb.x, bb.y):
                 quad = self._corners(w, h, owner, position)
-            session._draw(rgba, (w, h), quad, opacity, sd["layer"], yuv, tex_id)
+            session._draw(rgba, (w, h), quad, opacity, sd["layer"], yuv, tex_id, None, fmt)
 
     def is_inside(self, point):
         if not self.visible or not self._quad:
@@ -1472,6 +1492,28 @@ def _escape_block(a, b, outer, blocks, trapped):
             return p
 
 
+def _escape_outside(a, outer, blocks):
+    # Match PathFindRegion_.cpp recovery when the actor starts outside the walk polygon.
+    candidates = []
+    edges, _ = outer
+    for x, y, x2, y2, *_ in edges:
+        dx, dy = x2 - x, y2 - y
+        length = _math.hypot(dx, dy)
+        if not length:
+            continue
+        t = max(0.0, min(1.0, ((a.x - x) * dx + (a.y - y) * dy) / (length * length)))
+        for u in (t, 0.0, 1.0):
+            px, py = x + u * dx, y + u * dy
+            for sign in (-1.0, 1.0):
+                cx = px - sign * dy / length * 0.25
+                cy = py + sign * dx / length * 0.25
+                candidates.append((_math.hypot(cx - a.x, cy - a.y), cx, cy))
+    for _, cx, cy in sorted(candidates, key=lambda item: item[0]):
+        if _point_in_poly(cx, cy, outer) and not any(_point_in_poly(cx, cy, poly) for poly in blocks):
+            return vec2(cx, cy)
+    return None
+
+
 def _corner_route(a, b, outer, blocks, clear):
     # A thin corridor can fall between every grid row. Try a bounded
     # visibility graph around polygon corners, checking each full segment.
@@ -1533,18 +1575,17 @@ class PathFindRegion(Region):
             q = p - node.position
             rad = _math.radians(node.rotation)
             c, s = _math.cos(rad), _math.sin(rad)
-            p = vec2((c*q.x + s*q.y) / node.scale.x, (c*q.y - s*q.x) / node.scale.y)
+            sx = node.scale.x if node.scale.x != 0 else 1.0
+            sy = node.scale.y if node.scale.y != 0 else 1.0
+            p = vec2((c*q.x + s*q.y) / sx, (c*q.y - s*q.x) / sy)
         return p + self.position
 
     def find_path(self, a, b):
-        from collections import deque
         result = Path()
         if not (_math.isfinite(a.x) and _math.isfinite(a.y) and _math.isfinite(b.x) and _math.isfinite(b.y)):
             return result
         outer = _poly_data(self)
         if outer is None:
-            return result
-        if not _point_in_poly(a.x, a.y, outer):
             return result
         blocks = []
         trapped = []
@@ -1560,6 +1601,12 @@ class PathFindRegion(Region):
                     continue
                 trapped.append(block)
             blocks.append(block)
+        if not _point_in_poly(a.x, a.y, outer):
+            exit_point = _escape_outside(a, outer, blocks)
+            if exit_point is not None:
+                result.push(self._route_point(a))
+                result.push(self._route_point(exit_point))
+            return result
         if trapped:
             exit_point = _escape_block(a, b, outer, blocks, trapped)
             if exit_point is not None:
@@ -1579,14 +1626,27 @@ class PathFindRegion(Region):
             result.push(self._route_point(b))
             return result
         step = 4
-        goal = (round((b.x - a.x) / step), round((b.y - a.y) / step))
-        todo = deque([(0, 0)])
-        prev = {(0, 0): None}
-        pts = {(0, 0): a}
-        while todo and len(prev) <= 65536:
-            cell = todo.popleft()
+        gx, gy = round((b.x - a.x) / step), round((b.y - a.y) / step)
+        # 8-directional A* matching PathFindRegion_.cpp (MicroPather costs).
+        moves = (
+            (1, 0, 1.0), (-1, 0, 1.0),
+            (0, 1, 2.0), (0, -1, 2.0),
+            (1, 1, 1.4), (-1, 1, 1.4), (1, -1, 1.4), (-1, -1, 1.4),
+        )
+        start = (0, 0)
+        g_cost = {start: 0.0}
+        prev = {start: None}
+        pts = {start: a}
+        closed = set()
+        open_heap = [(max(abs(gx), abs(gy)), 0.0, start)]
+        while open_heap and len(prev) <= 65536:
+            _, cg, cell = _heapq.heappop(open_heap)
+            if cell in closed:
+                continue
+            closed.add(cell)
             cp = pts[cell]
-            if abs(cell[0] - goal[0]) <= 1 and abs(cell[1] - goal[1]) <= 1 and clear(cp, b):
+            cx, cy = cell
+            if abs(cx - gx) <= 1 and abs(cy - gy) <= 1 and clear(cp, b):
                 chain = []
                 cur = cell
                 while cur is not None:
@@ -1598,15 +1658,26 @@ class PathFindRegion(Region):
                 for p in _straighten(chain, clear):
                     result.push(self._route_point(p))
                 break
-            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-                nxt = (cell[0] + dx, cell[1] + dy)
-                if nxt in prev:
+            for dx, dy, move_cost in moves:
+                nxt = (cx + dx, cy + dy)
+                if nxt in closed:
                     continue
-                np = a + vec2(nxt[0] * step, nxt[1] * step)
-                if _point_in_poly(np.x, np.y, outer) and not any(_point_in_poly(np.x, np.y, blk) for blk in blocks) and clear(cp, np):
-                    prev[nxt] = cell
+                ng = cg + move_cost
+                old_g = g_cost.get(nxt)
+                if old_g is not None and ng >= old_g:
+                    continue
+                np = pts.get(nxt)
+                if np is None:
+                    np = a + vec2(nxt[0] * step, nxt[1] * step)
+                    if not _point_in_poly(np.x, np.y, outer) or any(_point_in_poly(np.x, np.y, blk) for blk in blocks):
+                        continue
                     pts[nxt] = np
-                    todo.append(nxt)
+                if not clear(cp, np):
+                    continue
+                g_cost[nxt] = ng
+                prev[nxt] = cell
+                h = max(abs(nxt[0] - gx), abs(nxt[1] - gy))
+                _heapq.heappush(open_heap, (ng + h, ng, nxt))
         if not result:
             for p in _corner_route(a, b, outer, blocks, clear):
                 result.push(self._route_point(p))
@@ -1653,22 +1724,22 @@ class LayerImage(GameObject):
 
     def load_image(self, path, compressed=True):
         if _is_archive_id(path):
-            w, h, bw, bh, rgba = _archive_texture(
+            w, h, bw, bh, fmt, data = _archive_texture_raw(
                 session, _resolve_dir_hash(path.path), None, int(path.kind)
             )
-            self.sequence = Sequence(path, (rgba,))
+            self.sequence = Sequence(path, (data,))
             self.sequence.bounding_box = vec2(bw, bh)
-            self.sequence._images = ((w, h, rgba, _alloc_tex_id()),)
+            self.sequence._images = ((w, h, data, _alloc_tex_id(), fmt),)
             return
         if isinstance(path, ResourceId):
             path = path.path
-        self.direct_load_image(path, compressed)
+        self.direct_load_image(_resolve_path(path), compressed)
 
     def direct_load_image(self, path, compressed=True):
-        w, h, bw, bh, rgba = _texture(str(path))
-        self.sequence = Sequence(path, (rgba,))
+        w, h, bw, bh, fmt, data = _texture_raw(str(_resolve_path(path)))
+        self.sequence = Sequence(path, (data,))
         self.sequence.bounding_box = vec2(bw, bh)
-        self.sequence._images = ((w, h, rgba, _alloc_tex_id()),)
+        self.sequence._images = ((w, h, data, _alloc_tex_id(), fmt),)
 
     def update(self, dt):
         self.begin_update()
@@ -1722,7 +1793,7 @@ class TextRenderObject(GameObject):
                 if not first_bounds[0]:
                     first_bounds = (bw, bh)
         else:
-            directory = _Path(directory_path.path if isinstance(directory_path, ResourceId) else directory_path)
+            directory = _resolve_path(directory_path.path if isinstance(directory_path, ResourceId) else directory_path)
             for i in range(len(widths)):
                 p = directory / f"{i}.dds"
                 if not p.is_file():

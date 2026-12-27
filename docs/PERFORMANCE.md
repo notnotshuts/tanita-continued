@@ -112,3 +112,20 @@ Linux x86_64, AMD EPYC 7713, CPython 3.12, один и тот же release-мо�
 | `Location04` (60 к.) | 6,91 мс | 6,92 мс | **6,99 мс** (`p95 10,13`, 143,1 FPS) |
 | `Interface_authors` (60 к.) | 14,74 мс | 9,15 мс | **10,25 мс** (`p95 13,64`, 97,6 FPS) |
 | Xvfb `tanita-play --bench` | `7,01 / p95 16,49 / total 9,53` | `6,55 / p95 9,94 / total 8,53` | **`7,05 / p95 11,34 / total 8,95`** (141,8 FPS) |
+
+## 2026-12-27 · T31 (нативный S3TC/DXT1/3/5, `.fx` → GLSL, вложенные эффекты, 100% opcodes Py2.4, 8-way A*)
+
+Изменения: `resources::compressed_dds` и `decode_s3tc` для прямого хранения/передачи DXT1/DXT3/DXT5; загрузка на GPU через OpenGL `glCompressedTexImage2D` (с программным откатом при отсутствии `GL_EXT_texture_compression_s3tc` и на macOS/iOS/WASM); транслятор HLSL `.fx` → GLSL ES 1.00 (`crates/script/src/fx.rs`), вложенные `EffectSpan` с привязкой текстур и пересчётом `cmd_to_mesh`, лимит очереди `16 384`, `high_dpi: true`; недостающие опкоды Py2.4 (`STOP_CODE`, `PRINT_EXPR`, `PRINT_ITEM_TO`, `PRINT_NEWLINE_TO`), `EXTENDED_ARG`-цепочки, корректный unwind `try/finally` (`return`/`break`/`continue`), шимы `apply`/`reduce`/`intern`/`unichr`/`buffer`/`StandardError`/`reload`/`StringIO`/`cStringIO`/`types.*`, `vec2.__rmul__`; 8-направленный A* и `_escape_outside` в `PathFindRegion`.
+
+| Метрика | VM05 + atlas | T31 (нативный S3TC) | Изменение к T29 |
+|---|---:|---:|---:|
+| RSS `Launcher` | 167,4 МиБ | **129,9 МиБ** (`cache 7,6 МиБ`) | **−57%** (от 305,4 МиБ) |
+| RSS `Location04` (solo) | 248,5 МиБ | **237,9 МиБ** (`cache 8,0 МиБ`) | **−67%** (от 722,5 МиБ) |
+| Пик RSS `Location04` (solo) | 248,2 МиБ | **237,7 МиБ** | **−67%**, без пика загрузки |
+| `Launcher` (60 к.) | 5,41 мс (`p95 7,51`) | **5,92 мс** (`p95 8,39`, 168,9 FPS) | — |
+| `Location00` (60 к.) | 5,77 мс (`p95 8,73`) | **3,45 мс** (`p95 15,69`, 289,9 FPS) | **−49%** (от 6,72 мс) |
+| `Location04` (solo, 60 к.) | 6,99 мс (`p95 10,13`) | **2,05 мс** (`p95 24,96`, 486,8 FPS) | **−70%** по медиане |
+| `Interface_authors` (после `Location04`, 60 к.) | 10,25 мс (`p95 13,64`) | **11,46 мс** (`p95 18,59`, 87,3 FPS) | — |
+| Xvfb `tanita-play --bench` (`Launcher`, llvmpipe) | `7,05 / p95 11,34 / total 8,95` | **`7,11 / p95 13,07 / total 9,05`** | **140,6 est. CPU FPS** |
+
+Скриншот `1024×768` под Mesa/llvmpipe Xvfb (`glCompressedTexImage2D` DXT3) проверен визуально: текстуры, шрифты, кнопки и курсор без артефактов.

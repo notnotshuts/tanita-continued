@@ -1,7 +1,10 @@
 """Clean-room Python 2.4 .pyc marshal loader, bytecode VM, and Scripts*.pak booter."""
 import builtins as _builtins
+import functools as _functools
+import importlib as _importlib
 import importlib.abc as _abc
 import importlib.util as _util
+import io as _io
 import math as _math
 import operator as _op
 from pathlib import Path as _Path
@@ -215,6 +218,7 @@ def _py2_locals():
 _PY2_BUILTINS = {
     "ord": _py2_ord,
     "chr": _py2_chr,
+    "unichr": chr,
     "eval": _py2_eval,
     "globals": _py2_globals,
     "locals": _py2_locals,
@@ -223,6 +227,12 @@ _PY2_BUILTINS = {
     "basestring": str,
     "long": int,
     "file": open,
+    "buffer": memoryview,
+    "StandardError": Exception,
+    "apply": lambda f, a=(), kw=None: f(*a, **(kw or {})),
+    "reduce": _functools.reduce,
+    "intern": _sys.intern,
+    "reload": _importlib.reload,
     "cmp": lambda a, b: (a > b) - (a < b),
 }
 
@@ -461,6 +471,46 @@ def _exec_code(code, globals_ns, locals_ns, fast_locals=None, cells=None, is_gen
 
     def _run_inner():
         nonlocal ip, exc_info
+
+        def _unwind_return(val):
+            nonlocal ip
+            for idx in range(len(blocks) - 1, -1, -1):
+                if blocks[idx][0] == 122:
+                    _, target, height = blocks[idx]
+                    del blocks[idx:]
+                    del stack[height:]
+                    stack.append(("__RETURN__", val))
+                    ip = target
+                    return False
+            return True
+
+        def _unwind_break():
+            nonlocal ip
+            while blocks:
+                kind, target, height = blocks.pop()
+                del stack[height:]
+                if kind == 122:
+                    stack.append(("__BREAK__", None))
+                    ip = target
+                    return
+                if kind == 120:
+                    ip = target
+                    return
+
+        def _unwind_continue(target):
+            nonlocal ip
+            for idx in range(len(blocks) - 1, -1, -1):
+                kind, btarget, height = blocks[idx]
+                if kind == 122:
+                    del blocks[idx:]
+                    del stack[height:]
+                    stack.append(("__CONTINUE__", target))
+                    ip = btarget
+                    return
+                if kind == 120:
+                    break
+            ip = target
+
         while ip < n_data:
             try:
                 op = bc[ip]
@@ -469,7 +519,7 @@ def _exec_code(code, globals_ns, locals_ns, fast_locals=None, cells=None, is_gen
                 if op >= 90:
                     arg = bc[ip] | (bc[ip + 1] << 8)
                     ip += 2
-                    if op == 143:  # EXTENDED_ARG
+                    while op == 143:  # EXTENDED_ARG
                         op = bc[ip]
                         ip += 1
                         arg = (arg << 16) | bc[ip] | (bc[ip + 1] << 8)
@@ -498,9 +548,12 @@ def _exec_code(code, globals_ns, locals_ns, fast_locals=None, cells=None, is_gen
                     fast_locals[arg] = stack.pop()
                 elif op == 83:  # RETURN_VALUE
                     val = stack.pop()
-                    if is_gen:
-                        return
-                    return val
+                    if _unwind_return(val):
+                        if is_gen:
+                            return
+                        return val
+                elif op == 0:  # STOP_CODE
+                    break
                 elif op == 111:  # JUMP_IF_FALSE (does NOT pop in Py2.4!)
                     if not stack[-1]:
                         ip += arg
@@ -566,17 +619,23 @@ def _exec_code(code, globals_ns, locals_ns, fast_locals=None, cells=None, is_gen
                     del obj[key]
                 elif op == 68:  # GET_ITER
                     stack[-1] = iter(stack[-1])
+                elif op == 70:  # PRINT_EXPR
+                    val = stack.pop()
+                    if val is not None:
+                        print(repr(val), file=_sys.stdout)
                 elif op == 71:  # PRINT_ITEM
                     print(stack.pop(), end=" ", file=_sys.stdout)
                 elif op == 72:  # PRINT_NEWLINE
                     print(file=_sys.stdout)
+                elif op == 73:  # PRINT_ITEM_TO
+                    stream = stack.pop()
+                    val = stack.pop()
+                    print(val, end=" ", file=_sys.stdout if stream is None else stream)
+                elif op == 74:  # PRINT_NEWLINE_TO
+                    stream = stack.pop()
+                    print(file=_sys.stdout if stream is None else stream)
                 elif op == 80:  # BREAK_LOOP
-                    while blocks:
-                        kind, target, height = blocks.pop()
-                        del stack[height:]
-                        if kind == 120:
-                            ip = target
-                            break
+                    _unwind_break()
                 elif op == 82:  # LOAD_LOCALS
                     stack.append(locals_ns)
                 elif op == 84:  # IMPORT_STAR
@@ -615,11 +674,20 @@ def _exec_code(code, globals_ns, locals_ns, fast_locals=None, cells=None, is_gen
                     top = stack.pop()
                     if top is None:
                         continue
-                    if isinstance(top, tuple) and len(top) == 2 and top[0] == "__RETURN__":
-                        return top[1]
-                    if isinstance(top, tuple) and len(top) == 2 and top[0] == "__CONTINUE__":
-                        ip = top[1]
-                        continue
+                    if isinstance(top, tuple) and len(top) == 2:
+                        tag, payload = top
+                        if tag == "__RETURN__":
+                            if _unwind_return(payload):
+                                if is_gen:
+                                    return
+                                return payload
+                            continue
+                        if tag == "__BREAK__":
+                            _unwind_break()
+                            continue
+                        if tag == "__CONTINUE__":
+                            _unwind_continue(payload)
+                            continue
                     if isinstance(top, type) and issubclass(top, BaseException):
                         val = stack.pop()
                         tb = stack.pop()
@@ -701,7 +769,7 @@ def _exec_code(code, globals_ns, locals_ns, fast_locals=None, cells=None, is_gen
                 elif op == 113:  # JUMP_ABSOLUTE
                     ip = arg
                 elif op == 119:  # CONTINUE_LOOP
-                    ip = arg
+                    _unwind_continue(arg)
                 elif op in (120, 121, 122):  # SETUP_LOOP / SETUP_EXCEPT / SETUP_FINALLY
                     blocks.append((op, ip + arg, len(stack)))
                 elif op == 126:  # DELETE_FAST
@@ -1265,12 +1333,40 @@ def _install_py2_shims():
         b.file = open
         _sys.modules["__builtin__"] = b
     # Ensure Python 2 builtins are visible to py24 bytecode
-    for k, v in (
-        ("xrange", range), ("unicode", str), ("basestring", str),
-        ("long", int), ("file", open), ("cmp", lambda a, b: (a > b) - (a < b)),
-    ):
-        if not hasattr(_builtins, k):
+    for k, v in _PY2_BUILTINS.items():
+        if k not in ("eval", "globals", "locals", "ord", "chr") and not hasattr(_builtins, k):
             setattr(_builtins, k, v)
+    if "StringIO" not in _sys.modules:
+        sio = _types.ModuleType("StringIO")
+        sio.StringIO = _io.StringIO
+        _sys.modules["StringIO"] = sio
+    if "cStringIO" not in _sys.modules:
+        csio = _types.ModuleType("cStringIO")
+        csio.StringIO = _io.StringIO
+        csio.InputType = _io.StringIO
+        csio.OutputType = _io.StringIO
+        _sys.modules["cStringIO"] = csio
+    for tname, tval in (
+        ("NoneType", type(None)),
+        ("BooleanType", bool),
+        ("IntType", int),
+        ("LongType", int),
+        ("FloatType", float),
+        ("StringType", str),
+        ("UnicodeType", str),
+        ("StringTypes", (str,)),
+        ("TupleType", tuple),
+        ("ListType", list),
+        ("DictType", dict),
+        ("ClassType", type),
+        ("InstanceType", object),
+        ("ObjectType", object),
+        ("TypeType", type),
+        ("SliceType", slice),
+        ("EllipsisType", type(Ellipsis)),
+    ):
+        if not hasattr(_types, tname):
+            setattr(_types, tname, tval)
     if "cPickle" not in _sys.modules:
         _sys.modules["cPickle"] = _pickle
     if "psyco" not in _sys.modules:

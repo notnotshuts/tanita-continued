@@ -129,7 +129,8 @@ assert len(zone) == 4 and zone.is_point_inside(t.vec2(312, 410))
 layer = t.LayerImage()
 layer.load_image(str(root/"assets/coral.dds"))
 assert layer.sequence.bounding_box == t.vec2(3,2)
-assert layer.update(0) == bytes([255,0,0,255])*16
+assert len(layer.update(0)) == 16 and layer.sequence._current_image()[4] == 3
+assert t._texture(str(root/"assets/coral.dds"))[4] == bytes([255,0,0,255])*16
 layer._release()
 assert layer.sequence is None
 
@@ -709,10 +710,10 @@ assert not _hits_rect(detour, 22, 24, 6, 24)
 from unittest.mock import patch
 
 def sample_texture(session, directory, index, kind):
-    return 2, 1, 1, 1, bytes([index]) * 8
+    return 2, 1, 1, 1, 0, bytes([index]) * 8
 
 with patch.object(t, "_ARCHIVE_IMAGE_LIMIT", 8), patch.object(
-    t, "_archive_texture", side_effect=sample_texture
+    t, "_archive_texture_raw", side_effect=sample_texture
 ) as decode:
     clip = t.Sequence("sample", [0, 1, 1, 2])
     clip.load_archive(t.ResourceId(1, 1))
@@ -904,3 +905,119 @@ _gap_walk.block_regions["top"] = _rect_rgn(20, 0, 26, 19)
 _gap_walk.block_regions["bot"] = _rect_rgn(20, 21, 26, 40)
 _gap = list(_gap_walk.find_path(t.vec2(5, 20), t.vec2(55, 20)))
 assert len(_gap) >= 2 and _gap[0] == t.vec2(5, 20) and _gap[-1] == t.vec2(55, 20)
+
+# py24: PRINT_ITEM_TO/PRINT_NEWLINE_TO/PRINT_EXPR/STOP_CODE, try/finally unwinding, shims.
+import io as _io_test, sys as _sys_test, tempfile as _tf_test
+py24._install_py2_shims()
+import StringIO as _sio_mod, cStringIO as _csio_mod, types as _types_mod
+assert _sio_mod.StringIO is _io_test.StringIO and _csio_mod.StringIO is _io_test.StringIO
+assert hasattr(_types_mod, "StringTypes") and hasattr(_types_mod, "ClassType")
+assert py24._PY2_BUILTINS["apply"](lambda a, b, c=0: a + b + c, (1, 2), {"c": 3}) == 6
+assert py24._PY2_BUILTINS["reduce"](lambda a, b: a + b, [1, 2, 3, 4]) == 10
+_buf_io = _io_test.StringIO()
+py24._exec_code(
+    py24.Py24Code(
+        0, 0, 4, 0,
+        bytes([100, 0, 0, 116, 0, 0, 73, 116, 0, 0, 74, 100, 1, 0, 70, 0]),
+        ("hi", 7), ("buf",), (), (), (), "t", "vm_print_stop", 1, b"",
+    ),
+    {"buf": _buf_io}, {},
+)
+assert "hi" in _buf_io.getvalue()
+_tf_log = []
+_tf_ret = py24._exec_code(
+    py24.Py24Code(
+        0, 0, 4, 0,
+        bytes([
+            122, 8, 0,          # 0..3   SETUP_FINALLY -> 11
+            100, 0, 0, 83,      # 3..7   return 99
+            87, 100, 1, 0,      # 7..11  POP_BLOCK; LOAD_CONST None
+            116, 0, 0, 105, 1, 0, 100, 2, 0, 131, 1, 0, 1,  # 11..24 log.append("fin")
+            88, 100, 1, 0, 83,  # 24..29 END_FINALLY; return None
+        ]),
+        (99, None, "fin"), ("log", "append"), (), (), (), "t", "vm_finally_ret", 1, b"",
+    ),
+    {"log": _tf_log}, {},
+)
+assert _tf_ret == 99 and _tf_log == ["fin"]
+_tf_brk = []
+py24._exec_code(
+    py24.Py24Code(
+        0, 0, 4, 0,
+        bytes([
+            120, 30, 0,         # 0..3   SETUP_LOOP -> 33 (past POP_BLOCK)
+            122, 5, 0,          # 3..6   SETUP_FINALLY -> 11
+            80,                 # 6..7   BREAK_LOOP
+            87, 100, 0, 0,      # 7..11  POP_BLOCK; LOAD_CONST None
+            116, 0, 0, 105, 1, 0, 100, 1, 0, 131, 1, 0, 1,  # 11..24 log.append("brk")
+            88,                 # 24..25 END_FINALLY
+            113, 3, 0,          # 25..28 JUMP_ABSOLUTE 3 (never reached)
+            100, 0, 0, 83,      # 28..32 return None
+            87, 100, 0, 0, 83,  # 32..37 POP_BLOCK; return None
+        ]),
+        (None, "brk"), ("log", "append"), (), (), (), "t", "vm_finally_brk", 1, b"",
+    ),
+    {"log": _tf_brk}, {},
+)
+assert _tf_brk == ["brk"]
+_tf_cnt = []
+py24._exec_code(
+    py24.Py24Code(
+        0, 1, 4, 0,
+        bytes([
+            100, 0, 0, 125, 0, 0,  # 0..6   i = 0
+            120, 49, 0,            # 6..9   SETUP_LOOP -> 58 (past POP_TOP; POP_BLOCK)
+            124, 0, 0, 100, 1, 0, 106, 0, 0, 111, 35, 0, 1,  # 9..22 while i < 2: (ip=21+35=56)
+            124, 0, 0, 100, 2, 0, 23, 125, 0, 0,             # 22..32 i += 1
+            122, 4, 0,             # 32..35 SETUP_FINALLY -> 39
+            119, 9, 0,             # 35..38 CONTINUE_LOOP -> 9
+            9,                     # 38..39 NOP
+            116, 0, 0, 105, 1, 0, 124, 0, 0, 131, 1, 0, 1,   # 39..52 log.append(i)
+            88,                    # 52..53 END_FINALLY
+            113, 9, 0,             # 53..56 JUMP_ABSOLUTE -> 9
+            1, 87, 100, 3, 0, 83,  # 56..62 POP_TOP; POP_BLOCK; return None
+        ]),
+        (0, 2, 1, None), ("log", "append"), ("i",), (), (), "t", "vm_finally_cnt", 1, b"",
+    ),
+    {"log": _tf_cnt}, {},
+)
+assert _tf_cnt == [1, 2]
+
+# Navigation: escape from slightly outside walk polygon, 8-way A*, zero-scale guard.
+_out_walk = t.PathFindRegion()
+_out_walk.extend([t.vec2(0, 0), t.vec2(60, 0), t.vec2(60, 40), t.vec2(0, 40)])
+_out_esc = list(_out_walk.find_path(t.vec2(-5, 20), t.vec2(50, 20)))
+assert len(_out_esc) == 2 and _out_walk.is_point_inside(_out_esc[-1])
+_zero_walk = t.PathFindRegion()
+_zero_walk.scale = t.vec2(0, 1)
+assert _zero_walk._route_point(t.vec2(10, 20)) == t.vec2(10, 20)
+_diag_walk = t.PathFindRegion()
+_diag_walk.extend([t.vec2(0, 0), t.vec2(80, 0), t.vec2(80, 80), t.vec2(0, 80)])
+_diag_walk.block_regions["mid"] = _rect_rgn(30, 20, 46, 60)
+_diag_path = list(_diag_walk.find_path(t.vec2(10, 40), t.vec2(70, 40)))
+assert len(_diag_path) >= 3 and not _hits_rect(_diag_path, 30, 46, 20, 60)
+
+# Effects: 2-arg & 4-arg set_effect_sequence with translated .fx file.
+with _tf_test.TemporaryDirectory() as _fx_dir:
+    _fx_path = _tf_test.os.path.join(_fx_dir, "tint.fx") if hasattr(_tf_test, "os") else f"{_fx_dir}/tint.fx"
+    open(_fx_path, "w").write(
+        "float amount;\nsampler2D s0;\n"
+        "float4 ps_main(float2 tc : TEXCOORD0) : COLOR {\n"
+        "  return tex2D(s0, tc) * amount;\n}\n"
+        "technique Render { pass P0 { PixelShader = compile ps_2_0 ps_main(); } }\n"
+    )
+    _fx_obj = t.AnimatedObject()
+    _fx_seq = t.Sequence("fx", 1)
+    _fx_seq.bounding_box = t.vec2(4, 4)
+    _fx_seq._images = ((4, 4, bytes(16), 77, 3),)
+    _fx_obj.sequences["s"] = _fx_seq
+    _fx_obj.states["s"] = t.State("s")
+    _fx_obj.state = "s"
+    _fx_obj.load_effect(_fx_path, "Render")
+    _fx_obj.set_effect_float("amount", 0.5)
+    _fx_obj.set_effect_sequence("s0", _fx_seq)
+    _fx_obj.set_effect_sequence("s1", "s1Size", 0, _fx_seq)
+    _fx_obj.enable_effect = True
+    t.session.begin_frame()
+    _fx_obj.update(0.016)
+    assert t.session.pending_sprites == 1

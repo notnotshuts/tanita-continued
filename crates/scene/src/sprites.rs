@@ -1,7 +1,18 @@
 //! Reusable GPU sprite batcher with stable layer sorting, O(1) LRU texture cache,
-//! GPU YUV420p->RGB conversion shader, and optional GLSL effect passes.
+//! native S3TC (DXT1/DXT3/DXT5) upload with software fallback, GPU YUV420p->RGB
+//! conversion shader, and nested GLSL effect passes with bound textures.
 use macroquad::prelude::*;
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PixelFormat {
+    Rgba8,
+    Yuv420Rgba,
+    Dxt1,
+    Dxt3,
+    Dxt5,
+}
 
 pub struct SpriteCmd<'a> {
     pub key: usize,
@@ -10,7 +21,7 @@ pub struct SpriteCmd<'a> {
     pub uvs: [[f32; 2]; 4],
     pub opacity: f32,
     pub layer: i32,
-    pub is_yuv: bool,
+    pub format: PixelFormat,
     pub pixels: &'a [u8],
 }
 
@@ -24,12 +35,22 @@ pub enum EffectUniform {
 }
 
 #[derive(Clone, Debug)]
+pub struct EffectTexture {
+    pub name: String,
+    pub key: usize,
+    pub size: [u16; 2],
+    pub format: PixelFormat,
+    pub pixels: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
 pub struct EffectSpan {
     pub start: usize,
     pub end: usize,
     pub key: String,
     pub fragment: String,
     pub uniforms: Vec<(String, EffectUniform)>,
+    pub textures: Vec<EffectTexture>,
 }
 
 pub(crate) fn sort_indices(layers: &[i32]) -> Vec<usize> {
@@ -60,9 +81,10 @@ pub struct SpriteBatch {
     spans: Vec<EffectSpan>,
     yuv_material: Option<Material>,
     video_tex: Option<(Texture2D, [u16; 2])>,
+    s3tc_supported: Option<bool>,
     effect_materials: HashMap<String, Material>,
     bad_effects: HashSet<String>,
-    effect_target: Option<RenderTarget>,
+    effect_targets: Vec<RenderTarget>,
     effect_size: (u32, u32),
 }
 
@@ -78,9 +100,10 @@ impl Default for SpriteBatch {
             spans: Vec::new(),
             yuv_material: None,
             video_tex: None,
+            s3tc_supported: None,
             effect_materials: HashMap::new(),
             bad_effects: HashSet::new(),
-            effect_target: None,
+            effect_targets: Vec::new(),
             effect_size: (0, 0),
         }
     }
@@ -106,31 +129,174 @@ fn evict_oldest<T>(
     evicted
 }
 
+fn remap_spans(spans: Vec<EffectSpan>, cmd_to_mesh: &[usize], mesh_len: usize) -> Vec<EffectSpan> {
+    let max_cmd = cmd_to_mesh.len().saturating_sub(1);
+    spans
+        .into_iter()
+        .filter_map(|mut sp| {
+            let s = cmd_to_mesh[sp.start.min(max_cmd)].min(mesh_len);
+            let e = cmd_to_mesh[sp.end.min(max_cmd)].min(mesh_len);
+            if s < e {
+                sp.start = s;
+                sp.end = e;
+                Some(sp)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn partition_spans(
+    spans: &[EffectSpan],
+    range_start: usize,
+    range_end: usize,
+) -> Vec<(usize, Vec<usize>)> {
+    let mut ordered: Vec<usize> = spans
+        .iter()
+        .enumerate()
+        .filter(|(_, sp)| sp.start >= range_start && sp.end <= range_end && sp.start < sp.end)
+        .map(|(i, _)| i)
+        .collect();
+    ordered.sort_by_key(|&i| (spans[i].start, Reverse(spans[i].end)));
+    let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
+    let mut cursor = range_start;
+    for idx in ordered {
+        let sp = &spans[idx];
+        if let Some((parent_idx, children)) = groups.last_mut()
+            && sp.end <= spans[*parent_idx].end
+        {
+            children.push(idx);
+        } else if sp.start >= cursor {
+            cursor = sp.end;
+            groups.push((idx, Vec::new()));
+        }
+    }
+    groups
+}
+
+fn to_resource_fmt(fmt: PixelFormat) -> Option<resources::CompressedFormat> {
+    match fmt {
+        PixelFormat::Dxt1 => Some(resources::CompressedFormat::Dxt1),
+        PixelFormat::Dxt3 => Some(resources::CompressedFormat::Dxt3),
+        PixelFormat::Dxt5 => Some(resources::CompressedFormat::Dxt5),
+        PixelFormat::Rgba8 | PixelFormat::Yuv420Rgba => None,
+    }
+}
+
 impl SpriteBatch {
     pub fn clear(&mut self) {
         self.meshes.clear();
         self.spans.clear();
     }
-    fn texture(&mut self, sprite: &SpriteCmd<'_>) -> Texture2D {
-        if sprite.is_yuv {
+    fn supports_s3tc(&mut self) -> bool {
+        if let Some(flag) = self.s3tc_supported {
+            return flag;
+        }
+        #[cfg(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))]
+        let supported = false;
+        #[cfg(not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")))]
+        let supported = unsafe {
+            let ptr = macroquad::miniquad::gl::glGetString(0x1F03);
+            if ptr.is_null() {
+                false
+            } else {
+                std::ffi::CStr::from_ptr(ptr as *const _)
+                    .to_string_lossy()
+                    .contains("texture_compression_s3tc")
+            }
+        };
+        self.s3tc_supported = Some(supported);
+        supported
+    }
+    fn upload_compressed(&mut self, fmt: PixelFormat, size: [u16; 2], data: &[u8]) -> Texture2D {
+        let Some(rfmt) = to_resource_fmt(fmt) else {
+            return Texture2D::from_rgba8(1, 1, &[0, 0, 0, 0]);
+        };
+        let internal_fmt: u32 = match fmt {
+            PixelFormat::Dxt1 => 0x83F1,
+            PixelFormat::Dxt3 => 0x83F2,
+            PixelFormat::Dxt5 => 0x83F3,
+            _ => unreachable!(),
+        };
+        if self.supports_s3tc() {
+            let tex = Texture2D::from_rgba8(1, 1, &[0, 0, 0, 0]);
+            let raw_id = unsafe {
+                macroquad::window::get_internal_gl()
+                    .quad_context
+                    .texture_raw_id(tex.raw_miniquad_id())
+            };
+            #[allow(irrefutable_let_patterns)]
+            if let macroquad::miniquad::RawId::OpenGl(gl_id) = raw_id {
+                use macroquad::miniquad::gl::*;
+                const GL_TEXTURE_BINDING_2D: u32 = 0x8069;
+                let err = unsafe {
+                    let mut prev = 0i32;
+                    glGetIntegerv(GL_TEXTURE_BINDING_2D, &mut prev);
+                    glBindTexture(GL_TEXTURE_2D, gl_id);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR as i32);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR as i32);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE as i32);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE as i32);
+                    while glGetError() != 0 {}
+                    glCompressedTexImage2D(
+                        GL_TEXTURE_2D,
+                        0,
+                        internal_fmt,
+                        size[0] as i32,
+                        size[1] as i32,
+                        0,
+                        data.len() as i32,
+                        data.as_ptr() as *const _,
+                    );
+                    let e = glGetError();
+                    glBindTexture(GL_TEXTURE_2D, prev as u32);
+                    e
+                };
+                if err == 0 {
+                    return tex;
+                }
+                self.s3tc_supported = Some(false);
+            }
+        }
+        match resources::decode_s3tc(rfmt, u32::from(size[0]), u32::from(size[1]), data) {
+            Ok(rgba) => Texture2D::from_rgba8(size[0], size[1], &rgba),
+            Err(_) => Texture2D::from_rgba8(1, 1, &[0, 0, 0, 0]),
+        }
+    }
+    fn texture_from_parts(
+        &mut self,
+        key: usize,
+        size: [u16; 2],
+        format: PixelFormat,
+        pixels: &[u8],
+    ) -> Texture2D {
+        if format == PixelFormat::Yuv420Rgba {
             if let Some((tex, sz)) = &mut self.video_tex
-                && *sz == sprite.size
+                && *sz == size
             {
-                tex.update_from_bytes(sprite.size[0].into(), sprite.size[1].into(), sprite.pixels);
+                tex.update_from_bytes(size[0].into(), size[1].into(), pixels);
                 return tex.clone();
             }
-            let tex = Texture2D::from_rgba8(sprite.size[0], sprite.size[1], sprite.pixels);
-            self.video_tex = Some((tex.clone(), sprite.size));
+            let tex = Texture2D::from_rgba8(size[0], size[1], pixels);
+            tex.set_filter(FilterMode::Linear);
+            self.video_tex = Some((tex.clone(), size));
             return tex;
         }
         self.tick = self.tick.wrapping_add(1);
-        let id = (sprite.key, sprite.size);
+        let id = (key, size);
         if let Some(entry) = self.textures.get_mut(&id) {
             entry.stamp = self.tick;
             return entry.texture.clone();
         }
-        let texture = Texture2D::from_rgba8(sprite.size[0], sprite.size[1], sprite.pixels);
-        let bytes = sprite.pixels.len();
+        let texture = match format {
+            PixelFormat::Dxt1 | PixelFormat::Dxt3 | PixelFormat::Dxt5 => {
+                self.upload_compressed(format, size, pixels)
+            }
+            PixelFormat::Rgba8 => Texture2D::from_rgba8(size[0], size[1], pixels),
+            PixelFormat::Yuv420Rgba => unreachable!(),
+        };
+        let bytes = pixels.len();
         if bytes <= self.max_bytes {
             // Macroquad schedules GPU texture deletion when TextureSlotGuarded drops.
             drop(evict_oldest(
@@ -172,18 +338,23 @@ impl SpriteBatch {
             HashSet::new()
         };
         let count = commands.len();
+        let mut cmd_to_mesh = Vec::with_capacity(count + 1);
         self.meshes.reserve(count);
         for k in 0..count {
             let i = order.as_ref().map_or(k, |o| o[k]);
             let sprite = &commands[i];
             let tex_key = (sprite.key, sprite.size);
+            let is_yuv = sprite.format == PixelFormat::Yuv420Rgba;
             let tint = Color::new(1., 1., 1., sprite.opacity);
-            if !sprite.is_yuv
+            let mesh_count = self.meshes.len();
+            if !is_yuv
                 && !boundaries.contains(&k)
                 && let Some(prev) = self.meshes.last_mut()
                 && !prev.is_yuv
                 && prev.tex_key == tex_key
+                && prev.mesh.vertices.len() + 4 <= u16::MAX as usize
             {
+                cmd_to_mesh.push(mesh_count - 1);
                 let base = prev.mesh.vertices.len() as u16;
                 prev.mesh.vertices.extend(
                     sprite
@@ -197,7 +368,9 @@ impl SpriteBatch {
                     .extend([base, base + 1, base + 2, base, base + 2, base + 3]);
                 continue;
             }
-            let texture = self.texture(sprite);
+            cmd_to_mesh.push(self.meshes.len());
+            let texture =
+                self.texture_from_parts(sprite.key, sprite.size, sprite.format, sprite.pixels);
             let vertices = sprite
                 .corners
                 .iter()
@@ -211,10 +384,15 @@ impl SpriteBatch {
                     texture: Some(texture),
                 },
                 tex_key,
-                is_yuv: sprite.is_yuv,
+                is_yuv,
             });
         }
-        self.spans = spans;
+        cmd_to_mesh.push(self.meshes.len());
+        self.spans = if has_spans {
+            remap_spans(spans, &cmd_to_mesh, self.meshes.len())
+        } else {
+            Vec::new()
+        };
     }
     fn ensure_yuv(&mut self) -> Option<&Material> {
         if self.yuv_material.is_none() {
@@ -232,10 +410,18 @@ impl SpriteBatch {
         self.yuv_material.as_ref()
     }
     fn compile_effect(&mut self, span: &EffectSpan) -> Option<Material> {
-        if self.bad_effects.contains(&span.key) {
+        let mut cache_key = span.key.clone();
+        if !span.textures.is_empty() {
+            cache_key.push('|');
+            for t in &span.textures {
+                cache_key.push_str(&t.name);
+                cache_key.push(',');
+            }
+        }
+        if self.bad_effects.contains(&cache_key) {
             return None;
         }
-        if let Some(mat) = self.effect_materials.get(&span.key) {
+        if let Some(mat) = self.effect_materials.get(&cache_key) {
             return Some(mat.clone());
         }
         if self.effect_materials.len() >= 32 {
@@ -258,6 +444,7 @@ impl SpriteBatch {
             UniformDesc::new(name, ut)
         }))
         .collect();
+        let textures: Vec<String> = span.textures.iter().map(|t| t.name.clone()).collect();
         match load_material(
             ShaderSource::Glsl {
                 vertex: include_str!("screen.vert"),
@@ -265,16 +452,17 @@ impl SpriteBatch {
             },
             MaterialParams {
                 uniforms,
+                textures,
                 ..Default::default()
             },
         ) {
             Ok(mat) => {
-                self.effect_materials.insert(span.key.clone(), mat.clone());
+                self.effect_materials.insert(cache_key, mat.clone());
                 Some(mat)
             }
             Err(err) => {
                 eprintln!("effect shader '{}' disabled: {err}", span.key);
-                self.bad_effects.insert(span.key.clone());
+                self.bad_effects.insert(cache_key);
                 None
             }
         }
@@ -307,57 +495,91 @@ impl SpriteBatch {
         let len = self.meshes.len();
         self.draw_range(0, len);
     }
-    pub fn draw_with_effects(
+    fn ensure_effect_target(&mut self, depth: usize, target_w: u32, target_h: u32) -> RenderTarget {
+        if self.effect_size != (target_w, target_h) {
+            self.effect_targets.clear();
+            self.effect_size = (target_w, target_h);
+        }
+        while self.effect_targets.len() <= depth {
+            let rt = render_target(target_w, target_h);
+            rt.texture.set_filter(FilterMode::Linear);
+            self.effect_targets.push(rt);
+        }
+        self.effect_targets[depth].clone()
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn draw_span_tree(
         &mut self,
+        start: usize,
+        end: usize,
+        depth: usize,
         target_w: u32,
         target_h: u32,
-        target: &RenderTarget,
+        parent_target: &RenderTarget,
         time: f32,
         dt: f32,
+        spans: &[EffectSpan],
     ) {
-        let len = self.meshes.len();
-        if self.spans.is_empty() {
-            self.draw_range(0, len);
+        if depth >= 8 {
+            self.draw_range(start, end);
             return;
         }
-        let spans = std::mem::take(&mut self.spans);
-        let mut cursor = 0usize;
-        for span in &spans {
-            let start = span.start.min(len);
-            let end = span.end.min(len);
-            if start < cursor || start >= end {
-                continue;
+        let groups = partition_spans(spans, start, end);
+        let mut cursor = start;
+        for (span_idx, children) in groups {
+            let sp = &spans[span_idx];
+            if cursor < sp.start {
+                self.draw_range(cursor, sp.start);
             }
-            if cursor < start {
-                self.draw_range(cursor, start);
-            }
-            let Some(mat) = self.compile_effect(span) else {
-                self.draw_range(start, end);
-                cursor = end;
+            let Some(mat) = self.compile_effect(sp) else {
+                self.draw_span_tree(
+                    sp.start,
+                    sp.end,
+                    depth,
+                    target_w,
+                    target_h,
+                    parent_target,
+                    time,
+                    dt,
+                    &children
+                        .iter()
+                        .map(|&i| spans[i].clone())
+                        .collect::<Vec<_>>(),
+                );
+                cursor = sp.end;
                 continue;
             };
-            if self.effect_size != (target_w, target_h) {
-                let rt = render_target(target_w, target_h);
-                rt.texture.set_filter(FilterMode::Linear);
-                self.effect_target = Some(rt);
-                self.effect_size = (target_w, target_h);
-            }
-            let fx_rt = self.effect_target.as_ref().unwrap().clone();
+            let fx_rt = self.ensure_effect_target(depth, target_w, target_h);
             let mut fx_cam =
                 Camera2D::from_display_rect(Rect::new(0., 0., target_w as f32, target_h as f32));
             fx_cam.render_target = Some(fx_rt.clone());
             set_camera(&fx_cam);
             clear_background(Color::new(0., 0., 0., 0.));
-            self.draw_range(start, end);
-
+            if children.is_empty() {
+                self.draw_range(sp.start, sp.end);
+            } else {
+                let child_spans: Vec<EffectSpan> =
+                    children.iter().map(|&i| spans[i].clone()).collect();
+                self.draw_span_tree(
+                    sp.start,
+                    sp.end,
+                    depth + 1,
+                    target_w,
+                    target_h,
+                    &fx_rt,
+                    time,
+                    dt,
+                    &child_spans,
+                );
+            }
             let mut main_cam =
                 Camera2D::from_display_rect(Rect::new(0., 0., target_w as f32, target_h as f32));
-            main_cam.render_target = Some(target.clone());
+            main_cam.render_target = Some(parent_target.clone());
             set_camera(&main_cam);
             mat.set_uniform("TIME", time);
             mat.set_uniform("TIME_DELTA", dt);
             mat.set_uniform("TEXTURE_SIZE", (target_w as f32, target_h as f32));
-            for (name, val) in &span.uniforms {
+            for (name, val) in &sp.uniforms {
                 match val {
                     EffectUniform::Float(v) => mat.set_uniform(name, *v),
                     EffectUniform::Int(v) => mat.set_uniform(name, *v),
@@ -365,6 +587,10 @@ impl SpriteBatch {
                     EffectUniform::Vec4(v) => mat.set_uniform(name, *v),
                     EffectUniform::Mat4(v) => mat.set_uniform(name, Mat4::from_cols_array(v)),
                 }
+            }
+            for et in &sp.textures {
+                let tex = self.texture_from_parts(et.key, et.size, et.format, &et.pixels);
+                mat.set_texture(&et.name, tex);
             }
             gl_use_material(&mat);
             draw_texture_ex(
@@ -379,11 +605,27 @@ impl SpriteBatch {
                 },
             );
             gl_use_default_material();
-            cursor = end;
+            cursor = sp.end;
         }
-        if cursor < len {
-            self.draw_range(cursor, len);
+        if cursor < end {
+            self.draw_range(cursor, end);
         }
+    }
+    pub fn draw_with_effects(
+        &mut self,
+        target_w: u32,
+        target_h: u32,
+        target: &RenderTarget,
+        time: f32,
+        dt: f32,
+    ) {
+        let len = self.meshes.len();
+        if self.spans.is_empty() {
+            self.draw_range(0, len);
+            return;
+        }
+        let spans = std::mem::take(&mut self.spans);
+        self.draw_span_tree(0, len, 0, target_w, target_h, target, time, dt, &spans);
         self.spans = spans;
     }
 }
@@ -418,5 +660,23 @@ mod tests {
         let evicted = evict_oldest(&mut map, &mut used, 2, 100, 30);
         assert_eq!(evicted, vec![((2, [4, 4]), ())]);
         assert_eq!(used, 60);
+    }
+    #[test]
+    fn remap_and_partition_nested_spans() {
+        let mk = |start, end, key: &str| EffectSpan {
+            start,
+            end,
+            key: key.into(),
+            fragment: String::new(),
+            uniforms: Vec::new(),
+            textures: Vec::new(),
+        };
+        // First 3 commands merged into mesh 0; cmds 3..5 in mesh 1; cmd 5 in mesh 2.
+        let cmd_to_mesh = [0, 0, 0, 1, 1, 2, 3];
+        let remapped = remap_spans(vec![mk(3, 6, "outer"), mk(4, 5, "inner")], &cmd_to_mesh, 3);
+        assert_eq!((remapped[0].start, remapped[0].end), (1, 3));
+        assert_eq!((remapped[1].start, remapped[1].end), (1, 2));
+        let groups = partition_spans(&remapped, 0, 3);
+        assert_eq!(groups, vec![(0, vec![1])]);
     }
 }

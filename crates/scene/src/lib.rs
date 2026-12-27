@@ -1,7 +1,7 @@
 use macroquad::{camera::Camera, prelude::*};
 pub mod harbor;
 pub mod sprites;
-pub use sprites::{EffectSpan, EffectUniform, SpriteBatch, SpriteCmd};
+pub use sprites::{EffectSpan, EffectTexture, EffectUniform, PixelFormat, SpriteBatch, SpriteCmd};
 pub const SIZE: Vec2 = vec2(960., 540.);
 pub fn screen_rect(screen: Vec2) -> Rect {
     let scale = (screen / SIZE).min_element();

@@ -1,4 +1,4 @@
-use ::scene::{EffectSpan, EffectUniform, SpriteBatch, SpriteCmd};
+use ::scene::{EffectSpan, EffectTexture, EffectUniform, PixelFormat, SpriteBatch, SpriteCmd};
 use macroquad::prelude::*;
 use pyo3::prelude::*;
 use pyo3::types::PyModule;
@@ -13,6 +13,16 @@ struct Args {
     frames: Option<u64>,
     capture: Option<PathBuf>,
     bench: bool,
+}
+
+fn map_format(fmt: script::PixelFormat) -> PixelFormat {
+    match fmt {
+        script::PixelFormat::Rgba8 => PixelFormat::Rgba8,
+        script::PixelFormat::Yuv420Rgba => PixelFormat::Yuv420Rgba,
+        script::PixelFormat::Dxt1 => PixelFormat::Dxt1,
+        script::PixelFormat::Dxt3 => PixelFormat::Dxt3,
+        script::PixelFormat::Dxt5 => PixelFormat::Dxt5,
+    }
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -251,6 +261,20 @@ impl Runtime {
                             (k, u)
                         })
                         .collect(),
+                    textures: ef
+                        .textures
+                        .into_iter()
+                        .map(|t| {
+                            let bytes = t.pixels.bind(py);
+                            EffectTexture {
+                                name: t.name,
+                                key: t.tex_id as usize,
+                                size: t.size,
+                                format: map_format(t.format),
+                                pixels: bytes.as_bytes().to_vec(),
+                            }
+                        })
+                        .collect(),
                 })
                 .collect();
             let cmds = commands
@@ -269,7 +293,7 @@ impl Runtime {
                         uvs: sp.uvs,
                         opacity: sp.opacity,
                         layer: sp.layer,
-                        is_yuv: sp.is_yuv,
+                        format: map_format(sp.format),
                         pixels: bytes.as_bytes(),
                     })
                 })
@@ -326,6 +350,7 @@ fn window() -> Conf {
         window_width: GAME_W as i32,
         window_height: GAME_H as i32,
         window_resizable: true,
+        high_dpi: true,
         ..Default::default()
     }
 }

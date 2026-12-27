@@ -1,3 +1,4 @@
+mod fx;
 mod sound;
 use game::{Game, Region, vec2};
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyModule};
@@ -39,6 +40,9 @@ impl Vector {
             y: self.y * k,
         }
     }
+    fn __rmul__(&self, k: f32) -> Self {
+        self.__mul__(k)
+    }
     fn __truediv__(&self, k: f32) -> Self {
         self.__mul__(1. / k)
     }
@@ -61,7 +65,36 @@ impl Vector {
         format!("vec2({}, {})", self.x, self.y)
     }
 }
-/// One immutable RGBA (or packed YUV420p-in-RGBA) frame and its transformed corners, in UV order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PixelFormat {
+    Rgba8 = 0,
+    Yuv420Rgba = 1,
+    Dxt1 = 2,
+    Dxt3 = 3,
+    Dxt5 = 4,
+}
+impl PixelFormat {
+    fn from_code(code: u8) -> PyResult<Self> {
+        match code {
+            0 => Ok(Self::Rgba8),
+            1 => Ok(Self::Yuv420Rgba),
+            2 => Ok(Self::Dxt1),
+            3 => Ok(Self::Dxt3),
+            4 => Ok(Self::Dxt5),
+            _ => Err(PyValueError::new_err("invalid pixel format")),
+        }
+    }
+    fn expected_len(self, w: u16, h: u16) -> Option<usize> {
+        match self {
+            Self::Rgba8 | Self::Yuv420Rgba => Some(usize::from(w) * usize::from(h) * 4),
+            Self::Dxt1 => (w.is_multiple_of(4) && h.is_multiple_of(4))
+                .then_some((usize::from(w) / 4) * (usize::from(h) / 4) * 8),
+            Self::Dxt3 | Self::Dxt5 => (w.is_multiple_of(4) && h.is_multiple_of(4))
+                .then_some((usize::from(w) / 4) * (usize::from(h) / 4) * 16),
+        }
+    }
+}
+/// One immutable frame (RGBA, packed YUV420p, or S3TC DXT1/3/5) and its corners.
 pub struct Sprite {
     pub pixels: Py<pyo3::types::PyBytes>,
     pub size: [u16; 2],
@@ -69,7 +102,7 @@ pub struct Sprite {
     pub uvs: [[f32; 2]; 4],
     pub opacity: f32,
     pub layer: i32,
-    pub is_yuv: bool,
+    pub format: PixelFormat,
     pub tex_id: u64,
 }
 #[derive(Clone, Debug)]
@@ -80,13 +113,20 @@ pub enum ScriptUniform {
     Vec4([f32; 4]),
     Mat4([f32; 16]),
 }
-#[derive(Clone, Debug)]
+pub struct ScriptEffectTexture {
+    pub name: String,
+    pub pixels: Py<pyo3::types::PyBytes>,
+    pub size: [u16; 2],
+    pub format: PixelFormat,
+    pub tex_id: u64,
+}
 pub struct ScriptEffectSpan {
     pub start: usize,
     pub end: usize,
     pub key: String,
     pub fragment: String,
     pub uniforms: Vec<(String, ScriptUniform)>,
+    pub textures: Vec<ScriptEffectTexture>,
 }
 #[pyclass(module = "Tanita2")]
 pub struct Session {
@@ -240,7 +280,8 @@ impl Session {
             return Ok(false);
         }
         let lower = path.to_ascii_lowercase();
-        if !(lower.ends_with(".frag") || lower.ends_with(".glsl")) {
+        let is_fx = lower.ends_with(".fx");
+        if !(lower.ends_with(".frag") || lower.ends_with(".glsl") || is_fx) {
             return Ok(false);
         }
         let p = std::path::Path::new(path);
@@ -263,11 +304,71 @@ impl Session {
         if meta.len() > 65_536 {
             return Err(PyValueError::new_err("effect shader exceeds 64 KiB"));
         }
-        let fragment = std::fs::read_to_string(&candidate)?;
+        let raw_bytes = std::fs::read(&candidate)?;
+        let raw_source = String::from_utf8_lossy(&raw_bytes).into_owned();
+        let fragment = if is_fx {
+            let Some(glsl) = fx::translate_fx_to_glsl(&raw_source, technique) else {
+                return Ok(false);
+            };
+            glsl
+        } else {
+            raw_source
+        };
         let mut uniforms = Vec::new();
+        let mut textures = Vec::new();
+        let push_seq_tex = |name: String,
+                            seq: &Bound<'_, PyAny>,
+                            index: Option<i64>,
+                            size_param: Option<String>,
+                            textures: &mut Vec<ScriptEffectTexture>,
+                            uniforms: &mut Vec<(String, ScriptUniform)>|
+         -> PyResult<()> {
+            let img = match index {
+                Some(i) => seq.call_method1("_current_image", (i,))?,
+                None => seq.call_method0("_current_image")?,
+            };
+            if img.is_none() {
+                return Ok(());
+            }
+            let (w, h, bytes, tex_id, fmt_code): (
+                u16,
+                u16,
+                Bound<'_, pyo3::types::PyBytes>,
+                u64,
+                u8,
+            ) = img.extract()?;
+            let format = PixelFormat::from_code(fmt_code)?;
+            if format.expected_len(w, h) != Some(bytes.as_bytes().len()) {
+                return Err(PyValueError::new_err("invalid effect texture"));
+            }
+            if let Some(sp) = size_param {
+                uniforms.push((sp, ScriptUniform::Vec2([f32::from(w), f32::from(h)])));
+            }
+            textures.push(ScriptEffectTexture {
+                name,
+                pixels: bytes.unbind(),
+                size: [w, h],
+                format,
+                tex_id,
+            });
+            Ok(())
+        };
         for (k, v) in params.iter() {
             let name: String = k.extract()?;
-            if let Ok(b) = v.extract::<bool>() {
+            if v.hasattr("_current_image")? {
+                push_seq_tex(name, &v, None, None, &mut textures, &mut uniforms)?;
+            } else if let Ok((size_name, idx, seq)) = v.extract::<(String, i64, Bound<'_, PyAny>)>()
+                && seq.hasattr("_current_image")?
+            {
+                push_seq_tex(
+                    name,
+                    &seq,
+                    Some(idx),
+                    Some(size_name),
+                    &mut textures,
+                    &mut uniforms,
+                )?;
+            } else if let Ok(b) = v.extract::<bool>() {
                 uniforms.push((name, ScriptUniform::Int(i32::from(b))));
             } else if let Ok(i) = v.extract::<i32>() {
                 uniforms.push((name, ScriptUniform::Int(i)));
@@ -293,6 +394,7 @@ impl Session {
             key: format!("{path}#{technique}"),
             fragment,
             uniforms,
+            textures,
         });
         Ok(true)
     }
@@ -305,7 +407,7 @@ impl Session {
         }
     }
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature=(pixels, size, corners, opacity, layer=0, yuv=false, tex_id=0, uvs=None))]
+    #[pyo3(signature=(pixels, size, corners, opacity, layer=0, yuv=false, tex_id=0, uvs=None, fmt=0))]
     fn _draw(
         &mut self,
         pixels: &Bound<'_, pyo3::types::PyBytes>,
@@ -316,19 +418,25 @@ impl Session {
         yuv: bool,
         tex_id: u64,
         uvs: Option<[[f32; 2]; 4]>,
+        fmt: u8,
     ) -> PyResult<()> {
         let [w, h] = size;
         let uvs = uvs.unwrap_or([[0., 0.], [1., 0.], [1., 1.], [0., 1.]]);
+        let format = if fmt == 0 && yuv {
+            PixelFormat::Yuv420Rgba
+        } else {
+            PixelFormat::from_code(fmt)?
+        };
         if !(1..=8192).contains(&w)
             || !(1..=8192).contains(&h)
-            || pixels.as_bytes().len() != usize::from(w) * usize::from(h) * 4
+            || format.expected_len(w, h) != Some(pixels.as_bytes().len())
             || !corners.iter().flatten().all(|v| v.is_finite())
             || !uvs.iter().flatten().all(|v| v.is_finite())
             || !opacity.is_finite()
         {
             return Err(PyValueError::new_err("invalid sprite"));
         }
-        if self.sprites.len() >= 4096 {
+        if self.sprites.len() >= 16384 {
             return Err(PyValueError::new_err("draw queue full"));
         }
         self.sprites.push(Sprite {
@@ -338,7 +446,7 @@ impl Session {
             uvs,
             opacity: opacity.clamp(0., 1.),
             layer,
-            is_yuv: yuv,
+            format,
             tex_id,
         });
         Ok(())
@@ -459,6 +567,62 @@ fn _archive_texture_bounds(
     let [w, h, bw, bh] = resources::texture_bounds(&session.load_archive(directory, frame, kind)?)?;
     Ok((w, h, bw, bh))
 }
+#[pyfunction]
+fn _texture_raw<'py>(
+    py: Python<'py>,
+    path: &str,
+) -> PyResult<(u32, u32, u32, u32, u8, Bound<'py, pyo3::types::PyBytes>)> {
+    let bytes = resources::direct(path)?;
+    if let Some(c) = resources::compressed_dds(&bytes)? {
+        return Ok((
+            c.width,
+            c.height,
+            c.bounds[0],
+            c.bounds[1],
+            c.format as u8,
+            pyo3::types::PyBytes::new(py, &c.data),
+        ));
+    }
+    let tex = resources::texture(&bytes)?;
+    Ok((
+        tex.pixels.width(),
+        tex.pixels.height(),
+        tex.bounds[0],
+        tex.bounds[1],
+        0u8,
+        pyo3::types::PyBytes::new(py, &tex.pixels),
+    ))
+}
+#[pyfunction]
+#[pyo3(signature=(session, directory, frame, kind))]
+fn _archive_texture_raw<'py>(
+    py: Python<'py>,
+    session: &Session,
+    directory: u32,
+    frame: Option<u32>,
+    kind: u32,
+) -> PyResult<(u32, u32, u32, u32, u8, Bound<'py, pyo3::types::PyBytes>)> {
+    let bytes = session.load_archive(directory, frame, kind)?;
+    if let Some(c) = resources::compressed_dds(&bytes)? {
+        return Ok((
+            c.width,
+            c.height,
+            c.bounds[0],
+            c.bounds[1],
+            c.format as u8,
+            pyo3::types::PyBytes::new(py, &c.data),
+        ));
+    }
+    let tex = resources::texture(&bytes)?;
+    Ok((
+        tex.pixels.width(),
+        tex.pixels.height(),
+        tex.bounds[0],
+        tex.bounds[1],
+        0u8,
+        pyo3::types::PyBytes::new(py, &tex.pixels),
+    ))
+}
 #[pyclass(module = "Tanita2")]
 struct VideoStream {
     stream: media::StreamVideo,
@@ -524,6 +688,8 @@ pub fn tanita2(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_texture, m)?)?;
     m.add_function(wrap_pyfunction!(_archive_texture, m)?)?;
     m.add_function(wrap_pyfunction!(_archive_texture_bounds, m)?)?;
+    m.add_function(wrap_pyfunction!(_texture_raw, m)?)?;
+    m.add_function(wrap_pyfunction!(_archive_texture_raw, m)?)?;
     m.add_class::<VideoStream>()?;
     let code = std::ffi::CString::new(include_str!("../../../python/api.py")).unwrap();
     m.py().run(&code, Some(&m.dict()), None)
@@ -625,11 +791,103 @@ fn effect_shader_validation_and_span() {
                 false,
                 0,
                 None,
+                0,
             )
             .unwrap();
         session._end_effect();
         assert_eq!(session.effects.len(), 1);
         assert_eq!((session.effects[0].start, session.effects[0].end), (0, 1));
+        let _ = std::fs::remove_file(path);
+    });
+}
+
+#[test]
+fn fx_translator_and_compressed_draw_and_rmul() {
+    let hlsl = "
+        float gain;
+        texture gTex;
+        sampler s0 = sampler_state { Texture = <gTex>; };
+        float4 ps_tint(float2 tc : TEXCOORD0) : COLOR {
+            float4 c = tex2D(s0, tc);
+            return saturate(lerp(c, float4(1.0), frac(gain)));
+        }
+        technique Render { pass P0 { PixelShader = compile ps_2_0 ps_tint(); } }
+    ";
+    let glsl = fx::translate_fx_to_glsl(hlsl, "Render").unwrap();
+    assert!(glsl.contains("uniform float gain;"));
+    assert!(glsl.contains("texture2D(Texture, uv)"));
+    assert!(glsl.contains("clamp(mix("));
+    assert!(glsl.contains("gl_FragColor ="));
+    assert!(fx::translate_fx_to_glsl("PixelShader = asm { ps_1_1 };", "Render").is_none());
+
+    Python::attach(|py| {
+        let m = PyModule::new(py, "Tanita2").unwrap();
+        tanita2(&m).unwrap();
+        let v: Vector = py
+            .eval(c"2.0 * vec2(3.0, 4.0)", Some(&m.dict()), None)
+            .unwrap()
+            .extract()
+            .unwrap();
+        assert_eq!((v.x, v.y), (6.0, 8.0));
+
+        let mut session = Session::default();
+        let dxt3 = pyo3::types::PyBytes::new(py, &[0u8; 16]);
+        session
+            ._draw(
+                &dxt3,
+                [4, 4],
+                [[0., 0.], [4., 0.], [4., 4.], [0., 4.]],
+                1.,
+                0,
+                false,
+                7,
+                None,
+                3,
+            )
+            .unwrap();
+        assert_eq!(session.sprites[0].format, PixelFormat::Dxt3);
+        assert!(
+            session
+                ._draw(
+                    &dxt3,
+                    [2, 2],
+                    [[0., 0.], [2., 0.], [2., 2.], [0., 2.]],
+                    1.,
+                    0,
+                    false,
+                    7,
+                    None,
+                    3,
+                )
+                .is_err()
+        );
+        let path = std::env::temp_dir().join("tanita_test_fx_seq.fx");
+        std::fs::write(&path, hlsl).unwrap();
+        let params = pyo3::types::PyDict::new(py);
+        let seq = py
+            .eval(
+                c"(lambda s: (setattr(s, '_images', ((4, 4, bytes(16), 9, 3),)), s)[1])(Sequence('fx', 1))",
+                Some(&m.dict()),
+                None,
+            )
+            .unwrap();
+        params.set_item("gTex", &seq).unwrap();
+        params
+            .set_item("gOther", ("gOtherSize", 0i64, &seq))
+            .unwrap();
+        assert!(
+            session
+                ._begin_effect(path.to_str().unwrap(), "Render", &params)
+                .unwrap()
+        );
+        let span = session.effect_stack.pop().unwrap();
+        assert_eq!(span.textures.len(), 2);
+        assert_eq!(span.textures[0].format, PixelFormat::Dxt3);
+        assert!(
+            span.uniforms
+                .iter()
+                .any(|(k, u)| k == "gOtherSize" && matches!(u, ScriptUniform::Vec2([4.0, 4.0])))
+        );
         let _ = std::fs::remove_file(path);
     });
 }

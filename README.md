@@ -17,10 +17,10 @@
 
 | Компонент | Статус |
 |---|---|
-| Ресурсы | **30 паков**, `Resource.toc` (16 821 запись, 0 ошибок), 14 746 DDS (`DXT3`), 1 476 WAV, 599 `RGN0`, чтение границ без декодирования |
-| Python 2.4 VM | Clean-room VM с компиляцией горячих функций (циклы, замыкания, `RAISE_VARARGS`, inline ops), **184/184** имён API, `_UPDATE_STACK` |
-| Навигация и физика | `Path` с ускорением/реверсом, `PathFindRegion` с точными пересечениями, обходом коридоров `< 4 px`, 3-проходным `_project_goal` и выходом из `BlockRegion` |
-| Графика и шейдеры | `SpriteBatch` с O(1) LRU (48 MiB), склейкой соседних квадов, атласом шрифтов `TextRenderObject`, GLSL-эффектами (`.frag`/`.glsl`) и GPU YUV420p видео (`yuv.frag`) |
+| Ресурсы | **30 паков**, `Resource.toc` (16 821 запись, 0 ошибок), 14 746 DDS (`DXT1`/`DXT3`/`DXT5`), 1 476 WAV, 599 `RGN0`, границы без декодирования |
+| Python 2.4 VM | Clean-room VM (все стандартные опкоды Python 2.4, `try/finally` unwind, шимы `StringIO`/`types`/`apply`/`reduce`), компиляция горячих функций, **184/184** имён API, `vec2.__rmul__`, `_UPDATE_STACK` |
+| Навигация и физика | `Path` с ускорением/реверсом, `PathFindRegion` с 8-направленным A*, точными пересечениями, обходом `< 4 px`, 3-проходным `_project_goal`, выходом из `BlockRegion` и `_escape_outside` |
+| Графика и шейдеры | Нативная загрузка `DXT1`/`DXT3`/`DXT5` через OpenGL `glCompressedTexImage2D` (с программным откатом), `SpriteBatch` (O(1) LRU 48 MiB, батчинг квадов, лимит `16 384`), атлас шрифтов, вложенные эффекты GLSL + транслятор `.fx`, GPU YUV420p (`yuv.frag`), `high_dpi` |
 | Аудио и видео | Неблокирующие `StreamVoice` (кольцевой буфер 48 000 кадров) и `StreamVideo` (prefetch 2 кадра), поддержка `xOggS` / Theora / Vorbis |
 | Игра | **21/21** локация (+ `Location01_1`), **7/7** интерфейсов (`Launcher`, `Interface_main`, `bonuses`, `authors`, `note`, `sculp`, `postro`), акты 1–3, сохранения, ролики |
 | Редактор | [Tanita Studio](docs/STUDIO.md) (JSON-сцены, инспектор, пути, регионы, просмотр) |
@@ -48,12 +48,13 @@ cargo run --locked -p studio -- demo/orbit.json
 
 | Метрика | Было | Стало |
 |---|---:|---:|
-| RSS `Launcher` | 305,4 МиБ | **167,4 МиБ** (−45%) |
-| RSS `Location04` | 722,5 МиБ | **248,5 МиБ** (−66%) |
-| `Launcher` (p50) | 14,99 мс | **5,41 мс** (184,8 FPS) |
-| `Location00` (p50) | 11,87 мс | **5,77 мс** (173,3 FPS) |
-| `Interface_authors` (p50) | 14,74 мс | **10,25 мс** (97,6 FPS) |
-| Xvfb `tanita-play --bench` | `7,01 мс` (`p95 16,49`) | **`7,05 мс` (`p95 11,34`, 141,8 FPS)** |
+| RSS `Launcher` | 305,4 МиБ | **129,9 МиБ** (−57%, `cache 7,6 МиБ`) |
+| RSS `Location04` (solo) | 722,5 МиБ | **237,9 МиБ** (−67%, `cache 8,0 МиБ`) |
+| `Launcher` (p50) | 14,99 мс | **5,92 мс** (168,9 FPS) |
+| `Location00` (p50) | 11,87 мс | **3,45 мс** (289,9 FPS) |
+| `Location04` (solo, p50) | 6,91 мс | **2,05 мс** (`p95 24,96 мс`) |
+| `Interface_authors` (p50) | 14,74 мс | **11,46 мс** (87,3 FPS) |
+| Xvfb `tanita-play --bench` | `7,01 мс` (`p95 16,49`) | **`7,11 мс` (`p95 13,07`, 140,6 FPS)** |
 
 На всех **22 локациях** (`Location00–20`, `Location01_1`) движок стабильно держит **100–215 CPU FPS**. Подробности: [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
 

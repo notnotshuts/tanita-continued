@@ -17,10 +17,10 @@
 
 | Area | Status |
 |---|---|
-| Resources | **30 packs**, `Resource.toc` (16,821 entries, 0 errors), 14,746 DDS (`DXT3`), 1,476 WAV, 599 `RGN0`, zero-decode bounds |
-| Python 2.4 VM | Clean-room VM with hot-function compilation (loops, closures, `RAISE_VARARGS`, inline ops), **184/184** static API names, `_UPDATE_STACK` |
-| Navigation | `Path` acceleration/reversal, `PathFindRegion` with exact intersections, `< 4 px` corridor routing, 3-pass `_project_goal`, and `BlockRegion` escape |
-| Graphics & shaders | `SpriteBatch` with O(1) LRU (48 MiB), consecutive quad batching, `TextRenderObject` font atlas, GLSL passes (`.frag`/`.glsl`), GPU YUV420p video (`yuv.frag`) |
+| Resources | **30 packs**, `Resource.toc` (16,821 entries, 0 errors), 14,746 DDS (`DXT1`/`DXT3`/`DXT5`), 1,476 WAV, 599 `RGN0`, zero-decode bounds |
+| Python 2.4 VM | Clean-room VM (all standard Python 2.4 opcodes, `try/finally` unwinding, `StringIO`/`types`/`apply`/`reduce` shims), hot-function compiler, **184/184** static API names, `vec2.__rmul__`, `_UPDATE_STACK` |
+| Navigation | `Path` acceleration/reversal, `PathFindRegion` with 8-way A*, exact intersections, `< 4 px` corridor routing, 3-pass `_project_goal`, `BlockRegion` escape, and `_escape_outside` |
+| Graphics & shaders | Native `DXT1`/`DXT3`/`DXT5` upload via OpenGL `glCompressedTexImage2D` (with software fallback), `SpriteBatch` (48 MiB O(1) LRU, quad batching, `16,384` queue), font atlas, nested GLSL passes + `.fx` translator, GPU YUV420p (`yuv.frag`), `high_dpi` |
 | Audio & video | Non-blocking `StreamVoice` (48,000-frame ring buffer) and `StreamVideo` (2-frame prefetch), `xOggS` / Theora / Vorbis |
 | Gameplay | **21/21** locations (+ `Location01_1`), **7/7** interfaces (`Launcher`, `Interface_main`, `bonuses`, `authors`, `note`, `sculp`, `postro`), acts 1–3, saves, cutscenes |
 | Editor | [Tanita Studio](docs/STUDIO.md) (JSON scenes, inspector, paths, regions, preview) |
@@ -48,12 +48,13 @@ Measured on Linux x86-64 (CPU + audio mixing, headless; original Win32 engine no
 
 | Metric | Before | After |
 |---|---:|---:|
-| RSS `Launcher` | 305.4 MiB | **167.4 MiB** (−45%) |
-| RSS `Location04` | 722.5 MiB | **248.5 MiB** (−66%) |
-| `Launcher` (p50) | 14.99 ms | **5.41 ms** (184.8 FPS) |
-| `Location00` (p50) | 11.87 ms | **5.77 ms** (173.3 FPS) |
-| `Interface_authors` (p50) | 14.74 ms | **10.25 ms** (97.6 FPS) |
-| Xvfb `tanita-play --bench` | `7.01 ms` (`p95 16.49`) | **`7.05 ms` (`p95 11.34`, 141.8 FPS)** |
+| RSS `Launcher` | 305.4 MiB | **129.9 MiB** (−57%, `cache 7.6 MiB`) |
+| RSS `Location04` (solo) | 722.5 MiB | **237.9 MiB** (−67%, `cache 8.0 MiB`) |
+| `Launcher` (p50) | 14.99 ms | **5.92 ms** (168.9 FPS) |
+| `Location00` (p50) | 11.87 ms | **3.45 ms** (289.9 FPS) |
+| `Location04` (solo, p50) | 6.91 ms | **2.05 ms** (`p95 24.96 ms`) |
+| `Interface_authors` (p50) | 14.74 ms | **11.46 ms** (87.3 FPS) |
+| Xvfb `tanita-play --bench` | `7.01 ms` (`p95 16.49`) | **`7.11 ms` (`p95 13.07`, 140.6 FPS)** |
 
 All **22 locations** (`Location00–20`, `Location01_1`) run at **100–215 CPU FPS**. Details: [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
 
