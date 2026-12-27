@@ -1411,12 +1411,14 @@ def _straighten(pts, clear):
 
 
 def _project_goal(a, b, outer, blocks):
-    # Search along the vertical, then horizontal axis back towards the actor.
+    # Match PathFindRegion_.cpp: vertical at b.x, horizontal at b.y, then horizontal at a.y.
     # Test edge intersections instead of walking unbounded distances off screen.
-    for vertical in (True, False):
-        origin = b.y if vertical else b.x
-        direction = 1 if (a.y if vertical else a.x) > origin else -1
-        fixed = b.x if vertical else b.y
+    for vertical, fixed, origin, target in (
+        (True, b.x, b.y, a.y),
+        (False, b.y, b.x, a.x),
+        (False, a.y, b.x, a.x),
+    ):
+        direction = 1 if target > origin else -1
         distances = []
         for edges, _ in (outer, *blocks):
             for x1, y1, x2, y2, *_ in edges:

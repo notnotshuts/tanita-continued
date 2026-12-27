@@ -885,3 +885,19 @@ try:
     raise AssertionError("expected ValueError")
 except ValueError as err:
     assert str(err) == "boom"
+
+_l_walk = t.PathFindRegion()
+_l_walk.extend([t.vec2(0, 0), t.vec2(20, 0), t.vec2(20, 20), t.vec2(60, 20), t.vec2(60, 60), t.vec2(0, 60)])
+_l_path = list(_l_walk.find_path(t.vec2(10, 40), t.vec2(80, -10)))
+assert _l_path and round(_l_path[-1].y) == 40 and round(_l_path[-1].x) == 60
+_trap_walk = t.PathFindRegion()
+_trap_walk.extend([t.vec2(0, 0), t.vec2(60, 0), t.vec2(60, 40), t.vec2(0, 40)])
+_trap_walk.block_regions["b"] = _rect_rgn(10, 10, 20, 20)
+_esc = list(_trap_walk.find_path(t.vec2(15, 15), t.vec2(50, 15)))
+assert len(_esc) == 2 and not _trap_walk.block_regions["b"].is_point_inside(_esc[-1])
+_gap_walk = t.PathFindRegion()
+_gap_walk.extend([t.vec2(0, 0), t.vec2(60, 0), t.vec2(60, 40), t.vec2(0, 40)])
+_gap_walk.block_regions["top"] = _rect_rgn(20, 0, 26, 19)
+_gap_walk.block_regions["bot"] = _rect_rgn(20, 21, 26, 40)
+_gap = list(_gap_walk.find_path(t.vec2(5, 20), t.vec2(55, 20)))
+assert len(_gap) >= 2 and _gap[0] == t.vec2(5, 20) and _gap[-1] == t.vec2(55, 20)
