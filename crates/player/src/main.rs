@@ -1,4 +1,4 @@
-use ::scene::{SpriteBatch, SpriteCmd};
+use ::scene::{EffectSpan, EffectUniform, SpriteBatch, SpriteCmd};
 use macroquad::prelude::*;
 use pyo3::prelude::*;
 use pyo3::types::PyModule;
@@ -226,9 +226,33 @@ impl Runtime {
                 .call_method1(py, "on_frame", (dt, false, pos, buttons))?;
             let mut s = self.session.borrow_mut(py);
             let commands = std::mem::take(&mut s.sprites);
+            let raw_effects = std::mem::take(&mut s.effects);
             let quit = s.quit_requested();
             show_mouse(s.cursor_visible());
             drop(s);
+            let spans = raw_effects
+                .into_iter()
+                .map(|ef| EffectSpan {
+                    start: ef.start,
+                    end: ef.end,
+                    key: ef.key,
+                    fragment: ef.fragment,
+                    uniforms: ef
+                        .uniforms
+                        .into_iter()
+                        .map(|(k, v)| {
+                            let u = match v {
+                                script::ScriptUniform::Float(x) => EffectUniform::Float(x),
+                                script::ScriptUniform::Int(x) => EffectUniform::Int(x),
+                                script::ScriptUniform::Vec2(x) => EffectUniform::Vec2(x),
+                                script::ScriptUniform::Vec4(x) => EffectUniform::Vec4(x),
+                                script::ScriptUniform::Mat4(x) => EffectUniform::Mat4(x),
+                            };
+                            (k, u)
+                        })
+                        .collect(),
+                })
+                .collect();
             let cmds = commands
                 .iter()
                 .map(|sp| {
@@ -240,11 +264,12 @@ impl Runtime {
                         corners: sp.corners,
                         opacity: sp.opacity,
                         layer: sp.layer,
+                        is_yuv: sp.is_yuv,
                         pixels: bytes.as_bytes(),
                     })
                 })
                 .collect::<PyResult<_>>()?;
-            batch.prepare(cmds);
+            batch.prepare_with_effects(cmds, spans);
             Ok(quit)
         })
     }
@@ -311,6 +336,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     target.texture.set_filter(FilterMode::Linear);
     let mut batch = SpriteBatch::default();
     let mut frame: u64 = 0;
+    let mut elapsed_time: f32 = 0.0;
     let mut step_ms = Vec::new();
     let mut total_ms = Vec::new();
 
@@ -368,7 +394,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         cam.render_target = Some(target.clone());
         set_camera(&cam);
         clear_background(BLACK);
-        batch.draw();
+        elapsed_time += dt as f32;
+        batch.draw_with_effects(
+            GAME_W as u32,
+            GAME_H as u32,
+            &target,
+            elapsed_time,
+            dt as f32,
+        );
         set_default_camera();
         let request = Python::attach(|py| rt.session.borrow_mut(py).take_screenshot());
         if let Some((path, width, height)) = request

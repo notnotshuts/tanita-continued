@@ -1,6 +1,7 @@
-//! Reusable GPU sprite batcher with stable layer sorting and bounded LRU texture cache.
+//! Reusable GPU sprite batcher with stable layer sorting, O(1) LRU texture cache,
+//! GPU YUV420p->RGB conversion shader, and optional GLSL effect passes.
 use macroquad::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub struct SpriteCmd<'a> {
     pub key: usize,
@@ -8,7 +9,26 @@ pub struct SpriteCmd<'a> {
     pub corners: [[f32; 2]; 4],
     pub opacity: f32,
     pub layer: i32,
+    pub is_yuv: bool,
     pub pixels: &'a [u8],
+}
+
+#[derive(Clone, Debug)]
+pub enum EffectUniform {
+    Float(f32),
+    Int(i32),
+    Vec2([f32; 2]),
+    Vec4([f32; 4]),
+    Mat4([f32; 16]),
+}
+
+#[derive(Clone, Debug)]
+pub struct EffectSpan {
+    pub start: usize,
+    pub end: usize,
+    pub key: String,
+    pub fragment: String,
+    pub uniforms: Vec<(String, EffectUniform)>,
 }
 
 pub(crate) fn sort_indices(layers: &[i32]) -> Vec<usize> {
@@ -23,13 +43,24 @@ struct CacheEntry<T> {
     stamp: u64,
 }
 
+struct DrawMesh {
+    mesh: Mesh,
+    is_yuv: bool,
+}
+
 pub struct SpriteBatch {
     textures: HashMap<(usize, [u16; 2]), CacheEntry<Texture2D>>,
     used_bytes: usize,
     max_entries: usize,
     max_bytes: usize,
     tick: u64,
-    meshes: Vec<Mesh>,
+    meshes: Vec<DrawMesh>,
+    spans: Vec<EffectSpan>,
+    yuv_material: Option<Material>,
+    effect_materials: HashMap<String, Material>,
+    bad_effects: HashSet<String>,
+    effect_target: Option<RenderTarget>,
+    effect_size: (u32, u32),
 }
 
 impl Default for SpriteBatch {
@@ -41,6 +72,12 @@ impl Default for SpriteBatch {
             max_bytes: resources::MAX_BYTES,
             tick: 0,
             meshes: Vec::new(),
+            spans: Vec::new(),
+            yuv_material: None,
+            effect_materials: HashMap::new(),
+            bad_effects: HashSet::new(),
+            effect_target: None,
+            effect_size: (0, 0),
         }
     }
 }
@@ -68,6 +105,7 @@ fn evict_oldest<T>(
 impl SpriteBatch {
     pub fn clear(&mut self) {
         self.meshes.clear();
+        self.spans.clear();
     }
     fn texture(&mut self, sprite: &SpriteCmd<'_>) -> Texture2D {
         self.tick = self.tick.wrapping_add(1);
@@ -99,8 +137,13 @@ impl SpriteBatch {
         texture
     }
     pub fn prepare(&mut self, commands: Vec<SpriteCmd<'_>>) {
+        self.prepare_with_effects(commands, Vec::new());
+    }
+    pub fn prepare_with_effects(&mut self, commands: Vec<SpriteCmd<'_>>, spans: Vec<EffectSpan>) {
         self.clear();
-        let already_sorted = commands.windows(2).all(|w| w[0].layer <= w[1].layer);
+        let has_spans = !spans.is_empty();
+        // Preserve draw-order ranges when effect spans bracket subtrees.
+        let already_sorted = has_spans || commands.windows(2).all(|w| w[0].layer <= w[1].layer);
         let order = if already_sorted {
             None
         } else {
@@ -121,17 +164,186 @@ impl SpriteBatch {
                 .zip(uv)
                 .map(|(&[x, y], uv)| Vertex::new2(vec3(x, y, 0.), uv, tint))
                 .collect();
-            self.meshes.push(Mesh {
-                vertices,
-                indices: vec![0, 1, 2, 0, 2, 3],
-                texture: Some(texture),
+            self.meshes.push(DrawMesh {
+                mesh: Mesh {
+                    vertices,
+                    indices: vec![0, 1, 2, 0, 2, 3],
+                    texture: Some(texture),
+                },
+                is_yuv: sprite.is_yuv,
             });
         }
+        self.spans = spans;
     }
-    pub fn draw(&self) {
-        for mesh in &self.meshes {
-            draw_mesh(mesh);
+    fn ensure_yuv(&mut self) -> Option<&Material> {
+        if self.yuv_material.is_none() {
+            match load_material(
+                ShaderSource::Glsl {
+                    vertex: include_str!("yuv.vert"),
+                    fragment: include_str!("yuv.frag"),
+                },
+                MaterialParams::default(),
+            ) {
+                Ok(mat) => self.yuv_material = Some(mat),
+                Err(err) => eprintln!("yuv shader disabled: {err}"),
+            }
         }
+        self.yuv_material.as_ref()
+    }
+    fn compile_effect(&mut self, span: &EffectSpan) -> Option<Material> {
+        if self.bad_effects.contains(&span.key) {
+            return None;
+        }
+        if let Some(mat) = self.effect_materials.get(&span.key) {
+            return Some(mat.clone());
+        }
+        if self.effect_materials.len() >= 32 {
+            self.effect_materials.clear();
+        }
+        let uniforms: Vec<UniformDesc> = [
+            UniformDesc::new("TIME", UniformType::Float1),
+            UniformDesc::new("TIME_DELTA", UniformType::Float1),
+            UniformDesc::new("TEXTURE_SIZE", UniformType::Float2),
+        ]
+        .into_iter()
+        .chain(span.uniforms.iter().map(|(name, u)| {
+            let ut = match u {
+                EffectUniform::Float(_) => UniformType::Float1,
+                EffectUniform::Int(_) => UniformType::Int1,
+                EffectUniform::Vec2(_) => UniformType::Float2,
+                EffectUniform::Vec4(_) => UniformType::Float4,
+                EffectUniform::Mat4(_) => UniformType::Mat4,
+            };
+            UniformDesc::new(name, ut)
+        }))
+        .collect();
+        match load_material(
+            ShaderSource::Glsl {
+                vertex: include_str!("screen.vert"),
+                fragment: &span.fragment,
+            },
+            MaterialParams {
+                uniforms,
+                ..Default::default()
+            },
+        ) {
+            Ok(mat) => {
+                self.effect_materials.insert(span.key.clone(), mat.clone());
+                Some(mat)
+            }
+            Err(err) => {
+                eprintln!("effect shader '{}' disabled: {err}", span.key);
+                self.bad_effects.insert(span.key.clone());
+                None
+            }
+        }
+    }
+    fn draw_range(&mut self, start: usize, end: usize) {
+        let needs_yuv = self.meshes[start..end].iter().any(|m| m.is_yuv);
+        if needs_yuv {
+            let _ = self.ensure_yuv();
+        }
+        let mut active_yuv = false;
+        for dm in &self.meshes[start..end] {
+            if dm.is_yuv != active_yuv {
+                if dm.is_yuv
+                    && let Some(mat) = &self.yuv_material
+                {
+                    gl_use_material(mat);
+                    active_yuv = true;
+                } else {
+                    gl_use_default_material();
+                    active_yuv = false;
+                }
+            }
+            draw_mesh(&dm.mesh);
+        }
+        if active_yuv {
+            gl_use_default_material();
+        }
+    }
+    pub fn draw(&mut self) {
+        let len = self.meshes.len();
+        self.draw_range(0, len);
+    }
+    pub fn draw_with_effects(
+        &mut self,
+        target_w: u32,
+        target_h: u32,
+        target: &RenderTarget,
+        time: f32,
+        dt: f32,
+    ) {
+        let len = self.meshes.len();
+        if self.spans.is_empty() {
+            self.draw_range(0, len);
+            return;
+        }
+        let spans = std::mem::take(&mut self.spans);
+        let mut cursor = 0usize;
+        for span in &spans {
+            let start = span.start.min(len);
+            let end = span.end.min(len);
+            if start < cursor || start >= end {
+                continue;
+            }
+            if cursor < start {
+                self.draw_range(cursor, start);
+            }
+            let Some(mat) = self.compile_effect(span) else {
+                self.draw_range(start, end);
+                cursor = end;
+                continue;
+            };
+            if self.effect_size != (target_w, target_h) {
+                let rt = render_target(target_w, target_h);
+                rt.texture.set_filter(FilterMode::Linear);
+                self.effect_target = Some(rt);
+                self.effect_size = (target_w, target_h);
+            }
+            let fx_rt = self.effect_target.as_ref().unwrap().clone();
+            let mut fx_cam =
+                Camera2D::from_display_rect(Rect::new(0., 0., target_w as f32, target_h as f32));
+            fx_cam.render_target = Some(fx_rt.clone());
+            set_camera(&fx_cam);
+            clear_background(Color::new(0., 0., 0., 0.));
+            self.draw_range(start, end);
+
+            let mut main_cam =
+                Camera2D::from_display_rect(Rect::new(0., 0., target_w as f32, target_h as f32));
+            main_cam.render_target = Some(target.clone());
+            set_camera(&main_cam);
+            mat.set_uniform("TIME", time);
+            mat.set_uniform("TIME_DELTA", dt);
+            mat.set_uniform("TEXTURE_SIZE", (target_w as f32, target_h as f32));
+            for (name, val) in &span.uniforms {
+                match val {
+                    EffectUniform::Float(v) => mat.set_uniform(name, *v),
+                    EffectUniform::Int(v) => mat.set_uniform(name, *v),
+                    EffectUniform::Vec2(v) => mat.set_uniform(name, *v),
+                    EffectUniform::Vec4(v) => mat.set_uniform(name, *v),
+                    EffectUniform::Mat4(v) => mat.set_uniform(name, Mat4::from_cols_array(v)),
+                }
+            }
+            gl_use_material(&mat);
+            draw_texture_ex(
+                &fx_rt.texture,
+                0.,
+                0.,
+                WHITE,
+                DrawTextureParams {
+                    dest_size: Some(vec2(target_w as f32, target_h as f32)),
+                    flip_y: true,
+                    ..Default::default()
+                },
+            );
+            gl_use_default_material();
+            cursor = end;
+        }
+        if cursor < len {
+            self.draw_range(cursor, len);
+        }
+        self.spans = spans;
     }
 }
 

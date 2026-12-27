@@ -50,6 +50,7 @@ impl Quest {
                         corners: s.corners,
                         opacity: s.opacity,
                         layer: s.layer,
+                        is_yuv: s.is_yuv,
                         pixels: bytes.as_bytes(),
                     })
                 })

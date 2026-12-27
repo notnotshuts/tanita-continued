@@ -259,6 +259,7 @@ class GameObject:
         self.rotation = 0
         self._effect = None
         self._effect_enabled = False
+        self._effect_active = False
         self._effect_technique = "Render"
         self._effect_params = {}
 
@@ -307,10 +308,17 @@ class GameObject:
             self._effect_params[str(name)] = seq
 
     def begin_update(self):
-        pass
+        d = self.__dict__
+        if d.get("_effect_enabled") and d.get("_effect"):
+            d["_effect_active"] = session._begin_effect(
+                d["_effect"], d["_effect_technique"], d["_effect_params"]
+            )
 
     def end_update(self):
-        pass
+        d = self.__dict__
+        if d.get("_effect_active"):
+            d["_effect_active"] = False
+            session._end_effect()
 
     @property
     def parent(self):
@@ -796,7 +804,7 @@ class Sequence:
         bb = self.__dict__["bounding_box"]
         self._quad = self._corners(bb.x, bb.y, owner, position)
 
-    def _submit(self, image, owner, position=None):
+    def _submit(self, image, owner, position=None, yuv=False):
         w, h, rgba = image
         sd = self.__dict__
         bb = sd["bounding_box"]
@@ -807,7 +815,7 @@ class Sequence:
         if sd["visible"] and opacity > 0:
             if (w, h) != (bb.x, bb.y):
                 quad = self._corners(w, h, owner, position)
-            session._draw(rgba, (w, h), quad, opacity, sd["layer"])
+            session._draw(rgba, (w, h), quad, opacity, sd["layer"], yuv)
 
     def is_inside(self, point):
         if not self.visible or not self._quad:
@@ -869,7 +877,7 @@ class Sequence:
 class VideoSequence(Sequence):
     def __init__(self, path, resolved):
         super().__init__(path, 1)
-        self._stream = VideoStream(resolved)
+        self._stream = VideoStream(resolved, yuv=True)
         self.bounding_box = vec2(*self._stream.size)
         self.fps = self._stream.fps
         _videos.add(self)
@@ -902,7 +910,7 @@ class VideoSequence(Sequence):
             if self._video_sound is not None:
                 self._video_sound.render()
         if self._image is not None:
-            self._submit(self._image, owner)
+            self._submit(self._image, owner, yuv=self._stream.yuv)
         return self.frame
 
 

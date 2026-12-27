@@ -370,6 +370,15 @@ fn mix() {
         (pcm[0] - 0.).abs() < 1e-5 && (pcm[2] - 0.25).abs() < 1e-5 && (pcm[4] - 0.5).abs() < 1e-5
     );
     assert_eq!(pcm[2], pcm[3]);
+    let yuv = [16u8, 80, 140, 235, 128, 200];
+    let mut gpu = Vec::new();
+    StreamVideo::pack_yuv420_to_gpu_rgba(&yuv, 2, 2, &mut gpu);
+    assert_eq!(
+        gpu,
+        vec![
+            16, 128, 200, 255, 80, 128, 200, 255, 140, 128, 200, 255, 235, 128, 200, 255
+        ]
+    );
 }
 #[cfg(feature = "playback")]
 pub mod player;

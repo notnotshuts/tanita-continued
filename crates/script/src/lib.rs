@@ -61,19 +61,38 @@ impl Vector {
         format!("vec2({}, {})", self.x, self.y)
     }
 }
-/// One immutable RGBA frame and its transformed corners, in UV order.
+/// One immutable RGBA (or packed YUV420p-in-RGBA) frame and its transformed corners, in UV order.
 pub struct Sprite {
     pub pixels: Py<pyo3::types::PyBytes>,
     pub size: [u16; 2],
     pub corners: [[f32; 2]; 4],
     pub opacity: f32,
     pub layer: i32,
+    pub is_yuv: bool,
+}
+#[derive(Clone, Debug)]
+pub enum ScriptUniform {
+    Float(f32),
+    Int(i32),
+    Vec2([f32; 2]),
+    Vec4([f32; 4]),
+    Mat4([f32; 16]),
+}
+#[derive(Clone, Debug)]
+pub struct ScriptEffectSpan {
+    pub start: usize,
+    pub end: usize,
+    pub key: String,
+    pub fragment: String,
+    pub uniforms: Vec<(String, ScriptUniform)>,
 }
 #[pyclass(module = "Tanita2")]
 pub struct Session {
     pub game: Game,
     mixer: media::Mixer,
     pub sprites: Vec<Sprite>,
+    pub effects: Vec<ScriptEffectSpan>,
+    effect_stack: Vec<ScriptEffectSpan>,
     archive: Option<resources::Archive>,
     game_root: Option<std::path::PathBuf>,
     cursor_visible: bool,
@@ -88,6 +107,8 @@ impl Default for Session {
             game: Game::default(),
             mixer: media::Mixer::default(),
             sprites: Vec::new(),
+            effects: Vec::new(),
+            effect_stack: Vec::new(),
             archive: None,
             game_root: None,
             cursor_visible: true,
@@ -203,9 +224,85 @@ impl Session {
         self.sprites.len()
     }
     fn begin_frame(&mut self) {
-        self.sprites.clear()
+        self.sprites.clear();
+        self.effects.clear();
+        self.effect_stack.clear();
     }
-    #[pyo3(signature=(pixels, size, corners, opacity, layer=0))]
+    fn _begin_effect(
+        &mut self,
+        path: &str,
+        technique: &str,
+        params: &Bound<'_, pyo3::types::PyDict>,
+    ) -> PyResult<bool> {
+        if path.is_empty() || path.contains('\0') {
+            return Ok(false);
+        }
+        let lower = path.to_ascii_lowercase();
+        if !(lower.ends_with(".frag") || lower.ends_with(".glsl")) {
+            return Ok(false);
+        }
+        let p = std::path::Path::new(path);
+        if p.components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(PyValueError::new_err("invalid effect shader path"));
+        }
+        let candidate = if p.is_file() {
+            p.to_path_buf()
+        } else if let Some(root) = &self.game_root {
+            root.join(p)
+        } else {
+            return Ok(false);
+        };
+        if !candidate.is_file() {
+            return Ok(false);
+        }
+        let meta = std::fs::metadata(&candidate)?;
+        if meta.len() > 65_536 {
+            return Err(PyValueError::new_err("effect shader exceeds 64 KiB"));
+        }
+        let fragment = std::fs::read_to_string(&candidate)?;
+        let mut uniforms = Vec::new();
+        for (k, v) in params.iter() {
+            let name: String = k.extract()?;
+            if let Ok(b) = v.extract::<bool>() {
+                uniforms.push((name, ScriptUniform::Int(i32::from(b))));
+            } else if let Ok(i) = v.extract::<i32>() {
+                uniforms.push((name, ScriptUniform::Int(i)));
+            } else if let Ok(f) = v.extract::<f32>() {
+                if f.is_finite() {
+                    uniforms.push((name, ScriptUniform::Float(f)));
+                }
+            } else if let Ok(vec) = v.extract::<Vector>() {
+                uniforms.push((name, ScriptUniform::Vec2([vec.x, vec.y])));
+            } else if let Ok(seq) = v.extract::<Vec<f32>>() {
+                if seq.len() == 4 {
+                    uniforms.push((name, ScriptUniform::Vec4([seq[0], seq[1], seq[2], seq[3]])));
+                } else if seq.len() == 16 {
+                    let mut m = [0.0f32; 16];
+                    m.copy_from_slice(&seq);
+                    uniforms.push((name, ScriptUniform::Mat4(m)));
+                }
+            }
+        }
+        self.effect_stack.push(ScriptEffectSpan {
+            start: self.sprites.len(),
+            end: self.sprites.len(),
+            key: format!("{path}#{technique}"),
+            fragment,
+            uniforms,
+        });
+        Ok(true)
+    }
+    fn _end_effect(&mut self) {
+        if let Some(mut span) = self.effect_stack.pop() {
+            span.end = self.sprites.len();
+            if span.end > span.start {
+                self.effects.push(span);
+            }
+        }
+    }
+    #[pyo3(signature=(pixels, size, corners, opacity, layer=0, yuv=false))]
     fn _draw(
         &mut self,
         pixels: &Bound<'_, pyo3::types::PyBytes>,
@@ -213,6 +310,7 @@ impl Session {
         corners: [[f32; 2]; 4],
         opacity: f32,
         layer: i32,
+        yuv: bool,
     ) -> PyResult<()> {
         let [w, h] = size;
         if !(1..=8192).contains(&w)
@@ -232,6 +330,7 @@ impl Session {
             corners,
             opacity: opacity.clamp(0., 1.),
             layer,
+            is_yuv: yuv,
         });
         Ok(())
     }
@@ -343,28 +442,47 @@ fn _archive_texture<'py>(
 #[pyclass(module = "Tanita2")]
 struct VideoStream {
     stream: media::StreamVideo,
+    scratch: Vec<u8>,
     #[pyo3(get)]
     size: (u32, u32),
     #[pyo3(get)]
     fps: f64,
+    #[pyo3(get)]
+    yuv: bool,
 }
 #[pymethods]
 impl VideoStream {
     #[new]
-    fn new(path: std::path::PathBuf) -> PyResult<Self> {
-        let (stream, w, h, fps) = media::StreamVideo::open_theora(path)?;
+    #[pyo3(signature=(path, yuv=false))]
+    fn new(path: std::path::PathBuf, yuv: bool) -> PyResult<Self> {
+        let (stream, w, h, fps) = if yuv {
+            media::StreamVideo::open_theora_yuv(path)?
+        } else {
+            media::StreamVideo::open_theora(path)?
+        };
         Ok(Self {
             stream,
+            scratch: Vec::new(),
             size: (w, h),
             fps,
+            yuv,
         })
     }
     fn next_frame<'py>(
         &mut self,
         py: Python<'py>,
     ) -> PyResult<Option<Bound<'py, pyo3::types::PyBytes>>> {
+        let yuv = self.yuv;
+        let (w, h) = self.size;
         let frame = py.detach(|| self.stream.next_frame())?;
-        Ok(frame.map(|data| pyo3::types::PyBytes::new(py, data)))
+        Ok(frame.map(|data| {
+            if yuv {
+                media::StreamVideo::pack_yuv420_to_gpu_rgba(data, w, h, &mut self.scratch);
+                pyo3::types::PyBytes::new(py, &self.scratch)
+            } else {
+                pyo3::types::PyBytes::new(py, data)
+            }
+        }))
     }
     fn rewind(&mut self) -> PyResult<()> {
         Ok(self.stream.rewind()?)
@@ -448,4 +566,47 @@ fn screenshot_request_consumed_once() {
     assert!(session.take_screenshot().is_none());
     assert!(session.save_screenshot("bad.png", 0, 64).is_err());
     assert!(session.save_screenshot("bad.png", 4097, 64).is_err());
+}
+
+#[test]
+fn effect_shader_validation_and_span() {
+    Python::attach(|py| {
+        let mut session = Session::default();
+        let params = pyo3::types::PyDict::new(py);
+        params.set_item("gain", 0.5f32).unwrap();
+        // Legacy .fx ignored safely without crashing.
+        assert!(!session._begin_effect("glow.fx", "Render", &params).unwrap());
+        // Path traversal rejected.
+        assert!(
+            session
+                ._begin_effect("../evil.frag", "Render", &params)
+                .is_err()
+        );
+        // Valid temporary .frag file records span over submitted sprites.
+        let path = std::env::temp_dir().join("tanita_test_fx.frag");
+        std::fs::write(
+            &path,
+            "#version 100\nvoid main(){gl_FragColor=vec4(1.0);}\n",
+        )
+        .unwrap();
+        let active = session
+            ._begin_effect(path.to_str().unwrap(), "Render", &params)
+            .unwrap();
+        assert!(active);
+        let px = pyo3::types::PyBytes::new(py, &[255; 16]);
+        session
+            ._draw(
+                &px,
+                [2, 2],
+                [[0., 0.], [2., 0.], [2., 2.], [0., 2.]],
+                1.,
+                0,
+                false,
+            )
+            .unwrap();
+        session._end_effect();
+        assert_eq!(session.effects.len(), 1);
+        assert_eq!((session.effects[0].start, session.effects[0].end), (0, 1));
+        let _ = std::fs::remove_file(path);
+    });
 }
