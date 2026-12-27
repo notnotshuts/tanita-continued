@@ -92,6 +92,11 @@ def test_voice():
     st.play()
     t.mix_audio(6000)
     assert st.is_over and not st.is_playing
+    # Game scripts (e.g. Location01_1 Plane) override instance attributes like rewind.
+    called = []
+    st.rewind = lambda: called.append(True)
+    st.rewind()
+    assert called == [True]
     import subprocess
     from tempfile import TemporaryDirectory
 

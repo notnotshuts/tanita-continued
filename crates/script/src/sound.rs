@@ -84,7 +84,7 @@ impl Source {
 }
 
 /// A Python-owned voice. GameObject holds the strong reference.
-#[pyclass(module = "Tanita2", weakref)]
+#[pyclass(module = "Tanita2", weakref, dict)]
 pub struct Sound {
     source: Source,
     #[pyo3(get, set)]
