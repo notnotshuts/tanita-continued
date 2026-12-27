@@ -88,6 +88,10 @@ def test_voice():
     assert any(abs(v) > 1e-4 for v in t.mix_audio(200))
     st.rewind()
     assert not st.is_playing
+    st.looped = False
+    st.play()
+    t.mix_audio(6000)
+    assert st.is_over and not st.is_playing
     import subprocess
     from tempfile import TemporaryDirectory
 

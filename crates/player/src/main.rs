@@ -247,7 +247,6 @@ impl Runtime {
         })
     }
 
-    #[cfg(feature = "audio")]
     fn mix_audio(&self, frames: usize) -> PyResult<Vec<f32>> {
         Python::attach(|py| {
             self.t2
@@ -318,12 +317,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let dt = (get_frame_time() as f64).clamp(1e-4, 0.1);
         let quit = rt.step(dt, mx, my, buttons, &mut batch)?;
+        let audio_frames = ((dt * 48_000.0).round() as usize).clamp(1, 48_000);
         #[cfg(feature = "audio")]
-        if let Some(q) = &audio
-            && q.size() < 9600 * 4
-        {
-            q.queue_audio(&rt.mix_audio(1600)?)?;
+        if let Some(q) = &audio {
+            if q.size() < 9600 * 4 {
+                let mix_n = if q.size() < 3200 * 4 {
+                    audio_frames.max(1600)
+                } else {
+                    audio_frames
+                };
+                q.queue_audio(&rt.mix_audio(mix_n)?)?;
+            }
+        } else {
+            let _ = rt.mix_audio(audio_frames)?;
         }
+        #[cfg(not(feature = "audio"))]
+        let _ = rt.mix_audio(audio_frames)?;
 
         let mut cam = Camera2D::from_display_rect(Rect::new(0.0, 0.0, GAME_W, GAME_H));
         cam.render_target = Some(target.clone());

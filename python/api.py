@@ -1,6 +1,7 @@
 """Python conveniences built over native Tanita2 types."""
 import math as _math
 from pathlib import Path as _Path
+import random as _random
 import weakref as _weakref
 from enum import IntEnum as _IntEnum
 
@@ -369,6 +370,15 @@ class Layer(GameObject):
 
 
 class PointContainer(GameObject, list):
+    # Engine containers are mutable scene nodes, keyed by identity in scripts.
+    __hash__ = object.__hash__
+
+    def __eq__(self, other):
+        return self is other
+
+    def __ne__(self, other):
+        return self is not other
+
     push = list.append
 
     def __nonzero__(self):
@@ -404,7 +414,9 @@ class Region(PointContainer):
 
 class AnimatedObject(GameObject):
     def __init__(self):
-        super().__init__()
+        # The native constructor always initializes GameObject, even when a
+        # script inserts a non-cooperative mixin between the two bases.
+        GameObject.__init__(self)
         self.states = tanita2_dict()
         self.sequences = tanita2_dict()
         self._state = None
@@ -426,6 +438,7 @@ class AnimatedObject(GameObject):
         if target.sequence is not None:
             seq = self.sequences[target.sequence]
             seq.frame = 0
+            seq._phase = 0
             seq.play()
         target.on_enter()
 
@@ -445,15 +458,32 @@ class AnimatedObject(GameObject):
         self.add_sequence(name, path, frames, compressed)
         seq = self.sequences[name]
         if sounds:
-            for idx, snd_name in (sounds.items() if isinstance(sounds, dict) else enumerate(sounds)):
+            if isinstance(sounds, dict):
+                pairs = sounds.items()
+            else:
+                pairs = []
+                for i, item in enumerate(sounds):
+                    if (
+                        isinstance(item, (tuple, list))
+                        and len(item) == 2
+                        and isinstance(item[0], int)
+                        and not isinstance(item[0], bool)
+                    ):
+                        pairs.append((item[0], item[1]))
+                    else:
+                        pairs.append((i, item))
+            for idx, snd_name in pairs:
                 if snd_name is None:
                     continue
                 if snd_name in self.sounds:
-                    seq._frame_sounds[int(idx)] = self.sounds[snd_name]
-                elif isinstance(snd_name, ResourceId) or isinstance(snd_name, (str, _Path)):
+                    snd = self.sounds[snd_name]
+                elif isinstance(snd_name, (ResourceId, str, _Path)):
                     key = f"__seq_{name}_{idx}"
                     self.add_sound(key, snd_name)
-                    seq._frame_sounds[int(idx)] = self.sounds[key]
+                    snd = self.sounds[key]
+                else:
+                    continue
+                seq._frame_sounds.setdefault(int(idx), []).append(snd)
 
     add_large_sound_sequence = add_sound_sequence
 
@@ -625,11 +655,23 @@ class Sequence:
                 self.stop()
             if self._video_sound is not None and self.is_playing:
                 self._video_sound.render()
-            if self.frame != prev and self.frame in self._frame_sounds:
-                snd = self._frame_sounds[self.frame]
-                if owner is not None:
-                    snd.position = owner.absolute_position
-                snd.play()
+            if steps > 0 and self._frame_sounds:
+                if self.looped:
+                    played = (
+                        (prev - k if self.reversed else prev + k) % self.frame_count
+                        for k in range(min(steps, self.frame_count))
+                    )
+                elif self.reversed:
+                    played = range(prev, max(prev - steps, -1), -1)
+                else:
+                    played = range(prev, min(prev + steps, self.frame_count))
+                for idx in played:
+                    if idx in self._frame_sounds:
+                        snd = _random.choice(self._frame_sounds[idx])
+                        if owner is not None:
+                            snd.position = owner.absolute_position
+                        snd.rewind()
+                        snd.play()
         if self._images:
             self._submit(self._images[self.frame], owner)
         return self.frames[self.frame]
@@ -702,7 +744,26 @@ class KeyPointList(tanita2_dict):
         super().__setitem__(name, key)
 
 
+class _PathIterator:
+    """Legacy movement scripts slice path.__iter__() before enumerating."""
+    def __init__(self, path):
+        self._path = path
+        self._points = list.__iter__(path)
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        return next(self._points)
+
+    def __getitem__(self, index):
+        return self._path[index]
+
+
 class Path(PointContainer):
+    def __iter__(self):
+        return _PathIterator(self)
+
     def __init__(self):
         super().__init__()
         self._keys = KeyPointList()
@@ -1029,6 +1090,31 @@ def _straighten(pts, clear):
     return out
 
 
+def _project_goal(a, b, outer, blocks):
+    # Search along the vertical, then horizontal axis back towards the actor.
+    # Test edge intersections instead of walking unbounded distances off screen.
+    for vertical in (True, False):
+        origin = b.y if vertical else b.x
+        direction = 1 if (a.y if vertical else a.x) > origin else -1
+        fixed = b.x if vertical else b.y
+        distances = []
+        for edges, _ in (outer, *blocks):
+            for x1, y1, x2, y2, *_ in edges:
+                if not vertical:
+                    x1, y1, x2, y2 = y1, x1, y2, x2
+                if x1 != x2 and min(x1, x2) <= fixed <= max(x1, x2):
+                    crossing = y1 + (fixed-x1) * (y2-y1) / (x2-x1)
+                    distance = direction * (crossing-origin)
+                    if distance >= 0:
+                        distances.append(distance)
+        for distance in sorted(distances):
+            value = origin + direction * (distance + 0.25)
+            x, y = (fixed, value) if vertical else (value, fixed)
+            if _point_in_poly(x, y, outer) and not any(_point_in_poly(x, y, blk) for blk in blocks):
+                return vec2(x, y)
+    return None
+
+
 class PathFindRegion(Region):
     def __init__(self):
         super().__init__()
@@ -1043,12 +1129,28 @@ class PathFindRegion(Region):
         result = Path()
         if not (_math.isfinite(a.x) and _math.isfinite(a.y) and _math.isfinite(b.x) and _math.isfinite(b.y)):
             return result
-        if not self.is_point_inside(a) or not self.is_point_inside(b):
-            return result
         outer = _poly_data(self)
         if outer is None:
             return result
-        blocks = [d for r in _iter_regions(self.block_regions) if (d := _poly_data(r)) is not None]
+        if not _point_in_poly(a.x, a.y, outer):
+            return result
+        blocks = []
+        for region in _iter_regions(self.block_regions):
+            block = _poly_data(region)
+            if block is None:
+                continue
+            if _point_in_poly(a.x, a.y, block):
+                # A character's own footprint moves with it. Do not ignore a
+                # stationary obstacle just because it covers the starting point.
+                owner = region.parent
+                if owner is not None and owner.absolute_position == a:
+                    continue
+                return result
+            blocks.append(block)
+        if not _point_in_poly(b.x, b.y, outer) or any(_point_in_poly(b.x, b.y, blk) for blk in blocks):
+            b = _project_goal(a, b, outer, blocks)
+            if b is None:
+                return result
 
         def clear(p, q):
             return _segment_clear(p.x, p.y, q.x, q.y, outer, blocks)

@@ -553,3 +553,69 @@ with TemporaryDirectory() as tmp:
     with config.open() as stream:
         values = py24.Py24Function(py24.loads_marshal_24(_config_code), {})(stream, {})
         assert values == {"width": 1024, "windowed": False}
+
+# T22: a newly-created story flag is false until its event occurs.
+Flag = py24._py2_build_class("Flag", (), {"__nonzero__": lambda self: self.value})
+flag = Flag()
+flag.value = 0
+assert not flag
+flag.value = 2
+assert flag
+flag.value = "bad"
+try:
+    bool(flag)
+except TypeError:
+    pass
+else:
+    raise AssertionError("invalid __nonzero__ result accepted")
+
+
+class ScriptMixin(t.GameObject):
+    def __init__(self):
+        raise AssertionError("unexpected script constructor")
+
+
+class MixedActor(t.AnimatedObject, ScriptMixin):
+    pass
+
+
+walker = MixedActor()
+walker.position = t.vec2(4, 4)
+footprint = _rect_rgn(-3, -3, 3, 3)
+walker.objects["footprint"] = footprint
+floor = _make_walk()
+floor.block_regions["actor"] = footprint
+assert not floor.is_point_inside(walker.position)
+route = floor.find_path(walker.position, t.vec2(36, 4))
+assert list(route) == [walker.position, t.vec2(36, 4)]
+assert route.__iter__()[1:] == [t.vec2(36, 4)]
+assert next(iter(route)) == walker.position
+
+# Region keys must survive edits, and distinct nodes with equal points must coexist.
+other_footprint = _rect_rgn(-3, -3, 3, 3)
+registered = {footprint, other_footprint}
+footprint[0] = t.vec2(-4, -4)
+assert len(registered) == 2 and footprint in registered
+floor.block_regions["wall"] = _rect_rgn(17, 0, 19, 40)
+assert not floor.find_path(walker.position, t.vec2(36, 4))
+floor.block_regions["wall"] = _rect_rgn(17, 0, 19, 12)
+route = floor.find_path(walker.position, t.vec2(18, 8))
+assert route and route[-1].x < 17 and route[-1].y == 8
+assert not _hits_rect(route, 17, 19, 0, 12)
+route = floor.find_path(walker.position, t.vec2(8, 70))
+assert route and route[-1].x == 8 and 39 <= route[-1].y < 40
+floor.block_regions["static"] = _rect_rgn(0, 0, 8, 8)
+assert not floor.find_path(walker.position, t.vec2(10, 4))
+
+# T22: tuple-of-pairs sound sequences trigger frame 0 even when animation steps past or ends.
+s_anim = t.AnimatedObject()
+s_anim.add_sound("voice", str(root / "switch.wav"))
+s_anim.add_sound_sequence("say", root / "lens", (0,), ((0, "voice"),))
+s_anim.states["say"] = t.State("say")
+s_anim.state = "say"
+s_anim.update(0.1)
+voice = s_anim.sounds["voice"]
+assert s_anim.sequences["say"].is_over and voice.is_playing and not voice.is_over
+voice.prolonged = True
+t.mix_audio(voice.frames)
+assert voice.is_over and not voice.is_playing

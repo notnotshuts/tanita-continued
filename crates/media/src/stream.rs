@@ -185,8 +185,8 @@ impl StreamVoice {
                 self.refill(REFILL_FRAMES);
             }
             if self.buf.is_empty() {
-                self.crossed_end = true;
                 if self.looped {
+                    self.crossed_end = true;
                     self.cursor = 0.;
                     if self.spawn_decoder().is_err() {
                         self.playing = false;
@@ -199,6 +199,7 @@ impl StreamVoice {
                     }
                 } else {
                     self.rewind();
+                    self.crossed_end = true;
                     break;
                 }
             }
@@ -215,6 +216,25 @@ impl StreamVoice {
                 self.cursor -= drop_n as f64;
                 let drain = drop_n.min(self.buf.len());
                 self.buf.drain(..drain);
+            }
+            if self.buf.is_empty() && self.eof {
+                if self.looped {
+                    self.crossed_end = true;
+                    self.cursor = 0.;
+                    if self.spawn_decoder().is_err() {
+                        self.playing = false;
+                        break;
+                    }
+                    self.refill(REFILL_FRAMES);
+                    if self.buf.is_empty() {
+                        self.playing = false;
+                        break;
+                    }
+                } else {
+                    self.rewind();
+                    self.crossed_end = true;
+                    break;
+                }
             }
         }
     }

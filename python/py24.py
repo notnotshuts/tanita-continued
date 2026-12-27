@@ -365,7 +365,16 @@ def _py2_build_class(name, bases, namespace):
     bases = tuple(bases)
     if not bases:
         bases = (object,)
-    return type(name, bases, dict(namespace))
+    attrs = dict(namespace)
+    if "__nonzero__" in attrs:
+        # Python 2 accepts bool or int. Special methods must be on the class.
+        def truth(obj):
+            value = obj.__nonzero__()
+            if not isinstance(value, int):
+                raise TypeError("__nonzero__ should return bool or int")
+            return bool(value)
+        attrs["__bool__"] = truth
+    return type(name, bases, attrs)
 
 
 _UNARY = {
