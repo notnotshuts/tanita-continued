@@ -1492,6 +1492,11 @@ def boot_game(game_dir):
     """Mount game_dir/Data, install Scripts2..4.pak Python 2.4 loader, and call Lib.engine.on_init(0)."""
     import Tanita2
 
+    # Embedded Python uses the system ANSI code page for redirected Windows logs.
+    if _sys.platform == "win32":
+        for stream in (_sys.stdout, _sys.stderr):
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(encoding="utf-8", errors="backslashreplace", line_buffering=True)
     root = _Path(game_dir).resolve()
     if root.name.lower() == "data" and (root / "Resource.toc").is_file():
         root = root.parent

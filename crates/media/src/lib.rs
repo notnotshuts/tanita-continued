@@ -3,6 +3,24 @@ use std::{
     path::Path,
     process::{Command, Stdio},
 };
+fn decoder_command() -> Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // A portable installation uses its own decoder and has no terminal.
+        let exe = std::env::current_exe()
+            .ok()
+            .map(|p| p.with_file_name("ffmpeg.exe"))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| "ffmpeg.exe".into());
+        let mut cmd = Command::new(exe);
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        cmd
+    }
+    #[cfg(not(windows))]
+    Command::new("ffmpeg")
+}
+
 pub const RATE: usize = 48000;
 pub const FPS: usize = 24;
 pub const WIDTH: usize = 320;
@@ -22,7 +40,7 @@ fn decode(path: &Path, video: bool) -> io::Result<Vec<u8>> {
     file.read_exact(&mut header)?;
     let (format, strip_x) = sniff(header)?;
     let limit = if video { 256 << 20 } else { 64 << 20 };
-    let mut cmd = Command::new("ffmpeg");
+    let mut cmd = crate::decoder_command();
     if strip_x {
         file.seek(SeekFrom::Start(1))?;
         cmd.args([
@@ -192,7 +210,7 @@ pub fn audio_from_bytes(bytes: &[u8]) -> io::Result<Vec<f32>> {
     if payload.len() as u64 > limit {
         return Err(io::Error::other("audio buffer too large"));
     }
-    let mut child = Command::new("ffmpeg")
+    let mut child = crate::decoder_command()
         .args([
             "-v",
             "error",

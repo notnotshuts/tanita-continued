@@ -4,7 +4,7 @@ use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom},
     path::PathBuf,
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     sync::{Arc, Condvar, Mutex},
     thread::JoinHandle,
 };
@@ -145,7 +145,7 @@ impl StreamVideo {
         let mut header = [0u8; 5];
         file.read_exact(&mut header)?;
         let (format, strip_x) = crate::sniff(header)?;
-        let mut cmd = Command::new("ffmpeg");
+        let mut cmd = crate::decoder_command();
         if strip_x {
             file.seek(SeekFrom::Start(1))?;
             cmd.args([

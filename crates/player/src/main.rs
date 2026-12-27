@@ -13,6 +13,7 @@ struct Args {
     frames: Option<u64>,
     capture: Option<PathBuf>,
     bench: bool,
+    fullscreen: Option<bool>,
 }
 
 fn map_format(fmt: script::PixelFormat) -> PixelFormat {
@@ -41,6 +42,8 @@ fn parse_args() -> Result<Args, String> {
                 let v = it.next().ok_or("--capture requires a path")?;
                 args.capture = Some(PathBuf::from(v));
             }
+            "--fullscreen" => args.fullscreen = Some(true),
+            "--windowed" => args.fullscreen = Some(false),
             "--bench" => args.bench = true,
             _ if a.starts_with('-') => return Err(format!("unknown flag: {a}")),
             _ if args.game_dir.is_none() => args.game_dir = Some(PathBuf::from(a)),
@@ -360,9 +363,20 @@ fn window() -> Conf {
 }
 
 #[macroquad::main(window)]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() {
+    if let Err(error) = run_player().await {
+        eprintln!("Player error: {error:?}");
+        std::process::exit(1);
+    }
+}
+
+async fn run_player() -> Result<(), Box<dyn std::error::Error>> {
     let args = parse_args()?;
     let game_dir = resolve_game_dir(args.game_dir)?;
+    let mut fullscreen = args.fullscreen.unwrap_or(false);
+    if fullscreen {
+        set_fullscreen(true);
+    }
     let rt = Runtime::boot(&game_dir)?;
     #[cfg(feature = "audio")]
     let audio = open_audio();
@@ -397,6 +411,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             buttons |= 4;
         }
         for k in get_keys_pressed() {
+            if k == KeyCode::F11
+                || (k == KeyCode::Enter
+                    && (is_key_down(KeyCode::LeftAlt) || is_key_down(KeyCode::RightAlt)))
+            {
+                fullscreen = !fullscreen;
+                set_fullscreen(fullscreen);
+                continue;
+            }
             if let Some(vk) = vk_code(k) {
                 rt.key(vk)?;
             }
