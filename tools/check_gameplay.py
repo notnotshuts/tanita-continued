@@ -202,6 +202,76 @@ def play(root, stage, mode):
         if not game.location02.zoom.is_applied:
             raise RuntimeError("Pin note zoom did not activate")
         print(f"{mode}/{stage}: Ezhik awake and Pin note read", flush=True)
+        save("Location02")
+
+    def repair_bridge():
+        game = world.environment.triggers.game
+        if not game.location02.zoom.is_applied:
+            raise RuntimeError("Pin note state lost after restart")
+        click(*rcenter(world.location.objects["Junctions"].objects["Pass_location01"], "Click"))
+        frames(100)
+        check_location("Location01")
+        wait_ready()
+        for _ in range(4):
+            if type(world.location).__name__ == "Location03":
+                break
+            rc = rcenter(world.location.objects["Junctions"].objects["Pass_location03"], "Click")
+            click(max(0, min(1020, rc[0])), max(0, min(760, rc[1])))
+            frames(85)
+            wait_ready()
+        check_location("Location03")
+        main = world.location.objects["Main"].objects
+        bridge, log, rod, beach = main["Bridge"], main["Log"], main["Rod"], main["Beach"]
+        click(380, 555)
+        frames(65)
+        click(80, 560)
+        frames(70)
+        wait_ready()
+        zoom_obj = world.environment.tray.tray.objButtons.objects["Actions"].objects["Zoom"]
+        click(*rcenter(zoom_obj, "Click"))
+        frames(10)
+        click(*rcenter(bridge, "Water"))
+        frames(100)
+        wait_ready()
+        if not game.location03.zoom.is_applied:
+            raise RuntimeError("Location03 bridge zoom failed")
+        frames(2, 512, 380)
+        frames(1, 512, 380, 2)
+        frames(5, 512, 380)
+        click(*rcenter(beach, "Click"))
+        frames(120)
+        wait_ready()
+        kr = world.location.objects["Characters"].objects["Characters"].objects["Krosh"]
+        if rcenter(rod, "Click")[0] < 0:
+            frames(30, 20, 380)
+        click(*rcenter(rod, "Click"))
+        for _ in range(150):
+            frames(1)
+            if kr.state == "Catch_wait":
+                break
+        if kr.state != "Catch_wait":
+            raise RuntimeError(f"Krosh did not enter Catch_wait: {kr.state}")
+        for _ in range(800):
+            frames(1)
+            if log.state == "Move" and 130 <= log.position.x <= 200:
+                click(512, 380)
+                frames(120)
+                wait_ready()
+                break
+        if not game.location03.bridge.is_repaired:
+            # Wait briefly if the catch animation is still resolving.
+            frames(120)
+            wait_ready()
+        if not game.location03.bridge.is_repaired:
+            raise RuntimeError("Location03 bridge was not repaired")
+        j04 = world.location.objects["Junctions"].objects["Pass_location04"]
+        if not j04.is_active():
+            raise RuntimeError("Pass_location04 remained closed after bridge repair")
+        click(*rcenter(j04, "Click"))
+        frames(120)
+        wait_ready()
+        check_location("Location04")
+        print(f"{mode}/{stage}: bridge repaired, entered Location04", flush=True)
 
     def return_from_river():
         check_tube2(True)
@@ -258,6 +328,8 @@ def play(root, stage, mode):
                 return return_from_river()
             if stage == "wake":
                 return wake_ezhik()
+            if stage == "bridge":
+                return repair_bridge()
             if stage == "verify":
                 check_tube(True)
             click(650, 370)
@@ -295,13 +367,13 @@ def main():
     for mode in modes:
         with tempfile.TemporaryDirectory() as profile:
             env = dict(os.environ, HOME=profile, APPDATA=profile, USERPROFILE=profile)
-            for stage in ("start", "resume", "verify", "river", "wake"):
+            for stage in ("start", "resume", "verify", "river", "wake", "bridge"):
                 subprocess.run([sys.executable, str(Path(__file__).resolve()), str(root), stage, mode],
                                cwd=profile, env=env, check=True)
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 4 and sys.argv[2] in ("start", "resume", "verify", "river", "wake") and sys.argv[3] in ("wait", "click"):
+    if len(sys.argv) == 4 and sys.argv[2] in ("start", "resume", "verify", "river", "wake", "bridge") and sys.argv[3] in ("wait", "click"):
         play(sys.argv[1], sys.argv[2], sys.argv[3])
     else:
         main()
