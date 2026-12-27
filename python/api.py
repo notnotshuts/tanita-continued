@@ -6,11 +6,19 @@ from enum import IntEnum as _IntEnum
 
 session = Session()
 _voices = _weakref.WeakSet()
+_videos = _weakref.WeakSet()
 
 
 def mix_audio(frames):
     """Return interleaved stereo PCM for the host, at 48 kHz."""
     return _mix_audio(session, list(_voices), frames)
+
+def _stop_media():
+    for video in list(_videos):
+        video.stop()
+    for sound in list(_voices):
+        sound.rewind()
+
 
 pause = session.pause
 resume = session.resume
@@ -110,12 +118,17 @@ def _resolve_path(path):
 
 
 class State:
+    def __setattr__(self, key, value):
+        if value is None and key in ("on_enter", "on_update", "on_exit", "link"):
+            value = empty_function
+        super().__setattr__(key, value)
+
     def __init__(self, sequence, on_enter=None, on_update=None, on_exit=None, link=None):
         self.sequence = sequence
-        self.on_enter = on_enter or empty_function
-        self.on_update = on_update or empty_function
-        self.on_exit = on_exit or empty_function
-        self.link = link or empty_function
+        self.on_enter = on_enter
+        self.on_update = on_update
+        self.on_exit = on_exit
+        self.link = link
 
 
 class tanita2_dict(dict):
@@ -123,23 +136,33 @@ class tanita2_dict(dict):
         return key in self
 
     def iterkeys(self):
-        return iter(self)
+        return list(self)
 
     def iteritems(self):
-        return iter(self.items())
+        return list(self.items())
 
     def itervalues(self):
-        return iter(self.values())
+        return list(self.values())
 
     def swap(self, a, b):
-        self[a], self[b] = self[b], self[a]
+        if a == b:
+            return
+        if a not in self or b not in self:
+            raise KeyError("invalid swap keys")
+        keys = list(self)
+        i, j = keys.index(a), keys.index(b)
+        keys[i], keys[j] = keys[j], keys[i]
+        self._reorder(keys)
+
+    def _reorder(self, keys):
+        items = [(k, self[k]) for k in keys]
+        dict.clear(self)
+        dict.update(self, items)
 
     def push_front(self, key, value):
-        self.pop(key, None)
-        rest = list(self.items())
-        self.clear()
-        self[key] = value
-        self.update(rest)
+        if self.get(key) is not value or key not in self:
+            self[key] = value
+        self._reorder([key] + [k for k in self if k != key])
 
 
 class objects_dict(tanita2_dict):
@@ -153,18 +176,31 @@ class objects_dict(tanita2_dict):
             if ancestor is obj:
                 raise ValueError("object hierarchy cycle")
             ancestor = ancestor.parent
-        if obj.parent is not None:
-            raise ValueError("object already attached")
-        if key in self:
-            del self[key]
-        super().__setitem__(key, obj)
+        previous = obj.parent
+        # Scripts insert into the destination before removing the old key.
+        if self.get(key) is obj:
+            return
         obj._parent = self.owner
-        construct = getattr(obj, "construct", None)
-        if callable(construct):
-            construct()
+        obj.__dict__["name"] = key
+        try:
+            construct = getattr(obj, "construct", None)
+            if previous is None and callable(construct):
+                construct()
+        except BaseException:
+            obj._parent = None
+            raise
+        if key in self:
+            self._detach(key)
+        super().__setitem__(key, obj)
+
+    def _detach(self, key):
+        obj = self[key]
+        if obj.parent is self.owner() and not getattr(obj, "_updating", False):
+            if not any(k != key and v is obj for k, v in self.items()):
+                obj._parent = None
 
     def __delitem__(self, key):
-        self[key]._parent = None
+        self._detach(key)
         super().__delitem__(key)
 
     def clear(self):
@@ -237,7 +273,8 @@ class GameObject:
 
     @property
     def parent(self):
-        return self._parent() if self._parent else None
+        parent = getattr(self, "_parent", None)
+        return parent() if parent else None
 
     @property
     def absolute_rotation(self):
@@ -254,10 +291,19 @@ class GameObject:
         return self._world(vec2(0, 0))
 
     def update_children(self, dt):
-        for child in list(self.objects.values()):
+        for key, child in list(self.objects.items()):
+            if self.objects.get(key) is not child:
+                continue
             fn = getattr(child, "update", None)
             if callable(fn):
-                fn(dt)
+                child._updating = True
+                try:
+                    fn(dt)
+                finally:
+                    child._updating = False
+                    if (self.objects.get(key) is not child and child.parent is self
+                            and not any(v is child for v in self.objects.values())):
+                        child._parent = None
 
     def _add_voice(self, name, path, music, streaming=False):
         if _is_archive_id(path):
@@ -370,6 +416,8 @@ class AnimatedObject(GameObject):
 
     @state.setter
     def state(self, name):
+        if not name or name == self._state:
+            return
         target = self.states[name]
         if self._state is not None:
             self.states[self._state].on_exit()
@@ -412,14 +460,8 @@ class AnimatedObject(GameObject):
     def add_video_sound_sequence(self, name, path):
         raw = path.path if isinstance(path, ResourceId) else path
         resolved = str(_resolve_path(raw))
-        w, h, fps, frames = _load_video(resolved)
-        if not frames:
-            raise ValueError("empty video sequence")
-        seq = Sequence(path, len(frames))
-        seq._images = tuple((w, h, f) for f in frames)
-        seq.bounding_box = vec2(w, h)
-        seq.fps = fps
-        snd = _load_sound(resolved, False)
+        seq = VideoSequence(path, resolved)
+        snd = _load_streaming_sound(resolved, False)
         snd.group = 2
         snd.volume = 100
         snd.nonpositionable = True
@@ -430,6 +472,11 @@ class AnimatedObject(GameObject):
 
     def update(self, dt):
         self.begin_update()
+        if self.is_inside_zregion:
+            self.is_inside_zregion = False
+            self.update_children(dt)
+            self.end_update()
+            return
         self.update_sounds(dt)
         if self._state is not None:
             current = self.states[self._state]
@@ -454,6 +501,7 @@ class Sequence:
         self._video_sound = None
         self.position = vec2(0, 0)
         self.bounding_box = vec2(0, 0)
+        self.visible = True
         self.opacity = 1.0
         self.layer = 0
         self.horizontal_flip = self.vertical_flip = False
@@ -532,23 +580,26 @@ class Sequence:
     def _submit(self, image, owner, position=None):
         w, h, rgba = image
         base = self.position if position is None else position
-        left, right = 0, self.bounding_box.x
-        top, bottom = 0, self.bounding_box.y
-        if self.horizontal_flip:
-            left, right = right, left
-        if self.vertical_flip:
-            top, bottom = bottom, top
-        points = []
-        for x, y in ((left, top), (right, top), (right, bottom), (left, bottom)):
-            p = base + vec2(x, y)
-            if owner is not None:
-                p = owner._world(p)
-            points.append((p.x, p.y))
-        self._quad = points
-        session._draw(rgba, (w, h), points, self.opacity, self.layer)
+
+        def corners(width, height):
+            left, right = (width, 0) if self.horizontal_flip else (0, width)
+            top, bottom = (height, 0) if self.vertical_flip else (0, height)
+            points = []
+            for x, y in ((left, top), (right, top), (right, bottom), (left, bottom)):
+                p = base + vec2(x, y)
+                if owner is not None:
+                    p = owner._world(p)
+                points.append((p.x, p.y))
+            return points
+
+        # DDS padding belongs to the texture quad, not to the hit box.
+        self._quad = corners(self.bounding_box.x, self.bounding_box.y)
+        if self.visible and self.opacity > 0:
+            quad = self._quad if (w, h) == (self.bounding_box.x, self.bounding_box.y) else corners(w, h)
+            session._draw(rgba, (w, h), quad, self.opacity, self.layer)
 
     def is_inside(self, point):
-        if not self._quad:
+        if not self.visible or not self._quad:
             return False
         (x, y), (a, b), _, (c, d) = self._quad
         a, b, c, d = a-x, b-y, c-x, d-y
@@ -582,6 +633,46 @@ class Sequence:
         if self._images:
             self._submit(self._images[self.frame], owner)
         return self.frames[self.frame]
+
+
+class VideoSequence(Sequence):
+    def __init__(self, path, resolved):
+        super().__init__(path, 1)
+        self._stream = VideoStream(resolved)
+        self.bounding_box = vec2(*self._stream.size)
+        self.fps = self._stream.fps
+        _videos.add(self)
+        self._image = None
+
+    def stop(self):
+        super().stop()
+        self._stream.rewind()
+        if self._video_sound is not None:
+            self._video_sound.rewind()
+        self._image = None
+        self.frame = 0
+
+    def render(self, dt, owner=None):
+        if self.is_playing:
+            self._phase += dt * self.fps
+            steps = int(self._phase)
+            self._phase -= steps
+            for _ in range(steps + int(self._image is None)):
+                pixels = self._stream.next_frame()
+                if pixels is None:
+                    self.stop()
+                    self.is_over = True
+                    if self.looped:
+                        self.play()
+                    return
+                if self._image is not None:
+                    self.frame += 1
+                self._image = (*self._stream.size, pixels)
+            if self._video_sound is not None:
+                self._video_sound.render()
+        if self._image is not None:
+            self._submit(self._image, owner)
+        return self.frame
 
 
 class Location(GameObject):

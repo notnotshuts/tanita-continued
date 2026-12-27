@@ -43,16 +43,17 @@ impl Quest {
                 .iter()
                 .map(|s| {
                     let bytes = s.pixels.bind(py);
-                    SpriteCmd {
-                        key: bytes.as_ptr() as usize,
+                    // Python reuses addresses of discarded video frames.
+                    Ok(SpriteCmd {
+                        key: bytes.hash()? as usize,
                         size: s.size,
                         corners: s.corners,
                         opacity: s.opacity,
                         layer: s.layer,
                         pixels: bytes.as_bytes(),
-                    }
+                    })
                 })
-                .collect();
+                .collect::<PyResult<_>>()?;
             batch.prepare(cmds);
             Ok(())
         })

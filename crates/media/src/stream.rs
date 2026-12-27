@@ -110,11 +110,11 @@ impl StreamVoice {
     }
 
     fn kill_decoder(&mut self) {
-        drop(self.stdout.take());
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
         }
+        drop(self.stdout.take());
         if let Some(feeder) = self.feeder.take() {
             let _ = feeder.join();
         }

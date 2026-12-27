@@ -155,7 +155,7 @@ impl Session {
         self.cursor_visible = show;
     }
     #[getter]
-    fn cursor_visible(&self) -> bool {
+    pub fn cursor_visible(&self) -> bool {
         self.cursor_visible
     }
     fn set_cursor_acceleration(&mut self, value: &Bound<'_, PyAny>) -> PyResult<()> {
@@ -332,27 +332,35 @@ fn _archive_texture<'py>(
         pyo3::types::PyBytes::new(py, &tex.pixels),
     ))
 }
-#[pyfunction]
-fn _load_video<'py>(
-    py: Python<'py>,
-    path: &str,
-) -> PyResult<(u32, u32, usize, Vec<Bound<'py, pyo3::types::PyBytes>>)> {
-    let video = py.detach(|| media::Video::open(std::path::Path::new(path)))?;
-    let count = video.frames();
-    let mut frames = Vec::with_capacity(count);
-    for i in 0..count {
-        let samples = i.saturating_mul(media::RATE) / media::FPS;
-        frames.push(pyo3::types::PyBytes::new(
-            py,
-            video.at(media::Clock(samples)),
-        ));
+#[pyclass(module = "Tanita2")]
+struct VideoStream {
+    stream: media::StreamVideo,
+    #[pyo3(get)]
+    size: (u32, u32),
+    #[pyo3(get)]
+    fps: f64,
+}
+#[pymethods]
+impl VideoStream {
+    #[new]
+    fn new(path: std::path::PathBuf) -> PyResult<Self> {
+        let (stream, w, h, fps) = media::StreamVideo::open_theora(path)?;
+        Ok(Self {
+            stream,
+            size: (w, h),
+            fps,
+        })
     }
-    Ok((
-        media::WIDTH as u32,
-        media::HEIGHT as u32,
-        media::FPS,
-        frames,
-    ))
+    fn next_frame<'py>(
+        &mut self,
+        py: Python<'py>,
+    ) -> PyResult<Option<Bound<'py, pyo3::types::PyBytes>>> {
+        let frame = py.detach(|| self.stream.next_frame())?;
+        Ok(frame.map(|data| pyo3::types::PyBytes::new(py, data)))
+    }
+    fn rewind(&mut self) -> PyResult<()> {
+        Ok(self.stream.rewind()?)
+    }
 }
 #[pymodule(name = "Tanita2")]
 pub fn tanita2(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -369,7 +377,7 @@ pub fn tanita2(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_archive_points, m)?)?;
     m.add_function(wrap_pyfunction!(_texture, m)?)?;
     m.add_function(wrap_pyfunction!(_archive_texture, m)?)?;
-    m.add_function(wrap_pyfunction!(_load_video, m)?)?;
+    m.add_class::<VideoStream>()?;
     let code = std::ffi::CString::new(include_str!("../../../python/api.py")).unwrap();
     m.py().run(&code, Some(&m.dict()), None)
 }
@@ -404,5 +412,18 @@ fn scenario() {
             e.print(py);
             panic!("script failed")
         }
+    });
+}
+
+#[test]
+fn padded_texture_keeps_native_quad_and_logical_hit_box() {
+    Python::attach(|py| {
+        let module = PyModule::new(py, "Tanita2").unwrap();
+        tanita2(&module).unwrap();
+        py.run(c"seq = Sequence('pad', 1)\nseq.bounding_box = vec2(3, 2)\nseq.position = vec2(10, 20)\nseq.layer = 7\nseq._submit((4, 4, bytes(64)), None)\nassert not seq.is_inside(vec2(11, 23))", Some(&module.dict()), None).unwrap();
+        let session: Py<Session> = module.getattr("session").unwrap().extract().unwrap();
+        let session = session.borrow(py);
+        assert_eq!(session.sprites[0].corners[2], [14., 24.]);
+        assert_eq!(session.sprites[0].layer, 7);
     });
 }

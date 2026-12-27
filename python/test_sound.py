@@ -113,5 +113,36 @@ def test_voice():
     s_obj._release()
 
 
+def test_video_sequence():
+    import subprocess
+    from tempfile import TemporaryDirectory
+    with TemporaryDirectory() as tmp:
+        path = Path(tmp) / "short.ogm"
+        data = subprocess.check_output([
+            "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=64x48:rate=25",
+            "-f", "lavfi", "-i", "sine=frequency=440", "-t", "0.4",
+            "-c:v", "libtheora", "-c:a", "libvorbis", "-f", "ogg", "pipe:1",
+        ])
+        path.write_bytes(b"x" + data)
+        obj = t.AnimatedObject()
+        obj.add_video_sound_sequence("clip", str(path))
+        seq = obj.sequences["clip"]
+        assert seq.bounding_box == t.vec2(64, 48) and seq.fps == 25
+        seq.play()
+        seq.render(0)
+        first = seq._image[2]
+        assert len(first) == 64 * 48 * 4 and any(t.mix_audio(512))
+        seq.render(0.2)
+        assert seq.frame == 5 and seq._image[2] != first
+        seq.render(0.3)
+        assert seq.is_over and not seq.is_playing and not seq._video_sound.is_playing
+        seq.play()
+        seq.render(0)
+        assert seq._image[2] == first
+        t._stop_media()
+        assert not seq.is_playing and seq._image is None
+
+
 if __name__ == "__main__":
     test_voice()
+    test_video_sequence()

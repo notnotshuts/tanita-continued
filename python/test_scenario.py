@@ -485,3 +485,71 @@ _c_jif = _m_code(
 )
 _fn_jif = py24.Py24Function(py24.loads_marshal_24(_c_jif), {})
 assert _fn_jif(0) == 0 and _fn_jif(1) == 99
+
+# T21. Reordering must preserve key/object associations and avoid reconstruction.
+class Child(t.GameObject):
+    def construct(self):
+        assert self.name not in self.parent.objects
+        self.constructed_as = self.name
+
+tree, other = t.Layer(), t.Layer()
+a, b = Child(), Child()
+tree.objects["a"] = a
+tree.objects["b"] = b
+snapshot = py24._py2_dict_attr(tree.objects, "iteritems")()
+tree.objects.swap("a", "b")
+assert snapshot == [("a", a), ("b", b)]
+assert list(tree.objects.items()) == [("b", b), ("a", a)]
+tree.objects.push_front("a", a)
+assert list(tree.objects.values()) == [a, b]
+other.objects["moved"] = a
+del tree.objects["a"]
+assert a.parent is other and a.constructed_as == "a"
+
+def remove_self(dt):
+    del tree.objects["b"]
+    assert b.parent is tree
+
+b.update = remove_self
+tree.update(0)
+assert b.parent is None
+
+anim = t.AnimatedObject()
+anim.add_sequence("s", root / "lens", [0, 1, 2])
+anim.states["go"] = t.State("s")
+anim.state = "go"
+seq = anim.sequences["s"]
+seq.frame = 1
+anim.state = "go"
+anim.state = ""
+assert seq.frame == 1
+anim.states["go"].link = None
+anim.states["go"].on_update = None
+t.session.begin_frame()
+anim.is_inside_zregion = True
+anim.update(0.05)
+assert not anim.is_inside_zregion and seq.frame == 1 and not t.session.pending_sprites
+seq.visible = False
+anim.update(0.05)
+assert seq.frame == 2 and not t.session.pending_sprites
+seq.visible, seq.opacity = True, 0
+anim.update(0)
+assert not t.session.pending_sprites
+
+py24._install_py2_shims()
+from weakmethod import WeakMethod
+local_session = t.Session()
+WeakMethod(local_session.quit_game)()
+assert local_session.stopped
+
+from tempfile import TemporaryDirectory
+_config_code = _m_code(
+    _op(124, 0) + _op(124, 1) + _op(124, 1) + _op(85) + _op(124, 1) + _op(83),
+    varnames=("file", "env"), argcount=2,
+)
+with TemporaryDirectory() as tmp:
+    config = Path(tmp) / "config.info"
+    config.write_text("width = 1024\nwindowed = false # comment\n")
+    with config.open() as stream:
+        values = py24.Py24Function(py24.loads_marshal_24(_config_code), {})(stream, {})
+        assert values == {"width": 1024, "windowed": False}

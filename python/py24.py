@@ -324,6 +324,8 @@ def _py2_list_sort(lst):
 
 
 def _py2_dict_attr(d, name):
+    if hasattr(d, name):
+        return getattr(d, name)
     if name == "has_key":
         return lambda k: k in d
     if name == "iterkeys":
@@ -550,7 +552,10 @@ def _exec_code(code, globals_ns, locals_ns, fast_locals=None, cells=None, is_gen
                             loc = locals_ns
                     elif loc is None:
                         loc = glb
-                    if isinstance(stmt, Py24Code):
+                    if getattr(stmt, "name", None) and _Path(stmt.name).name.lower() == "config.info":
+                        # Lib.configure passes the open configuration file to EXEC_STMT.
+                        loc.update(_config_values(_Path(stmt.name)))
+                    elif isinstance(stmt, Py24Code):
                         _exec_code(stmt, glb, loc)
                     else:
                         exec(stmt, glb, loc)
@@ -928,7 +933,9 @@ def _install_py2_shims():
     import Tanita2
 
     if "APPDATA" not in _os.environ:
-        _os.environ["APPDATA"] = str(_Path.home() / ".local/share")
+        data_home = _Path.home() / ".local/share"
+        data_home.mkdir(parents=True, exist_ok=True)
+        _os.environ["APPDATA"] = str(data_home)
 
     if "__builtin__" not in _sys.modules:
         b = _types.ModuleType("__builtin__")
@@ -959,7 +966,7 @@ def _install_py2_shims():
 
         class WeakMethod:
             def __init__(self, f):
-                if hasattr(f, "__self__") and f.__self__ is not None:
+                if hasattr(f, "__func__") and getattr(f, "__self__", None) is not None:
                     self._obj = _weakref.ref(f.__self__)
                     self._func = f.__func__
                 else:
@@ -987,6 +994,28 @@ def _install_py2_shims():
                     setattr(st, mname, getattr(logger, mname))
                 except Exception:
                     pass
+
+
+def _config_values(cfg_path):
+    conf = {}
+    if cfg_path.is_file():
+        for raw in cfg_path.read_text(encoding="cp1251", errors="replace").splitlines():
+            line = raw.split("#", 1)[0].strip()
+            if "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k, v = k.strip(), v.strip()
+            vl = v.lower()
+            if vl == "true":
+                conf[k] = True
+            elif vl == "false":
+                conf[k] = False
+            else:
+                try:
+                    conf[k] = int(v)
+                except ValueError:
+                    conf[k] = v
+    return conf
 
 
 def _parse_config(game_dir):
@@ -1027,24 +1056,7 @@ def _parse_config(game_dir):
         "script_path": "",
         "config_filename": str(_Path(game_dir) / "config.info"),
     }
-    cfg_path = _Path(game_dir) / "config.info"
-    if cfg_path.is_file():
-        for raw in cfg_path.read_text(encoding="cp1251", errors="replace").splitlines():
-            line = raw.split("#", 1)[0].strip()
-            if "=" not in line:
-                continue
-            k, v = line.split("=", 1)
-            k, v = k.strip(), v.strip()
-            vl = v.lower()
-            if vl == "true":
-                conf[k] = True
-            elif vl == "false":
-                conf[k] = False
-            else:
-                try:
-                    conf[k] = int(v)
-                except ValueError:
-                    conf[k] = v
+    conf.update(_config_values(_Path(game_dir) / "config.info"))
     conf["debug"] = False
     conf["windowed"] = True
     return conf
@@ -1061,6 +1073,8 @@ def boot_game(game_dir):
     if not (data_dir / "Resource.toc").is_file():
         raise FileNotFoundError(f"Resource.toc not found in {data_dir}")
     _install_py2_shims()
+    # The game draws its own cursor unless a script requests the OS pointer.
+    Tanita2.show_cursor(False)
     Tanita2.session.set_game_root(str(root))
     Tanita2.mount_archive(str(data_dir))
     pak_paths = [data_dir / f"Scripts{i}.pak" for i in (2, 3, 4)]

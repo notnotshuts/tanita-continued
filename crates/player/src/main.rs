@@ -1,7 +1,6 @@
 use ::scene::{SpriteBatch, SpriteCmd};
 use macroquad::prelude::*;
 use pyo3::prelude::*;
-#[cfg(feature = "audio")]
 use pyo3::types::PyModule;
 use std::path::{Path, PathBuf};
 
@@ -175,7 +174,6 @@ fn open_audio() -> Option<sdl2::audio::AudioQueue<f32>> {
 }
 
 struct Runtime {
-    #[cfg(feature = "audio")]
     t2: Py<PyModule>,
     engine: Py<PyAny>,
     session: Py<script::Session>,
@@ -193,7 +191,6 @@ impl Runtime {
             let session: Py<script::Session> = t2.getattr("session")?.extract()?;
             let vec2 = t2.getattr("vec2")?;
             Ok(Self {
-                #[cfg(feature = "audio")]
                 t2: t2.unbind(),
                 engine: engine.unbind(),
                 session,
@@ -202,14 +199,14 @@ impl Runtime {
         })
     }
 
-    fn key(&self, code: i32) {
-        let _ = Python::attach(|py| -> PyResult<()> {
+    fn key(&self, code: i32) -> PyResult<()> {
+        Python::attach(|py| -> PyResult<()> {
             let eng = self.engine.bind(py);
             if eng.hasattr("on_keypress")? {
                 eng.call_method1("on_keypress", (code,))?;
             }
             Ok(())
-        });
+        })
     }
 
     fn step(
@@ -228,21 +225,23 @@ impl Runtime {
             let mut s = self.session.borrow_mut(py);
             let commands = std::mem::take(&mut s.sprites);
             let quit = s.quit_requested();
+            show_mouse(s.cursor_visible());
             drop(s);
             let cmds = commands
                 .iter()
                 .map(|sp| {
                     let bytes = sp.pixels.bind(py);
-                    SpriteCmd {
-                        key: bytes.as_ptr() as usize,
+                    // Python reuses addresses of discarded video frames.
+                    Ok(SpriteCmd {
+                        key: bytes.hash()? as usize,
                         size: sp.size,
                         corners: sp.corners,
                         opacity: sp.opacity,
                         layer: sp.layer,
                         pixels: bytes.as_bytes(),
-                    }
+                    })
                 })
-                .collect();
+                .collect::<PyResult<_>>()?;
             batch.prepare(cmds);
             Ok(quit)
         })
@@ -257,14 +256,15 @@ impl Runtime {
         })
     }
 
-    fn cleanup(&self) {
-        let _ = Python::attach(|py| -> PyResult<()> {
+    fn cleanup(&self) -> PyResult<()> {
+        Python::attach(|py| -> PyResult<()> {
+            self.t2.call_method0(py, "_stop_media")?;
             let eng = self.engine.bind(py);
             if eng.hasattr("on_cleanup")? {
                 eng.call_method0("on_cleanup")?;
             }
             Ok(())
-        });
+        })
     }
 }
 
@@ -293,19 +293,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     loop {
         let dest = letterbox(screen_width(), screen_height());
         let (mx, my) = map_mouse(dest, mouse_position());
-        let mut buttons = 0;
-        if is_mouse_button_down(MouseButton::Left) {
+        let wheel = mouse_wheel().1;
+        let mut buttons = if wheel > 0. {
+            8
+        } else if wheel < 0. {
+            16
+        } else {
+            0
+        };
+        let pressed = |button| is_mouse_button_down(button) || is_mouse_button_pressed(button);
+        if pressed(MouseButton::Left) {
             buttons |= 1;
         }
-        if is_mouse_button_down(MouseButton::Right) {
+        if pressed(MouseButton::Right) {
             buttons |= 2;
         }
-        if is_mouse_button_down(MouseButton::Middle) {
+        if pressed(MouseButton::Middle) {
             buttons |= 4;
         }
-        while let Some(k) = get_last_key_pressed() {
+        for k in get_keys_pressed() {
             if let Some(vk) = vk_code(k) {
-                rt.key(vk);
+                rt.key(vk)?;
             }
         }
         let dt = (get_frame_time() as f64).clamp(1e-4, 0.1);
@@ -313,9 +321,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(feature = "audio")]
         if let Some(q) = &audio
             && q.size() < 9600 * 4
-            && let Ok(pcm) = rt.mix_audio(1600)
         {
-            let _ = q.queue_audio(&pcm);
+            q.queue_audio(&rt.mix_audio(1600)?)?;
         }
 
         let mut cam = Camera2D::from_display_rect(Rect::new(0.0, 0.0, GAME_W, GAME_H));
@@ -340,16 +347,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let done = quit || args.frames.is_some_and(|n| frame >= n);
         if done {
             if let Some(path) = &args.capture {
-                target
-                    .texture
-                    .get_texture_data()
-                    .export_png(&path.to_string_lossy());
+                get_screen_data().export_png(&path.to_string_lossy());
             }
             next_frame().await;
             break;
         }
         next_frame().await;
     }
-    rt.cleanup();
+    rt.cleanup()?;
     Ok(())
+}
+
+#[test]
+fn menu_pointer_tracks_letterbox() {
+    let dest = letterbox(1600., 900.);
+    let pos = map_mouse(dest, (200. + 200. * 900. / GAME_H, 725. * 900. / GAME_H));
+    assert_eq!(pos, (200., 725.));
+    assert_eq!(map_mouse(dest, (0., 0.)), (0., 0.));
 }

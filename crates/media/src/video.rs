@@ -1,4 +1,4 @@
-//! Streaming FFmpeg video decoder returning one 320x180 RGBA frame at a time (O(1) RAM).
+//! Streaming FFmpeg video decoder returning one RGBA frame at a time (O(1) RAM).
 use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom},
@@ -10,6 +10,7 @@ use std::{
 pub struct StreamVideo {
     path: PathBuf,
     frame: Vec<u8>,
+    native: bool,
     child: Option<Child>,
     stdout: Option<ChildStdout>,
     feeder: Option<JoinHandle<()>>,
@@ -27,12 +28,36 @@ impl StreamVideo {
         }
         Ok(Self {
             path,
+            native: false,
             frame: vec![0u8; crate::FRAME],
             child: None,
             stdout: None,
             feeder: None,
             eof: false,
         })
+    }
+
+    /// Read the Theora identification packet from the Ogg BOS pages.
+    pub fn open_theora(path: PathBuf) -> io::Result<(Self, u32, u32, f64)> {
+        let mut stream = Self::open(path)?;
+        let mut head = Vec::new();
+        File::open(&stream.path)?
+            .take(65536)
+            .read_to_end(&mut head)?;
+        let packet = head
+            .windows(30)
+            .find(|p| p.starts_with(b"\x80theora"))
+            .ok_or_else(|| io::Error::other("missing Theora header"))?;
+        let read = |i: usize| u32::from_be_bytes(packet[i..i + 4].try_into().unwrap());
+        let w = read(13) & 0xffffff;
+        let h = read(16) & 0xffffff;
+        let fps = f64::from(read(22)) / f64::from(read(26));
+        if !(1..=4096).contains(&w) || !(1..=4096).contains(&h) || !(1.0..=120.0).contains(&fps) {
+            return Err(io::Error::other("invalid Theora dimensions or rate"));
+        }
+        stream.native = true;
+        stream.frame.resize((w * h * 4) as usize, 0);
+        Ok((stream, w, h, fps))
     }
 
     fn spawn_decoder(&mut self) -> io::Result<()> {
@@ -70,17 +95,14 @@ impl StreamVideo {
             ])
             .arg(self.path.canonicalize()?);
         }
-        cmd.args([
-            "-an",
-            "-vf",
-            "fps=24,scale=320:180:force_original_aspect_ratio=decrease,pad=320:180:(ow-iw)/2:(oh-ih)/2",
-            "-pix_fmt",
-            "rgba",
-            "-f",
-            "rawvideo",
-            "pipe:1",
-        ])
-        .stdout(Stdio::piped());
+        cmd.args(["-an", "-map", "0:v:0"]);
+        if self.native {
+            cmd.args(["-fps_mode", "passthrough"]);
+        } else {
+            cmd.args(["-vf", "fps=24,scale=320:180:force_original_aspect_ratio=decrease,pad=320:180:(ow-iw)/2:(oh-ih)/2"]);
+        }
+        cmd.args(["-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"])
+            .stdout(Stdio::piped());
         let mut child = cmd.spawn()?;
         let feeder = if strip_x {
             let mut stdin = child.stdin.take().unwrap();
@@ -98,11 +120,11 @@ impl StreamVideo {
     }
 
     fn kill_decoder(&mut self) {
-        drop(self.stdout.take());
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
         }
+        drop(self.stdout.take());
         if let Some(feeder) = self.feeder.take() {
             let _ = feeder.join();
         }
