@@ -50,13 +50,13 @@ LayerImage и AnimatedObject передают кадры через Sequence.ren
 `media::StreamVoice` буферизует до 48 000 стереокадров из FFmpeg по требованию (`add_streaming_sound` и `.ogg`/`.ogm` в `add_music`). `scene::SpriteBatch` принимает pyo3-независимые `SpriteCmd`, сортирует стабильно по `layer` и кеширует текстуры по `(key, size)` в LRU. В `python/Core` добавлены `Point`, `Regions`, `Cursor` и `Location`.
 
 ## T17 · Сборка и проверка
-`mutation_fuzz` запускает `Entry::decode` на каждой 10-й итерации (1.5 с). Release-архив `tanita2-rs-linux.zip` проверен по SHA-256 и после распаковки (`tanita`, `beacon --replay`, `studio`).
+`mutation_fuzz` запускает `Entry::decode` на каждой 10-й итерации (1.5 с). Release-архив `tanita-continued-linux.zip` проверен по SHA-256 и после распаковки (`tanita`, `beacon --replay`, `studio`).
 
 ## T18 · StreamVideo, `tanita-inspect`, подключение `Data/` и Windows `.exe`
-`media::StreamVideo` читает по одному кадру 320×180 RGBA из FFmpeg (`OggS`/`xOggS`). `tanita-inspect` переведён в бинарник `crates/resources/src/bin/tanita-inspect.rs`. Studio подгружает до 64 DDS-текстур из `Data/Resource.toc` (`TANITA_DATA`), Beacon монтирует `Data/` и принимает внешний скрипт `TANITA_SCRIPT`. `tools/package.py --target x86_64-pc-windows-gnu` упаковывает `tanita2-rs-win64.zip`.
+`media::StreamVideo` читает по одному кадру 320×180 RGBA из FFmpeg (`OggS`/`xOggS`). `tanita-inspect` переведён в бинарник `crates/resources/src/bin/tanita-inspect.rs`. Studio подгружает до 64 DDS-текстур из `Data/Resource.toc` (`TANITA_DATA`), Beacon монтирует `Data/` и принимает внешний скрипт `TANITA_SCRIPT`. `tools/package.py --target x86_64-pc-windows-gnu` упаковывает `tanita-continued-win64.zip`.
 
 ## T20 · Clean-room Python 2.4 VM и `tanita-play`
-`script::install_py24` подключает встроенный `python/py24.py`: парсер marshal (`cp1251`), стековая VM для опкодов Python 2.4 (с `_FRAME_STACK` для `eval`/`globals`/`locals`, cp1251 `ord`/`chr`, `MAKE_CLOSURE` без `BUILD_TUPLE`, совместимостью `dict`/`list.sort` и `Scripts1..4.pak`). `crates/player` (`tanita-play`) запускает `py24.boot_game`, отображает очередь `Session.sprites` через `scene::SpriteBatch` в letterboxed `RenderTarget` `1024×768`, пробрасывает ввод и качает `mix_audio` в SDL2 `AudioQueue`. `tools/package.py --embed-python` добавляет официальный embeddable CPython 3.12.8 в `tanita2-rs-win64.zip`.
+`script::install_py24` подключает встроенный `python/py24.py`: парсер marshal (`cp1251`), стековая VM для опкодов Python 2.4 (с `_FRAME_STACK` для `eval`/`globals`/`locals`, cp1251 `ord`/`chr`, `MAKE_CLOSURE` без `BUILD_TUPLE`, совместимостью `dict`/`list.sort` и `Scripts1..4.pak`). `crates/player` (`tanita-play`) запускает `py24.boot_game`, отображает очередь `Session.sprites` через `scene::SpriteBatch` в letterboxed `RenderTarget` `1024×768`, пробрасывает ввод и качает `mix_audio` в SDL2 `AudioQueue`. `tools/package.py --embed-python` добавляет официальный embeddable CPython 3.12.8 в `tanita-continued-win64.zip`.
 
 ## T23 · Прокрутка, анимации и загрузка прогресса
 

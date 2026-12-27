@@ -290,7 +290,7 @@ fn save_capture(frame: Image, path: &Path, width: u32, height: u32) -> image::Im
 
 fn window() -> Conf {
     Conf {
-        window_title: "Tanita2 Player".into(),
+        window_title: "Tanita Continued — Player".into(),
         window_width: GAME_W as i32,
         window_height: GAME_H as i32,
         window_resizable: true,

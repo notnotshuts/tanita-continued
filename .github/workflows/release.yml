@@ -24,15 +24,15 @@ jobs:
       - if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libsdl2-dev xvfb ffmpeg
-          cargo build --release --locked --bins --features beacon/audio
+          sudo apt-get install -y libsdl2-dev xvfb xauth ffmpeg
+          cargo build --release --locked --bins --features beacon/audio,player/audio
           SDL_AUDIODRIVER=dummy xvfb-run -a target/release/beacon --replay
       - if: runner.os != 'Linux'
         run: cargo build --release --locked --bins
       - run: python tools/package.py
       - uses: actions/upload-artifact@v4
         with:
-          name: tanita2-rs-${{ matrix.os }}
+          name: tanita-continued-${{ matrix.os }}
           path: |
             target/release/*.zip
             target/release/*.sha256

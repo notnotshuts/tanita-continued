@@ -28,7 +28,7 @@ T16. Потоковое аудио `StreamVoice` (ленивый FFmpeg, под�
 
 T17. Ускорение `mutation_fuzz` (1.48–1.67 с), пересборка и проверка распакованного Linux release-пакета (`tanita`, `beacon --replay` с `lens.png`, `studio demo/orbit.json`, SHA-256), чистый тест потоковых `Ogg`/`xOggS` и повторная сверка 16 821/16 821 реальных записей `TOC`/`PAK` — выполнены.
 
-T19. Кросс-сборка `SDL2.dll` и Windows `beacon.exe --features beacon/audio`, флаг `--extra-bin` в `tools/package.py` и публикация бинарных архивов на `downloads` — выполнены.
+T19. Кросс-сборка `SDL2.dll` и Windows `beacon.exe --features beacon/audio`, флаг `--extra-bin` в `tools/package.py` и подготовка бинарных архивов — выполнены.
 
 T20. Clean-room VM Python 2.4 `.pyc` (`python/py24.py`), плеер `crates/player` (`tanita-play` / `tanita-play.exe`, окно `1024×768`, `SpriteBatch`, SDL2 audio), встраивание CPython 3.12.8 (`--embed-python`) в `tanita2-rs-win64.zip` и публикация обоих обновлённых архивов — выполнены. Реальная игра загрузилась до главного меню под Xvfb (60 кадров, `52–56` спрайтов/кадр, непустой кадр PNG, музыка `Music/menu.ogg`). Открыто: сортировка/видимость отдельных слоёв и оверлеев в главном меню (T21), запуск `.exe` на Windows/Wine, `cargo audit`, 12 уведомлений лицензий и macOS.
 

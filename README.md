@@ -1,38 +1,47 @@
-# Tanita Continued · tanita2-rs
+# Tanita Continued
 
-Независимая реализация интерфейсов Tanita2 на Rust. В репозитории нет данных игр. [Статус](docs/ROADMAP.md) · [Исследование](docs/RESEARCH.md) · [Совместимость](docs/COMPATIBILITY.md)
+[Русский](README.ru.md) · [Compatibility](docs/COMPATIBILITY.md) · [Roadmap](docs/ROADMAP.md) · [Contributing](CONTRIBUTING.md)
 
-Для сборки нужен стабильный Rust с Cargo (edition 2024).
+Tanita Continued is an independent Rust implementation of the Tanita2 adventure game engine. It reads legacy resource packs and runs Python 2.4 game scripts through a compatibility interpreter hosted by Python 3. The workspace also includes a scene editor and **Beacon**, a short original point-and-click adventure.
+
+![Beacon demo showing the restored lighthouse guiding a ferry at night](docs/beacon.png)
+
+**Alpha.** Linux is the most tested platform. The player can load a real game, navigate early locations, solve puzzles and restore saves. Full playthroughs, shader compatibility, native Windows and macOS runs remain open. No commercial games are included.
+
+## Play Beacon
+
+Use current stable Rust with Cargo, Python 3.12 with development headers, FFmpeg and an OpenGL display. On Ubuntu 24.04, install the system dependencies with
 
 ```sh
-cargo run --locked -p tanita -- example.toml
-cargo test --locked --workspace
-cargo fmt --all -- --check
-cargo clippy --locked --workspace --all-targets -- -D warnings
+sudo apt-get update
+sudo apt-get install build-essential pkg-config python3-dev ffmpeg libsdl2-dev libgl1 libx11-6 libxi6
 ```
 
-Команда tanita выполняет заданное число шагов симуляции без окна и ожидания реального времени. Файл TOML необязателен. По умолчанию tick_hz=60 и ticks=60. Уровень журнала задаёт RUST_LOG.
+From the repository root, run
 
-`cargo run -p scene --example harbor` запускает сцену. Добавьте `-- frame.png` для сохранения контрольного кадра.
+```sh
+cargo run --locked --release -p beacon --features audio
+```
 
-`cargo run -p game --example keeper` запускает квест. Нажмите на линзу, затем на маяк. Клавиши ← и → дублируют эти действия. R начинает заново. Для воспроизведения теста добавьте `-- --replay`.
+Click the lens on the pier, then the lighthouse. Press **R** to replay or **Esc** to exit. Omit `--features audio` to run without SDL2 output. To verify the Rust runtime without a display or Python, run `cargo run --locked -p tanita -- example.toml`.
 
-`sh crates/media/test-clip.sh` генерирует и проигрывает двухсекундный тест. Установите FFmpeg и SDL2 с библиотекой для линковки. Для среды без аудиоустройства задайте `SDL_AUDIODRIVER=dummy`.
+## Explore the workspace
 
-Для встроенного Python нужен CPython с заголовками. `cargo test -p script` проверяет сценарий. Для отдельного импорта на Linux выполните `cargo build -p script`, `ln -sf libscript.so target/debug/Tanita2.so` и `PYTHONPATH=target/debug python3 python/test_scenario.py`. Каталог экспортов находится в [EXPORTS](docs/EXPORTS.md).
+| Task | Command |
+|---|---|
+| Open an editable scene | `cargo run --locked -p studio -- demo/orbit.json` |
+| Inspect the synthetic test archive | `cargo run --locked -p resources --bin tanita-inspect -- crates/resources/tests/data` |
+| Replay the demo automatically | `cargo run --locked -p beacon -- --replay` |
+| Start a game from your own files | `cargo run --locked --release -p player --features audio -- /path/to/game` |
 
-`cargo run -p beacon --features audio` запускает Beacon с SDL2. Без `--features audio` доступен беззвучный режим. Нужны FFmpeg и CPython. Выберите линзу, затем башню. R перезапускает квест. Для проверки добавьте `-- --replay`. `TANITA_DATA` задаёт путь к каталогу demo.
+For the player, point to a trusted directory containing `Data/`, `Music/`, `Video/` and `config.info`. Game scripts run with your user permissions. Back up saves before testing. Keep game files outside the checkout.
 
-`TANITA_SCALE=2 cargo run -p beacon` задаёт внутреннее разрешение 1920×1080. A и D дублируют стрелки. Методика в [PERFORMANCE](docs/PERFORMANCE.md).
+## Compatibility and development
 
-`cargo run -p studio -- demo/orbit.json` открывает [редактор](docs/STUDIO.md). Для новой сцены укажите новый путь JSON.
+The export check finds all 184 catalogued static API names. This measures name availability only. The [compatibility matrix](docs/COMPATIBILITY.md) records tested formats, scenarios and limitations. The [benchmarks](docs/PERFORMANCE.md) compare revisions of this port.
 
-## Состояние поставки
+Most technical documentation is in Russian. Start with the [SDK](docs/SDK.md), [architecture](docs/ARCHITECTURE.md), [player guide](docs/RUN.md) or [Studio guide](docs/STUDIO.md). See [known issues](docs/ISSUES.md) and [security reporting](SECURITY.md) before filing an issue.
 
-Проект находится на стадии проверяемого прототипа. Реализована часть оригинального API. Матрица содержит результаты для конкретных форматов и платформ. Для запуска команд из корня установите Rust stable, Python 3.12 с заголовками, FFmpeg и, для звука, SDL2 development. Читайте [SDK](docs/SDK.md), [проверку безопасности](docs/SECURITY.md) и [условия поставки](docs/LICENSES.md).
+## Credits and license
 
-Внутреннюю сборку создают команды `cargo build --release --locked --bins` и `python3 tools/package.py`. Для Linux со звуком добавьте к первой команде `--features beacon/audio`. В архив включены только программы, собственные данные и уведомления. Публикация не автоматизирована.
-
-Проверка аудио из Python после подключения Tanita2 на Linux — `PYTHONPATH=target/debug python3 python/test_sound.py`. Требуется FFmpeg. Пример управления голосом находится в [SDK](docs/SDK.md).
-
-В сборке T20 добавлены clean-room интерпретатор байткода Python 2.4 (`python/py24.py`, встроен в `script`) и плеер `tanita-play` (`tanita-play.exe`, `1024×768`, `SpriteBatch`, SDL2 audio). В Windows-архив `tanita2-rs-win64.zip` включены `SDL2.dll` и официальный embeddable CPython 3.12.8 (`python312.dll`, `python312.zip`, `*.pyd`). Подключение ассетов и запуск игры описаны в [RUN](docs/RUN.md), состояние проекта — в [HANDOFF](docs/HANDOFF.md).
+[MIT](LICENSE). Based on the published interfaces of Evgenii Zhirnov’s [Tanita2 engine](https://github.com/jirnov/tanita2_engine) and [Python editor](https://github.com/jirnov/tanita2_editor_python). See the [upstream MIT notice](docs/LICENSE.upstream) and [third-party notices](docs/LICENSES.md). Historical T2 sources credit Trickster Games, 2007. Game content is separate from the engine.

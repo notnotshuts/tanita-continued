@@ -1,0 +1,15 @@
+* text=auto
+*.rs text eol=lf
+*.py text eol=lf
+*.sh text eol=lf
+*.toml text eol=lf
+*.yml text eol=lf
+*.md text eol=lf
+*.png binary
+*.dds binary
+*.rgn binary
+*.wav binary
+*.ogv binary
+*.pak binary
+*.toc binary
+*.lzma1 binary

@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -14,13 +15,14 @@ parser.add_argument("--embed-python", default=None, help="Directory with unpacke
 args = parser.parse_args()
 
 is_win = (args.target and "windows" in args.target) or (not args.target and sys.platform == "win32")
-label = "win64" if (args.target and "windows" in args.target) else (args.target or sys.platform)
-out = Path("target") / args.target / "release" if args.target else Path("target/release")
+label = "win64" if is_win else (args.target or sys.platform)
+target_dir = Path(os.environ.get("CARGO_TARGET_DIR", "target"))
+out = target_dir / (args.target or "") / "release"
 packages = json.loads(subprocess.check_output(
     ["cargo", "metadata", "--locked", "--format-version", "1", "--all-features"]
 ))["packages"]
 deps = sorted((p for p in packages if p["source"]), key=lambda p: (p["name"], p["version"]))
-archive = out / f"tanita2-rs-{label}.zip"
+archive = out / f"tanita-continued-{label}.zip"
 notices = []
 missing = []
 extra = json.loads(Path("docs/notices/sources.json").read_text())

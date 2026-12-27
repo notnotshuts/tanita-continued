@@ -22,7 +22,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut events = sdl.event_pump()?;
     let mut canvas = sdl
         .video()?
-        .window("Tanita | Video", 640, 360)
+        .window("Tanita Continued | Video", 640, 360)
         .build()?
         .into_canvas()
         .build()?;
