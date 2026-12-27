@@ -317,10 +317,33 @@ class GameObject:
         return self.rotation + (self.parent.absolute_rotation if self.parent is not None else 0)
 
     def _world(self, p):
-        c, s = _math.cos(self.rotation), _math.sin(self.rotation)
-        x, y = p.x * self.scale.x, p.y * self.scale.y
-        q = self.position + vec2(c*x-s*y, s*x+c*y)
-        return self.parent._world(q) if self.parent is not None else q
+        rotation, scale = self.rotation, self.scale
+        if rotation == 0 and scale.x == scale.y == 1:
+            q = self.position + p
+        else:
+            c, s = _math.cos(rotation), _math.sin(rotation)
+            x, y = p.x * scale.x, p.y * scale.y
+            q = self.position + vec2(c*x-s*y, s*x+c*y)
+        parent = self.parent
+        return parent._world(q) if parent is not None else q
+
+    def _world_points(self, points):
+        # Share lookups across vertices, retaining vec2 rounding at every parent.
+        # Nothing survives this call, so in-place mutations need no invalidation.
+        node = self
+        while node is not None:
+            if type(node)._world is not GameObject._world:
+                return [node._world(p) for p in points]
+            pos, scale, angle = node.position, node.scale, node.rotation
+            sx, sy = scale.x, scale.y
+            if angle == 0 and sx == sy == 1:
+                points = [pos + p for p in points]
+            else:
+                c, s = _math.cos(angle), _math.sin(angle)
+                points = [pos + vec2(c*x-s*y, s*x+c*y)
+                          for x, y in ((p.x*sx, p.y*sy) for p in points)]
+            node = node.parent
+        return points
 
     @property
     def absolute_position(self):
@@ -430,7 +453,7 @@ class PointContainer(GameObject, list):
 
 class Region(PointContainer):
     def is_point_inside(self, p):
-        return _inside([self._world(q) for q in self], p)
+        return _inside(self._world_points(self), p)
 
     def is_inside(self, obj):
         return self.is_point_inside(obj.absolute_position)
@@ -438,8 +461,8 @@ class Region(PointContainer):
     def is_box_intersect(self, other):
         if not self or not other:
             return False
-        a = [self._world(q) for q in self]
-        b = [other._world(q) for q in other]
+        a = self._world_points(self)
+        b = other._world_points(other)
         ax0, ax1 = min(p.x for p in a), max(p.x for p in a)
         ay0, ay1 = min(p.y for p in a), max(p.y for p in a)
         bx0, bx1 = min(p.x for p in b), max(p.x for p in b)
@@ -692,13 +715,11 @@ class Sequence:
         def corners(width, height):
             left, right = (width, 0) if self.horizontal_flip else (0, width)
             top, bottom = (height, 0) if self.vertical_flip else (0, height)
-            points = []
-            for x, y in ((left, top), (right, top), (right, bottom), (left, bottom)):
-                p = base + vec2(x, y)
-                if owner is not None:
-                    p = owner._world(p)
-                points.append((p.x, p.y))
-            return points
+            points = [base + vec2(x, y) for x, y in
+                      ((left, top), (right, top), (right, bottom), (left, bottom))]
+            if owner is not None:
+                points = owner._world_points(points)
+            return [(p.x, p.y) for p in points]
 
         # DDS padding belongs to the texture quad, not to the hit box.
         self._quad = corners(self.bounding_box.x, self.bounding_box.y)
@@ -1092,7 +1113,7 @@ def _iter_regions(regions):
 
 
 def _poly_data(region):
-    pts = [region._world(q) for q in region]
+    pts = region._world_points(region)
     if len(pts) < 3:
         return None
     xs = [p.x for p in pts]

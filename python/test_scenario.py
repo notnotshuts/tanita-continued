@@ -728,3 +728,14 @@ for _cls, _names in _fields.items():
         assert getattr(_left, _name) is _marker and getattr(_right, _name) is _before
         setattr(_left, _name, _original)
         assert _field.__get__(_left) is _original
+
+# Batch transforms preserve each parent step, including changes within one frame.
+_root, _leaf = t.GameObject(), t.Region()
+_root.objects["leaf"] = _leaf
+_leaf.extend([t.vec2(1, 3), t.vec2(-5, 6), t.vec2(17, 0)])
+_leaf.scale = t.vec2(-0.25, 3)
+_leaf.rotation = 0.73
+for _angle in (0, 0.4, -0.2):
+    _root.position.x += 11
+    _root.rotation = _angle
+    assert _leaf._world_points(_leaf) == [_leaf._world(p) for p in _leaf]
