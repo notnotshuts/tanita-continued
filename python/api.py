@@ -8,6 +8,7 @@ from enum import IntEnum as _IntEnum
 session = Session()
 _voices = _weakref.WeakSet()
 _videos = _weakref.WeakSet()
+_UPDATE_STACK = []
 
 
 def mix_audio(frames):
@@ -309,6 +310,10 @@ class GameObject:
 
     def begin_update(self):
         d = self.__dict__
+        if d.get("_parent") is None:
+            top = _UPDATE_STACK[-1] if _UPDATE_STACK else None
+            d["_dyn_parent"] = _weakref.ref(top) if top is not None and top is not self else None
+        _UPDATE_STACK.append(self)
         if d.get("_effect_enabled") and d.get("_effect"):
             d["_effect_active"] = session._begin_effect(
                 d["_effect"], d["_effect_technique"], d["_effect_params"]
@@ -319,6 +324,13 @@ class GameObject:
         if d.get("_effect_active"):
             d["_effect_active"] = False
             session._end_effect()
+        if _UPDATE_STACK and _UPDATE_STACK[-1] is self:
+            _UPDATE_STACK.pop()
+        else:
+            for i in range(len(_UPDATE_STACK) - 1, -1, -1):
+                if _UPDATE_STACK[i] is self:
+                    del _UPDATE_STACK[i]
+                    break
 
     @property
     def parent(self):
@@ -342,7 +354,7 @@ class GameObject:
             c, s = _math.cos(rad), _math.sin(rad)
             x, y = p.x * scale.x, p.y * scale.y
             q = pos + vec2(c*x-s*y, s*x+c*y)
-        parent_ref = d.get("_parent")
+        parent_ref = d.get("_parent") or d.get("_dyn_parent")
         parent = parent_ref() if parent_ref is not None else None
         return parent._world(q) if parent is not None else q
 
@@ -364,7 +376,7 @@ class GameObject:
                 c, s = _math.cos(rad), _math.sin(rad)
                 points = [pos + vec2(c*x-s*y, s*x+c*y)
                           for x, y in ((p.x*sx, p.y*sy) for p in points)]
-            parent_ref = d.get("_parent")
+            parent_ref = d.get("_parent") or d.get("_dyn_parent")
             node = parent_ref() if parent_ref is not None else None
         return points
 
@@ -392,7 +404,7 @@ class GameObject:
                 c, s = cos_fn(rad), sin_fn(rad)
                 points = [(px + c * (x * sx) - s * (y * sy), py + s * (x * sx) + c * (y * sy))
                           for x, y in points]
-            parent_ref = d.get("_parent")
+            parent_ref = d.get("_parent") or d.get("_dyn_parent")
             node = parent_ref() if parent_ref is not None else None
         return points
 
@@ -457,9 +469,11 @@ class GameObject:
 
     def update(self, dt):
         self.begin_update()
-        self.update_children(dt)
-        self.update_sounds(dt)
-        self.end_update()
+        try:
+            self.update_children(dt)
+            self.update_sounds(dt)
+        finally:
+            self.end_update()
 
     def _release(self):
         for obj in list(self.objects.values()):
@@ -635,34 +649,35 @@ class AnimatedObject(GameObject):
 
     def update(self, dt):
         self.begin_update()
-        d = self.__dict__
-        if d["is_inside_zregion"]:
-            d["is_inside_zregion"] = False
+        try:
+            d = self.__dict__
+            if d["is_inside_zregion"]:
+                d["is_inside_zregion"] = False
+                st = self._state
+                if st is not None:
+                    seq_name = d["states"][st].__dict__["sequence"]
+                    if seq_name:
+                        d["sequences"][seq_name]._update_quad(self)
+                self.update_children(dt)
+                return
+            if d["sounds"]:
+                self.update_sounds(dt)
             st = self._state
             if st is not None:
-                seq_name = d["states"][st].__dict__["sequence"]
-                if seq_name:
-                    d["sequences"][seq_name]._update_quad(self)
-            self.update_children(dt)
-            self.end_update()
-            return
-        if d["sounds"]:
-            self.update_sounds(dt)
-        st = self._state
-        if st is not None:
-            current = d["states"][st]
-            cd = current.__dict__
-            nxt = cd["link"]()
-            if nxt is not None and nxt != st:
-                self.state = nxt
-                current = d["states"][self._state]
+                current = d["states"][st]
                 cd = current.__dict__
-            cd["on_update"](dt)
-            seq_name = cd["sequence"]
-            if seq_name:
-                d["sequences"][seq_name].render(dt, self)
-        self.update_children(dt)
-        self.end_update()
+                nxt = cd["link"]()
+                if nxt is not None and nxt != st:
+                    self.state = nxt
+                    current = d["states"][self._state]
+                    cd = current.__dict__
+                cd["on_update"](dt)
+                seq_name = cd["sequence"]
+                if seq_name:
+                    d["sequences"][seq_name].render(dt, self)
+            self.update_children(dt)
+        finally:
+            self.end_update()
 
 
 _ARCHIVE_IMAGE_LIMIT = 64 << 20
@@ -1553,11 +1568,13 @@ class LayerImage(GameObject):
 
     def update(self, dt):
         self.begin_update()
-        res = self.sequence.render(dt, self) if self.sequence is not None else None
-        self.update_children(dt)
-        self.update_sounds(dt)
-        self.end_update()
-        return res
+        try:
+            res = self.sequence.render(dt, self) if self.sequence is not None else None
+            self.update_children(dt)
+            self.update_sounds(dt)
+            return res
+        finally:
+            self.end_update()
 
     def _release(self):
         self.sequence = None
@@ -1635,12 +1652,14 @@ class TextRenderObject(GameObject):
 
     def update(self, dt):
         self.begin_update()
-        seq = self._sequence
-        if seq is not None and seq.visible and seq.opacity > 0 and self._codes:
-            self._draw_text(seq)
-        self.update_children(dt)
-        self.update_sounds(dt)
-        self.end_update()
+        try:
+            seq = self._sequence
+            if seq is not None and seq.visible and seq.opacity > 0 and self._codes:
+                self._draw_text(seq)
+            self.update_children(dt)
+            self.update_sounds(dt)
+        finally:
+            self.end_update()
 
     def _draw_text(self, seq):
         # T2 applies glyph advances along the screen X axis after transforming

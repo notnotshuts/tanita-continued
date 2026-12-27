@@ -83,3 +83,7 @@ LayerImage и AnimatedObject передают кадры через Sequence.ren
 ## Шейдеры GLSL и неблокирующие медиапотоки
 
 `media::StreamVoice` читает PCM из FFmpeg в фоновом потоке с кольцевым буфером до 48 000 стереокадров (с ожиданием первичного прогрева и точным определением EOF/`crossed_end`). `media::StreamVideo` использует фоновый prefetch-буфер на 2 кадра и режим `open_theora_yuv` (упакованный YUV420p → RGBA `(Y, U, V, 255)` для аппаратной конвертации BT.601 в `crates/scene/src/yuv.frag`). `GameObject.load_effect`/`enable_effect`/`set_effect_*` передают фрагментные `.frag`/`.glsl` шейдеры (с ограничением 64 КиБ и проверкой `..`) в `Session.effects`; `scene::SpriteBatch::draw_with_effects` рендерит отмеченный подграф в offscreen `RenderTarget` и накладывает скомпилированный GLSL `Material` с uniform-параметрами (`TIME`, `TIME_DELTA`, `TEXTURE_SIZE`, пользовательские float/int/vec2/vec4/mat4). Устаревшие `.fx` безопасно пропускаются.
+
+## T28 · Динамический стек преобразований при `update`
+
+Как в `GameObject_.cpp`, `GameObject.begin_update` сохраняет вершину стека `_UPDATE_STACK` в `_dyn_parent` для объектов без статического `parent`, а `end_update` (в `try/finally` у `GameObject`, `AnimatedObject`, `LayerImage` и `TextRenderObject`) снимает объект со стека. `_world`, `_world_points` и `_world_points_xy` учитывают `_parent or _dyn_parent`, поэтому кнопки диалогов из `Buttons.pyc` наследуют сдвиг `Frame` (`x=180`).

@@ -832,3 +832,29 @@ _vm_eval_fn = py24.Py24Function(_vm_eval_code, {})
 for _ in range(10):
     assert _vm_eval_fn(41) == 42
 assert _vm_eval_fn._compiled is None and _vm_eval_fn._needs_frame
+
+_dyn_parent = t.AnimatedObject()
+_dyn_parent.position = t.vec2(180, 10)
+_dyn_parent.rotation = 90
+_dyn_orphan = t.AnimatedObject()
+_dyn_orphan.position = t.vec2(20, 0)
+_dyn_reg = t.Region()
+_dyn_reg.points = [t.vec2(0, 0), t.vec2(10, 0)]
+_dyn_orphan.objects["Click"] = _dyn_reg
+assert _dyn_orphan.parent is None
+_dyn_seen = {}
+def _dyn_orphan_upd(_dt):
+    _dyn_seen["pos"] = _dyn_orphan.absolute_position
+    _dyn_seen["pts"] = _dyn_reg._world_points(_dyn_reg.points)
+_dyn_orphan.states["S"] = t.State(None, on_update=_dyn_orphan_upd)
+_dyn_orphan.state = "S"
+_dyn_parent.states["S"] = t.State(None, on_update=lambda dt: _dyn_orphan.update(dt))
+_dyn_parent.state = "S"
+_dyn_parent.update(0.016)
+assert round(_dyn_seen["pos"].x) == 180 and round(_dyn_seen["pos"].y) == 30
+assert round(_dyn_seen["pts"][1].x) == 180 and round(_dyn_seen["pts"][1].y) == 40
+assert not t._UPDATE_STACK
+_dyn_orphan.update(0.016)
+assert round(_dyn_seen["pos"].x) == 20 and round(_dyn_seen["pos"].y) == 0
+assert round(_dyn_seen["pts"][1].x) == 30 and round(_dyn_seen["pts"][1].y) == 0
+assert not t._UPDATE_STACK
