@@ -182,7 +182,8 @@ impl StreamVideo {
         }
         let pix_fmt = if self.yuv { "yuv420p" } else { "rgba" };
         cmd.args(["-pix_fmt", pix_fmt, "-f", "rawvideo", "pipe:1"])
-            .stdout(Stdio::piped());
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
         let mut child = cmd.spawn()?;
         let feeder = if strip_x {
             let mut stdin = child.stdin.take().unwrap();
@@ -262,6 +263,10 @@ impl StreamVideo {
     }
 
     fn kill_decoder(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         {
             let (lock, cv) = &*self.queue;
             if let Ok(mut q) = lock.lock() {
@@ -271,10 +276,6 @@ impl StreamVideo {
                 q.err = None;
                 cv.notify_all();
             }
-        }
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
         }
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();

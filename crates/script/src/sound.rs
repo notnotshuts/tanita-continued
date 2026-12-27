@@ -89,6 +89,7 @@ pub struct Sound {
     source: Source,
     #[pyo3(get, set)]
     position: Py<Vector>,
+    screen_pos: Option<(f32, f32)>,
     #[pyo3(get, set)]
     prolonged: bool,
     #[pyo3(get, set)]
@@ -103,6 +104,7 @@ fn new_sound(py: Python<'_>, source: Source, music: bool) -> PyResult<Sound> {
     Ok(Sound {
         source,
         position: Py::new(py, Vector { x: 0., y: 0. })?,
+        screen_pos: None,
         prolonged: false,
         nonpositionable: false,
         queued: false,
@@ -214,8 +216,10 @@ impl Sound {
     fn rewind(&mut self) {
         self.source.rewind()
     }
-    fn render(&mut self) {
-        self.queued = true
+    #[pyo3(signature=(world_pos=None))]
+    fn render(&mut self, world_pos: Option<(f32, f32)>) {
+        self.screen_pos = world_pos;
+        self.queued = true;
     }
 }
 impl Sound {
@@ -227,9 +231,12 @@ impl Sound {
         let (distance, offset) = if self.nonpositionable {
             (1., 0.)
         } else {
-            let p = self.position.borrow(py);
-            let dx = p.x - 512.;
-            let dy = p.y - 384.;
+            let (px, py_) = self.screen_pos.unwrap_or_else(|| {
+                let p = self.position.borrow(py);
+                (p.x, p.y)
+            });
+            let dx = px - 512.;
+            let dy = py_ - 384.;
             (512. / dx.hypot(dy).max(512.), dx / 1024.)
         };
         let pan = (self.pan as f32 / 100. + offset).clamp(-1., 1.);

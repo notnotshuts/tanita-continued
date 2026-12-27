@@ -126,8 +126,13 @@ def _resolve_path(path):
     return p
 
 
-class _Field:
-    """Expose a writable native-style attribute, retaining the script's dict layout."""
+class _SlotField:
+    """Expose a writable native-style attribute backed by a slot outside __dict__."""
+    __slots__ = ("slot", "name")
+
+    def __init__(self, slot):
+        self.slot = slot
+
     def __set_name__(self, owner, name):
         self.name = name
 
@@ -135,33 +140,81 @@ class _Field:
         if obj is None:
             return self
         try:
-            return obj.__dict__[self.name]
-        except KeyError:
+            return getattr(obj, self.slot)
+        except AttributeError:
             raise AttributeError(self.name) from None
 
     def __set__(self, obj, value):
-        obj.__dict__[self.name] = value
+        setattr(obj, self.slot, value)
 
     def __delete__(self, obj):
+        raise AttributeError(self.name)
+
+
+class _WeakCallback:
+    __slots__ = ("_obj", "_func")
+
+    def __init__(self, fn):
+        self._obj = _weakref.ref(fn.__self__)
+        self._func = fn.__func__
+
+    def __call__(self, *args, **kwargs):
+        obj = self._obj()
+        if obj is None:
+            return None
+        return self._func(obj, *args, **kwargs)
+
+
+def _wrap_callback(value):
+    if value is None:
+        return empty_function
+    if getattr(value, "__self__", None) is not None and hasattr(value, "__func__"):
         try:
-            del obj.__dict__[self.name]
-        except KeyError:
-            raise AttributeError(self.name) from None
+            return _WeakCallback(value)
+        except TypeError:
+            return value
+    return value
 
 
 class State:
-    sequence = _Field()
-    on_enter = _Field()
-    on_update = _Field()
-    on_exit = _Field()
-    link = _Field()
+    __slots__ = ("__dict__", "_c_sequence", "_c_on_enter", "_c_on_update", "_c_on_exit", "_c_link", "_c_parent")
+    sequence = _SlotField("_c_sequence")
+    parent = _SlotField("_c_parent")
 
-    def __setattr__(self, key, value):
-        if value is None and key in ("on_enter", "on_update", "on_exit", "link"):
-            value = empty_function
-        super().__setattr__(key, value)
+    @property
+    def on_enter(self):
+        return self._c_on_enter
+
+    @on_enter.setter
+    def on_enter(self, value):
+        self._c_on_enter = _wrap_callback(value)
+
+    @property
+    def on_update(self):
+        return self._c_on_update
+
+    @on_update.setter
+    def on_update(self, value):
+        self._c_on_update = _wrap_callback(value)
+
+    @property
+    def on_exit(self):
+        return self._c_on_exit
+
+    @on_exit.setter
+    def on_exit(self, value):
+        self._c_on_exit = _wrap_callback(value)
+
+    @property
+    def link(self):
+        return self._c_link
+
+    @link.setter
+    def link(self, value):
+        self._c_link = _wrap_callback(value)
 
     def __init__(self, sequence, on_enter=None, on_update=None, on_exit=None, link=None):
+        self._c_parent = None
         self.sequence = sequence
         self.on_enter = on_enter
         self.on_update = on_update
@@ -219,7 +272,7 @@ class objects_dict(tanita2_dict):
         if self.get(key) is obj:
             return
         obj._parent = self.owner
-        obj.__dict__["name"] = key
+        obj._c_name = key
         try:
             construct = getattr(obj, "construct", None)
             if previous is None and callable(construct):
@@ -252,19 +305,41 @@ class objects_dict_with_nodes(objects_dict):
 
 
 class GameObject:
-    objects = _Field()
-    sounds = _Field()
-    position = _Field()
-    scale = _Field()
-    rotation = _Field()
+    __slots__ = (
+        "__dict__",
+        "__weakref__",
+        "_c_objects",
+        "_c_sounds",
+        "_c_position",
+        "_c_scale",
+        "_c_rotation",
+        "_c_name",
+        "_parent",
+        "_dyn_parent",
+        "_updating",
+        "_effect",
+        "_effect_enabled",
+        "_effect_active",
+        "_effect_technique",
+        "_effect_params",
+    )
+    objects = _SlotField("_c_objects")
+    sounds = _SlotField("_c_sounds")
+    position = _SlotField("_c_position")
+    scale = _SlotField("_c_scale")
+    rotation = _SlotField("_c_rotation")
+    name = _SlotField("_c_name")
 
     def __init__(self):
         self._parent = None
-        self.objects = objects_dict(self)
-        self.sounds = tanita2_dict()
-        self.position = vec2(0, 0)
-        self.scale = vec2(1, 1)
-        self.rotation = 0
+        self._dyn_parent = None
+        self._updating = False
+        self._c_name = ""
+        self._c_objects = objects_dict(self)
+        self._c_sounds = tanita2_dict()
+        self._c_position = vec2(0, 0)
+        self._c_scale = vec2(1, 1)
+        self._c_rotation = 0
         self._effect = None
         self._effect_enabled = False
         self._effect_active = False
@@ -324,20 +399,18 @@ class GameObject:
             self._effect_params[str(name)] = seq
 
     def begin_update(self):
-        d = self.__dict__
-        if d.get("_parent") is None:
+        if self._parent is None:
             top = _UPDATE_STACK[-1] if _UPDATE_STACK else None
-            d["_dyn_parent"] = _weakref.ref(top) if top is not None and top is not self else None
+            self._dyn_parent = _weakref.ref(top) if top is not None and top is not self else None
         _UPDATE_STACK.append(self)
-        if d.get("_effect_enabled") and d.get("_effect"):
-            d["_effect_active"] = session._begin_effect(
-                d["_effect"], d["_effect_technique"], d["_effect_params"]
+        if self._effect_enabled and self._effect:
+            self._effect_active = session._begin_effect(
+                self._effect, self._effect_technique, self._effect_params
             )
 
     def end_update(self):
-        d = self.__dict__
-        if d.get("_effect_active"):
-            d["_effect_active"] = False
+        if self._effect_active:
+            self._effect_active = False
             session._end_effect()
         if _UPDATE_STACK and _UPDATE_STACK[-1] is self:
             _UPDATE_STACK.pop()
@@ -360,8 +433,7 @@ class GameObject:
         return result + 360.0 if result < 0 else result
 
     def _world(self, p):
-        d = self.__dict__
-        rotation, scale, pos = d["rotation"], d["scale"], d["position"]
+        rotation, scale, pos = self._c_rotation, self._c_scale, self._c_position
         if rotation == 0 and scale.x == scale.y == 1:
             q = pos + p
         else:
@@ -369,7 +441,7 @@ class GameObject:
             c, s = _math.cos(rad), _math.sin(rad)
             x, y = p.x * scale.x, p.y * scale.y
             q = pos + vec2(c*x-s*y, s*x+c*y)
-        parent_ref = d.get("_parent") or d.get("_dyn_parent")
+        parent_ref = self._parent or self._dyn_parent
         parent = parent_ref() if parent_ref is not None else None
         return parent._world(q) if parent is not None else q
 
@@ -381,8 +453,7 @@ class GameObject:
         while node is not None:
             if type(node)._world is not gw:
                 return [node._world(p) for p in points]
-            d = node.__dict__
-            pos, scale, angle = d["position"], d["scale"], d["rotation"]
+            pos, scale, angle = node._c_position, node._c_scale, node._c_rotation
             sx, sy = scale.x, scale.y
             if angle == 0 and sx == sy == 1:
                 points = [pos + p for p in points]
@@ -391,7 +462,7 @@ class GameObject:
                 c, s = _math.cos(rad), _math.sin(rad)
                 points = [pos + vec2(c*x-s*y, s*x+c*y)
                           for x, y in ((p.x*sx, p.y*sy) for p in points)]
-            parent_ref = d.get("_parent") or d.get("_dyn_parent")
+            parent_ref = node._parent or node._dyn_parent
             node = parent_ref() if parent_ref is not None else None
         return points
 
@@ -408,12 +479,11 @@ class GameObject:
                 if ox != 0.0 or oy != 0.0:
                     points = [(x + ox, y + oy) for x, y in points]
                 return [(q.x, q.y) for q in (node._world(vec2(x, y)) for x, y in points)]
-            d = node.__dict__
-            pos = d["position"]
+            pos = node._c_position
             px, py = pos.x, pos.y
-            scale = d["scale"]
+            scale = node._c_scale
             sx, sy = scale.x, scale.y
-            angle = d["rotation"]
+            angle = node._c_rotation
             if angle == 0 and sx == 1 and sy == 1:
                 ox += px
                 oy += py
@@ -425,7 +495,7 @@ class GameObject:
                 c, s = cos_fn(rad), sin_fn(rad)
                 points = [(px + c * (x * sx) - s * (y * sy), py + s * (x * sx) + c * (y * sy))
                           for x, y in points]
-            parent_ref = d.get("_parent") or d.get("_dyn_parent")
+            parent_ref = node._parent or node._dyn_parent
             node = parent_ref() if parent_ref is not None else None
         if ox != 0.0 or oy != 0.0:
             return [(x + ox, y + oy) for x, y in points]
@@ -436,7 +506,7 @@ class GameObject:
         return self._world(vec2(0, 0))
 
     def update_children(self, dt):
-        objs = self.__dict__["objects"]
+        objs = self._c_objects
         n = len(objs)
         if not n:
             return
@@ -494,16 +564,15 @@ class GameObject:
         self._add_voice(name, path, False, streaming=True)
 
     def update_sounds(self, dt):
-        sounds = self.__dict__["sounds"]
+        sounds = self._c_sounds
         if not sounds:
             return
-        pos = None
         for sound in sounds.values():
             if not sound.nonpositionable:
-                if pos is None:
-                    pos = self.absolute_position
-                sound.position = pos
-            sound.render()
+                wp = self._world(sound.position)
+                sound.render((wp.x, wp.y))
+            else:
+                sound.render()
 
     def update(self, dt):
         self.begin_update()
@@ -523,6 +592,8 @@ class GameObject:
 
 
 class Point(GameObject):
+    __slots__ = ()
+
     @staticmethod
     def distance(a, b):
         return _math.hypot(b.x - a.x, b.y - a.y)
@@ -535,14 +606,21 @@ class Point(GameObject):
 
 
 class Layer(GameObject):
+    __slots__ = ()
+
     def __init__(self):
         super().__init__()
         self.objects = objects_dict_with_nodes(self)
 
 
-class PointContainer(GameObject, list):
+class PointContainer(GameObject):
     # Engine containers are mutable scene nodes, keyed by identity in scripts.
+    __slots__ = ("_pts",)
     __hash__ = object.__hash__
+
+    def __init__(self):
+        GameObject.__init__(self)
+        self._pts = []
 
     def __eq__(self, other):
         return self is other
@@ -550,10 +628,64 @@ class PointContainer(GameObject, list):
     def __ne__(self, other):
         return self is not other
 
-    push = list.append
+    def __len__(self):
+        return len(self._pts)
+
+    def __getitem__(self, index):
+        return self._pts[index]
+
+    def __setitem__(self, index, value):
+        self._pts[index] = value
+
+    def __delitem__(self, index):
+        del self._pts[index]
+
+    def __iter__(self):
+        return iter(self._pts)
+
+    def __bool__(self):
+        return bool(self._pts)
 
     def __nonzero__(self):
-        return bool(self)
+        return bool(self._pts)
+
+    def __contains__(self, item):
+        return item in self._pts
+
+    def __repr__(self):
+        return repr(self._pts)
+
+    def append(self, value):
+        self._pts.append(value)
+
+    push = append
+
+    def extend(self, values):
+        self._pts.extend(values)
+
+    def clear(self):
+        self._pts.clear()
+
+    def insert(self, index, value):
+        self._pts.insert(index, value)
+
+    def pop(self, index=-1):
+        return self._pts.pop(index)
+
+    def remove(self, value):
+        self._pts.remove(value)
+
+    def index(self, value, *args):
+        return self._pts.index(value, *args)
+
+    def count(self, value):
+        return self._pts.count(value)
+
+    def reverse(self):
+        self._pts.reverse()
+
+    def copy(self):
+        return self._pts.copy()
 
     def load(self, path):
         if _is_archive_id(path):
@@ -565,6 +697,7 @@ class PointContainer(GameObject, list):
 
 
 class Region(PointContainer):
+    __slots__ = ()
     def is_point_inside(self, p):
         if not self:
             return False
@@ -594,18 +727,19 @@ class Region(PointContainer):
 
 
 class AnimatedObject(GameObject):
-    sequences = _Field()
-    states = _Field()
-    is_inside_zregion = _Field()
+    __slots__ = ("_c_states", "_c_sequences", "_state", "_c_is_inside_zregion")
+    sequences = _SlotField("_c_sequences")
+    states = _SlotField("_c_states")
+    is_inside_zregion = _SlotField("_c_is_inside_zregion")
 
     def __init__(self):
         # The native constructor always initializes GameObject, even when a
         # script inserts a non-cooperative mixin between the two bases.
         GameObject.__init__(self)
-        self.states = tanita2_dict()
-        self.sequences = tanita2_dict()
+        self._c_states = tanita2_dict()
+        self._c_sequences = tanita2_dict()
         self._state = None
-        self.is_inside_zregion = False
+        self._c_is_inside_zregion = False
 
     @property
     def state(self):
@@ -688,30 +822,28 @@ class AnimatedObject(GameObject):
     def update(self, dt):
         self.begin_update()
         try:
-            d = self.__dict__
-            if d["is_inside_zregion"]:
-                d["is_inside_zregion"] = False
+            if self._c_is_inside_zregion:
+                self._c_is_inside_zregion = False
                 st = self._state
                 if st is not None:
-                    seq_name = d["states"][st].__dict__["sequence"]
+                    seq_name = self._c_states[st]._c_sequence
                     if seq_name:
-                        d["sequences"][seq_name]._update_quad(self)
+                        self._c_sequences[seq_name]._update_quad(self)
                 self.update_children(dt)
                 return
-            if d["sounds"]:
+            if self._c_sounds:
                 self.update_sounds(dt)
             st = self._state
             if st is not None:
-                current = d["states"][st]
-                cd = current.__dict__
-                nxt = cd["link"]()
-                if nxt is not None and nxt != st:
+                current = self._c_states[st]
+                nxt = current._c_link()
+                if nxt and nxt != st:
                     self.state = nxt
                 # The native update retains the state captured before link().
-                cd["on_update"](dt)
-                seq_name = cd["sequence"]
+                current._c_on_update(dt)
+                seq_name = current._c_sequence
                 if seq_name:
-                    d["sequences"][seq_name].render(dt, self)
+                    self._c_sequences[seq_name].render(dt, self)
             self.update_children(dt)
         finally:
             self.end_update()
@@ -797,53 +929,100 @@ class _ArchiveFrames:
 
 
 class Sequence:
-    position = _Field()
-    bounding_box = _Field()
-    fps = _Field()
-    frame = _Field()
-    looped = _Field()
-    reversed = _Field()
-    vertical_flip = _Field()
-    horizontal_flip = _Field()
-    is_playing = _Field()
-    is_over = _Field()
+    __slots__ = (
+        "__dict__",
+        "__weakref__",
+        "_c_path",
+        "_c_frames",
+        "_images",
+        "_frame_sounds",
+        "_video_sound",
+        "_c_position",
+        "_c_bounding_box",
+        "_c_visible",
+        "_c_opacity",
+        "_c_layer",
+        "_c_horizontal_flip",
+        "_c_vertical_flip",
+        "_quad",
+        "_c_frame",
+        "_c_fps",
+        "_c_looped",
+        "_c_reversed",
+        "_c_is_playing",
+        "_c_is_over",
+        "_phase",
+    )
+    path = _SlotField("_c_path")
+    frames = _SlotField("_c_frames")
+    position = _SlotField("_c_position")
+    bounding_box = _SlotField("_c_bounding_box")
+    visible = _SlotField("_c_visible")
+    opacity = _SlotField("_c_opacity")
+    layer = _SlotField("_c_layer")
+    fps = _SlotField("_c_fps")
+    looped = _SlotField("_c_looped")
+    reversed = _SlotField("_c_reversed")
+    vertical_flip = _SlotField("_c_vertical_flip")
+    horizontal_flip = _SlotField("_c_horizontal_flip")
+    is_playing = _SlotField("_c_is_playing")
+    is_over = _SlotField("_c_is_over")
 
     def __init__(self, path, frames):
-        self.path = path
-        self.frames = tuple(range(frames)) if isinstance(frames, int) else tuple(frames)
-        if not self.frames:
+        self._c_path = path
+        self._c_frames = tuple(range(frames)) if isinstance(frames, int) else tuple(frames)
+        if not self._c_frames:
             raise ValueError("empty sequence")
         self._images = ()
         self._frame_sounds = {}
         self._video_sound = None
-        self.position = vec2(0, 0)
-        self.bounding_box = vec2(0, 0)
-        self.visible = True
-        self.opacity = 1.0
-        self.layer = 0
-        self.horizontal_flip = self.vertical_flip = False
+        self._c_position = vec2(0, 0)
+        self._c_bounding_box = vec2(0, 0)
+        self._c_visible = True
+        self._c_opacity = 1.0
+        self._c_layer = 0
+        self._c_horizontal_flip = self._c_vertical_flip = False
         self._quad = None
-        self.frame = 0
-        self.fps = 24
-        self.looped = self.reversed = False
-        self.is_playing = self.is_over = False
-        self._phase = 0
+        self._c_frame = 0
+        self._c_fps = 24
+        self._c_looped = self._c_reversed = False
+        self._c_is_playing = self._c_is_over = False
+        self._phase = 0.0
+
+    @property
+    def frame(self):
+        return self._c_frame
+
+    @frame.setter
+    def frame(self, index):
+        fc = len(self._c_frames)
+        idx = int(index) % fc
+        if self._c_reversed:
+            idx = fc - 1 - idx
+        self._c_frame = idx
+        self._c_is_over = False
+        self._c_is_playing = False
+        self._phase = 0.0
 
     @property
     def frame_count(self):
-        return len(self.frames)
+        return len(self._c_frames)
 
     def play(self):
-        self.is_playing = True
-        self.is_over = False
+        self._c_is_playing = True
+        self._c_is_over = False
         if self._video_sound is not None:
             self._video_sound.play()
 
     def stop(self):
-        self.is_playing = False
-        self._phase = 0
+        self._c_is_playing = False
+        self._phase = 0.0
         if self._video_sound is not None:
             self._video_sound.stop()
+        for group in self._frame_sounds.values():
+            for snd in group:
+                if not snd.prolonged:
+                    snd.rewind()
 
     def load_frames(self, directory):
         images, seen, total = [], {}, 0
@@ -911,23 +1090,22 @@ class Sequence:
             self.bounding_box = vec2(*first_bounds)
 
     def _corners(self, width, height, owner, position=None):
-        sd = self.__dict__
-        base = sd["position"] if position is None else position
+        base = self._c_position if position is None else position
         bx, by = base.x, base.y
-        left, right = (bx + width, bx) if sd["horizontal_flip"] else (bx, bx + width)
-        top, bottom = (by + height, by) if sd["vertical_flip"] else (by, by + height)
+        left, right = (bx + width, bx) if self._c_horizontal_flip else (bx, bx + width)
+        top, bottom = (by + height, by) if self._c_vertical_flip else (by, by + height)
         pts = ((left, top), (right, top), (right, bottom), (left, bottom))
         return owner._world_points_xy(pts) if owner is not None else list(pts)
 
     def _update_quad(self, owner, position=None):
-        bb = self.__dict__["bounding_box"]
+        bb = self._c_bounding_box
         self._quad = self._corners(bb.x, bb.y, owner, position)
 
     def _current_image(self, index=None):
         imgs = self._images
         if not imgs:
             return None
-        f = self.__dict__["frame"] if index is None else int(index)
+        f = self._c_frame if index is None else int(index)
         if not 0 <= f < len(imgs):
             return None
         img = imgs[f]
@@ -948,16 +1126,15 @@ class Sequence:
             w, h, rgba = image
             tex_id = 0
             fmt = 1 if yuv else 0
-        sd = self.__dict__
-        bb = sd["bounding_box"]
+        bb = self._c_bounding_box
         # DDS padding belongs to the texture quad, not to the hit box.
         quad = self._corners(bb.x, bb.y, owner, position)
         self._quad = quad
-        opacity = sd["opacity"]
-        if sd["visible"] and opacity > 0:
+        opacity = self._c_opacity
+        if self._c_visible and opacity > 0:
             if (w, h) != (bb.x, bb.y):
                 quad = self._corners(w, h, owner, position)
-            session._draw(rgba, (w, h), quad, opacity, sd["layer"], yuv, tex_id, None, fmt)
+            session._draw(rgba, (w, h), quad, opacity, self._c_layer, yuv, tex_id, None, fmt)
 
     def is_inside(self, point):
         if not self.visible or not self._quad:
@@ -972,28 +1149,28 @@ class Sequence:
         return 0 <= u < 1 and 0 <= v < 1
 
     def render(self, dt, owner=None):
-        sd = self.__dict__
-        if sd["is_playing"]:
-            prev = sd["frame"]
-            phase = self._phase + dt * sd["fps"]
+        self._c_is_over = False
+        if self._c_is_playing and self._c_fps > 0:
+            prev = self._c_frame
+            phase = self._phase + dt * self._c_fps
             steps = int(phase)
             self._phase = phase - steps
-            rev = sd["reversed"]
-            fc = len(self.frames)
+            rev = self._c_reversed
+            fc = len(self._c_frames)
             frame = prev + (-steps if rev else steps)
             is_over = not 0 <= frame < fc
-            sd["is_over"] = is_over
-            if sd["looped"]:
-                sd["frame"] = frame % fc
+            self._c_is_over = is_over
+            if self._c_looped:
+                self._c_frame = frame % fc
             elif is_over:
-                sd["frame"] = 0 if rev else fc - 1
+                self._c_frame = 0 if rev else fc - 1
                 self.stop()
             else:
-                sd["frame"] = frame
-            if self._video_sound is not None and sd["is_playing"]:
+                self._c_frame = frame
+            if self._video_sound is not None and self._c_is_playing:
                 self._video_sound.render()
             if steps > 0 and self._frame_sounds:
-                if sd["looped"]:
+                if self._c_looped:
                     played = (
                         (prev - k if rev else prev + k) % fc
                         for k in range(min(steps, fc))
@@ -1010,13 +1187,15 @@ class Sequence:
                         snd.rewind()
                         snd.play()
         imgs = self._images
-        f = sd["frame"]
+        f = self._c_frame
         if imgs:
             self._submit(imgs[f], owner)
-        return self.frames[f]
+        return self._c_frames[f]
 
 
 class VideoSequence(Sequence):
+    __slots__ = ("_stream", "_image")
+
     def __init__(self, path, resolved):
         super().__init__(path, 1)
         self._stream = VideoStream(resolved, yuv=True)
@@ -1031,36 +1210,45 @@ class VideoSequence(Sequence):
         if self._video_sound is not None:
             self._video_sound.rewind()
         self._image = None
-        self.frame = 0
+        self._c_frame = 0
 
     def render(self, dt, owner=None):
-        if self.is_playing:
-            self._phase += dt * self.fps
-            steps = int(self._phase)
-            self._phase -= steps
+        self._c_is_over = False
+        if self._c_is_playing:
+            if self._c_fps > 0:
+                self._phase += dt * self._c_fps
+                steps = int(self._phase)
+                self._phase -= steps
+            else:
+                steps = 0
             for _ in range(steps + int(self._image is None)):
                 pixels = self._stream.next_frame()
                 if pixels is None:
                     self.stop()
-                    self.is_over = True
-                    if self.looped:
+                    self._c_is_over = True
+                    if self._c_looped:
                         self.play()
                     return
                 if self._image is not None:
-                    self.frame += 1
+                    self._c_frame += 1
                 self._image = (*self._stream.size, pixels, _alloc_tex_id())
             if self._video_sound is not None:
                 self._video_sound.render()
         if self._image is not None:
             self._submit(self._image, owner, yuv=self._stream.yuv)
-        return self.frame
+        return self._c_frame
 
 
 class Location(GameObject):
+    __slots__ = ("_c_width", "_c_height")
+    width = _SlotField("_c_width")
+    height = _SlotField("_c_height")
+
     def __init__(self):
         super().__init__()
-        self.name = ""
-        self.width, self.height = 960, 540
+        self._c_name = ""
+        self._c_width = 960
+        self._c_height = 540
 
     def on_update(self, dt):
         self.update(dt)
@@ -1071,11 +1259,13 @@ class Location(GameObject):
 
 
 class KeyPoint:
-    index = _Field()
-    speed = _Field()
+    __slots__ = ("__dict__", "_c_index", "_c_speed", "_reached")
+    index = _SlotField("_c_index")
+    speed = _SlotField("_c_speed")
 
     def __init__(self, index=0, speed=0.0):
-        self.index, self.speed = index, speed
+        self._c_index = index
+        self._c_speed = speed
         self._reached = False
 
     @property
@@ -1094,7 +1284,7 @@ class _PathIterator:
     """Legacy movement scripts slice path.__iter__() before enumerating."""
     def __init__(self, path):
         self._path = path
-        self._points = list.__iter__(path)
+        self._points = iter(path._pts)
 
     def __iter__(self):
         return self
@@ -1107,11 +1297,28 @@ class _PathIterator:
 
 
 class Path(PointContainer):
-    enable_hack = _Field()
-    affect_position = _Field()
-    affect_rotation = _Field()
-    relative_movement = _Field()
-    relative_rotation = _Field()
+    __slots__ = (
+        "_c_enable_hack",
+        "_c_affect_position",
+        "_c_affect_rotation",
+        "_c_relative_movement",
+        "_c_relative_rotation",
+        "_keys",
+        "_reversed",
+        "_route",
+        "_seg_len",
+        "_speeds",
+        "_passed_index",
+        "_passed_dist",
+        "_angle",
+        "_playing",
+        "_target",
+    )
+    enable_hack = _SlotField("_c_enable_hack")
+    affect_position = _SlotField("_c_affect_position")
+    affect_rotation = _SlotField("_c_affect_rotation")
+    relative_movement = _SlotField("_c_relative_movement")
+    relative_rotation = _SlotField("_c_relative_rotation")
 
     def __iter__(self):
         return _PathIterator(self)
@@ -1119,9 +1326,9 @@ class Path(PointContainer):
     def __init__(self):
         super().__init__()
         self._keys = KeyPointList()
-        self.affect_position = self.affect_rotation = True
-        self.relative_movement = self.relative_rotation = True
-        self.enable_hack = False
+        self._c_affect_position = self._c_affect_rotation = True
+        self._c_relative_movement = self._c_relative_rotation = True
+        self._c_enable_hack = False
         self._reversed = False
         self._route = []
         self._seg_len = []
@@ -1129,6 +1336,8 @@ class Path(PointContainer):
         self._passed_index = 0
         self._passed_dist = 0.0
         self._angle = None
+        self._playing = False
+        self._target = None
         self.detach()
 
     @property
@@ -1562,11 +1771,12 @@ def _corner_route(a, b, outer, blocks, clear):
 
 
 class PathFindRegion(Region):
-    block_regions = _Field()
+    __slots__ = ("_c_block_regions",)
+    block_regions = _SlotField("_c_block_regions")
 
     def __init__(self):
         super().__init__()
-        self.block_regions = tanita2_dict()
+        self._c_block_regions = tanita2_dict()
 
     def is_point_inside(self, p):
         return super().is_point_inside(p) and not any(
@@ -1725,11 +1935,12 @@ class _PythonLogger:
 
 
 class LayerImage(GameObject):
-    sequence = _Field()
+    __slots__ = ("_c_sequence",)
+    sequence = _SlotField("_c_sequence")
 
     def __init__(self):
         super().__init__()
-        self.sequence = None
+        self._c_sequence = None
 
     def load_image(self, path, compressed=True):
         if _is_archive_id(path):
@@ -1769,6 +1980,8 @@ _text_viewport = None
 
 
 class TextRenderObject(GameObject):
+    __slots__ = ("_sequence", "_atlas", "_glyphs", "_widths", "_codes", "_width", "_center_align")
+
     def __init__(self):
         super().__init__()
         self._sequence = None
@@ -1887,14 +2100,13 @@ class TextRenderObject(GameObject):
         align = 0.0
         if self._center_align and self._width * 0.75 < total < self._width:
             align = (self._width - total) / len(codes)
-        sd = seq.__dict__
-        pos = sd["position"]
+        pos = seq._c_position
         px, py = pos.x, pos.y
-        bb = sd["bounding_box"]
+        bb = seq._c_bounding_box
         bw, bh = bb.x, bb.y
         seq._quad = self._world_points_xy(((px, py), (px + bw, py), (px + bw, py + bh), (px, py + bh)))
-        hflip, vflip = sd["horizontal_flip"], sd["vertical_flip"]
-        opacity, layer = sd["opacity"], sd["layer"]
+        hflip, vflip = seq._c_horizontal_flip, seq._c_vertical_flip
+        opacity, layer = seq._c_opacity, seq._c_layer
         aw, ah, atlas_rgba, atlas_id = self._atlas
         glyphs = self._glyphs
         viewport = _text_viewport

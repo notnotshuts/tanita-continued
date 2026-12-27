@@ -572,6 +572,7 @@ anim.is_inside_zregion = True
 anim.update(0.05)
 assert not anim.is_inside_zregion and seq.frame == 1 and not t.session.pending_sprites
 seq.visible = False
+seq.play()
 anim.update(0.05)
 assert seq.frame == 2 and not t.session.pending_sprites
 seq.visible, seq.opacity = True, 0
@@ -741,7 +742,7 @@ _fields = {
     t.State: "sequence on_enter on_update on_exit link",
     t.GameObject: "objects sounds position scale rotation",
     t.AnimatedObject: "sequences states is_inside_zregion",
-    t.Sequence: "position bounding_box fps frame looped reversed vertical_flip horizontal_flip is_playing is_over",
+    t.Sequence: "position bounding_box fps looped reversed vertical_flip horizontal_flip is_playing is_over",
     t.KeyPoint: "index speed",
     t.Path: "enable_hack affect_position affect_rotation relative_movement relative_rotation",
     t.LayerImage: "sequence",
@@ -760,6 +761,9 @@ for _cls, _names in _fields.items():
         assert getattr(_left, _name) is _marker and getattr(_right, _name) is _before
         setattr(_left, _name, _original)
         assert _field.__get__(_left) is _original
+_sl, _sr = t.Sequence("f", 2), t.Sequence("f", 2)
+t.Sequence.frame.__set__(_sl, 1)
+assert _sl.frame == 1 and _sr.frame == 0 and not _sl.is_playing
 
 # Batch transforms preserve each parent step, including changes within one frame.
 _root, _leaf = t.GameObject(), t.Region()
@@ -1038,3 +1042,67 @@ assert not _actor.states and _actor.state is None
 eff.set_effect_vector("rgb", [0.2, 0.3, 0.4])
 assert eff._effect_params["rgb"] == (0.2, 0.3, 0.4)
 assert eff._effect_params["m"] == (1, 0, 0, 1) + (0,) * 12
+
+# T33 regression: native fields live outside __dict__, surviving forceUnload delattr sweeps.
+class _NullGetattrAnim(t.AnimatedObject):
+    def __getattr__(self, name):
+        return None
+
+_fu_objs = [t.GameObject(), _NullGetattrAnim(), t.LayerImage(), t.TextRenderObject()]
+for _o in _fu_objs:
+    _o.custom_py = 123
+    for _k in list(_o.__dict__.copy()):
+        delattr(_o, _k)
+    assert isinstance(_o.objects, dict) and isinstance(_o.sounds, dict)
+    assert "custom_py" not in _o.__dict__
+assert isinstance(_fu_objs[1].states, dict) and isinstance(_fu_objs[1].sequences, dict)
+try:
+    delattr(_fu_objs[1], "states")
+    raise AssertionError("expected AttributeError")
+except AttributeError:
+    pass
+assert _fu_objs[2].sequence is None and _fu_objs[3].sequence is None
+
+# Sequence: is_over clears on next render(), reversed frame=0 mirrors and stops, stop() rewinds frame sounds.
+_seq_anim = t.AnimatedObject()
+_seq_anim.add_sound("s", str(root / "switch.wav"))
+_seq_anim.add_sound_sequence("clip", root / "lens", (0, 1, 2), ((0, "s"),))
+_seq = _seq_anim.sequences["clip"]
+_seq.fps = 24
+_seq.play()
+_seq.render(1.0, _seq_anim)
+assert _seq.is_over and not _seq.is_playing
+_seq.render(0.0, _seq_anim)
+assert not _seq.is_over
+_seq.reversed = True
+_seq.play()
+_seq.frame = 0
+assert _seq.frame == _seq.frame_count - 1 and not _seq.is_playing
+_fsnd = _seq_anim.sounds["s"]
+_fsnd.prolonged = False
+_fsnd.play()
+assert _fsnd.is_playing
+_seq.stop()
+assert not _fsnd.is_playing
+
+# State: bound methods are held weakly; plain functions/lambdas are preserved.
+class _CbTarget:
+    def hit(self):
+        return "alive"
+
+_cb_obj = _CbTarget()
+_st = t.State(None, on_enter=_cb_obj.hit, link=lambda: "ok")
+assert _st.on_enter() == "alive" and _st.link() == "ok"
+del _cb_obj
+_gc_test = __import__("gc")
+_gc_test.collect()
+assert _st.on_enter() is None and _st.link() == "ok"
+
+# update_sounds computes world position without mutating local sound.position.
+_snd_parent = t.GameObject()
+_snd_parent.position = t.vec2(100, 200)
+_snd_parent.add_sound("loc", str(root / "switch.wav"))
+_loc_snd = _snd_parent.sounds["loc"]
+_loc_snd.position = t.vec2(10, 20)
+_snd_parent.update_sounds(0.016)
+assert _loc_snd.position == t.vec2(10, 20)

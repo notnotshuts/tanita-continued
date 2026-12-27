@@ -1081,7 +1081,7 @@ def _compile_hot(code):
         elif op == 113:
             if arg <= start:
                 has_loop = True
-            targets.add(arg)
+            targets.update((arg, ip))
             line = (110, arg)
         elif op in (110, 111, 112):
             target = ip + arg
