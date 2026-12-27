@@ -703,3 +703,28 @@ py24._restore_positions(actors, {
     "active_character": True, "active_character.position": (0, 0)
 }, t)
 assert actors.active_character.position == t.vec2(21, 12)
+
+# All native-style fields are writable via class descriptors and instance access.
+_fields = {
+    t.State: "sequence on_enter on_update on_exit link",
+    t.GameObject: "objects sounds position scale rotation",
+    t.AnimatedObject: "sequences states is_inside_zregion",
+    t.Sequence: "position bounding_box fps frame looped reversed vertical_flip horizontal_flip is_playing is_over",
+    t.KeyPoint: "index speed",
+    t.Path: "enable_hack affect_position affect_rotation relative_movement relative_rotation",
+    t.LayerImage: "sequence",
+    t.PathFindRegion: "block_regions",
+}
+for _cls, _names in _fields.items():
+    _args = {t.Sequence: ("field", 2), t.State: (None,)}.get(_cls, ())
+    _left, _right = _cls(*_args), _cls(*_args)
+    for _name in _names.split():
+        _field = getattr(_cls, _name)
+        _before = getattr(_right, _name)
+        _original = getattr(_left, _name)
+        assert _field.__get__(_left) is _original
+        _marker = object()
+        _field.__set__(_left, _marker)
+        assert getattr(_left, _name) is _marker and getattr(_right, _name) is _before
+        setattr(_left, _name, _original)
+        assert _field.__get__(_left) is _original

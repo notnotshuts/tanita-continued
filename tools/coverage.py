@@ -14,4 +14,5 @@ for name in names:
             break
         obj = getattr(obj, part)
 print(f"{len(names)-len(missing)}/{len(names)} static names present")
-print(", ".join(missing))
+if missing:
+    raise SystemExit(", ".join(missing))

@@ -118,7 +118,36 @@ def _resolve_path(path):
     return p
 
 
+class _Field:
+    """Expose a writable native-style attribute, retaining the script's dict layout."""
+    def __set_name__(self, owner, name):
+        self.name = name
+
+    def __get__(self, obj, owner=None):
+        if obj is None:
+            return self
+        try:
+            return obj.__dict__[self.name]
+        except KeyError:
+            raise AttributeError(self.name) from None
+
+    def __set__(self, obj, value):
+        obj.__dict__[self.name] = value
+
+    def __delete__(self, obj):
+        try:
+            del obj.__dict__[self.name]
+        except KeyError:
+            raise AttributeError(self.name) from None
+
+
 class State:
+    sequence = _Field()
+    on_enter = _Field()
+    on_update = _Field()
+    on_exit = _Field()
+    link = _Field()
+
     def __setattr__(self, key, value):
         if value is None and key in ("on_enter", "on_update", "on_exit", "link"):
             value = empty_function
@@ -215,6 +244,12 @@ class objects_dict_with_nodes(objects_dict):
 
 
 class GameObject:
+    objects = _Field()
+    sounds = _Field()
+    position = _Field()
+    scale = _Field()
+    rotation = _Field()
+
     def __init__(self):
         self._parent = None
         self.objects = objects_dict(self)
@@ -413,6 +448,10 @@ class Region(PointContainer):
 
 
 class AnimatedObject(GameObject):
+    sequences = _Field()
+    states = _Field()
+    is_inside_zregion = _Field()
+
     def __init__(self):
         # The native constructor always initializes GameObject, even when a
         # script inserts a non-cooperative mixin between the two bases.
@@ -544,6 +583,17 @@ class _ArchiveFrames:
 
 
 class Sequence:
+    position = _Field()
+    bounding_box = _Field()
+    fps = _Field()
+    frame = _Field()
+    looped = _Field()
+    reversed = _Field()
+    vertical_flip = _Field()
+    horizontal_flip = _Field()
+    is_playing = _Field()
+    is_over = _Field()
+
     def __init__(self, path, frames):
         self.path = path
         self.frames = tuple(range(frames)) if isinstance(frames, int) else tuple(frames)
@@ -756,6 +806,9 @@ class Location(GameObject):
 
 
 class KeyPoint:
+    index = _Field()
+    speed = _Field()
+
     def __init__(self, index=0, speed=0.0):
         self.index, self.speed = index, speed
         self._reached = False
@@ -789,6 +842,12 @@ class _PathIterator:
 
 
 class Path(PointContainer):
+    enable_hack = _Field()
+    affect_position = _Field()
+    affect_rotation = _Field()
+    relative_movement = _Field()
+    relative_rotation = _Field()
+
     def __iter__(self):
         return _PathIterator(self)
 
@@ -1144,6 +1203,8 @@ def _project_goal(a, b, outer, blocks):
 
 
 class PathFindRegion(Region):
+    block_regions = _Field()
+
     def __init__(self):
         super().__init__()
         self.block_regions = tanita2_dict()
@@ -1265,6 +1326,8 @@ class _PythonLogger:
 
 
 class LayerImage(GameObject):
+    sequence = _Field()
+
     def __init__(self):
         super().__init__()
         self.sequence = None
