@@ -520,6 +520,29 @@ class AnimatedObject(GameObject):
         self.end_update()
 
 
+_ARCHIVE_IMAGE_LIMIT = 64 << 20
+
+
+class _ArchiveFrames:
+    """Decode oversized animations on demand, retaining only the current frame."""
+    def __init__(self, frames, directory, kind):
+        self.frames = frames
+        self.directory = directory
+        self.kind = kind
+        self.index = self.image = None
+
+    def __getitem__(self, frame):
+        index = self.frames[frame]
+        if index != self.index:
+            self.image = self.index = None
+            w, h, _, _, rgba = _archive_texture(session, self.directory, index, self.kind)
+            if len(rgba) > _ARCHIVE_IMAGE_LIMIT:
+                raise ValueError("frame exceeds 64 MiB")
+            self.image = (w, h, rgba)
+            self.index = index
+        return self.image
+
+
 class Sequence:
     def __init__(self, path, frames):
         self.path = path
@@ -591,13 +614,18 @@ class Sequence:
         for index in self.frames:
             if not isinstance(index, int) or isinstance(index, bool) or index < 0:
                 raise ValueError("expected nonnegative frame indices")
+        for index in self.frames:
             if index in seen:
                 images.append(seen[index])
                 continue
             w, h, bw, bh, rgba = _archive_texture(session, dir_hash, index, kind)
             total += len(rgba)
-            if total > 64 << 20:
-                raise ValueError("sequence exceeds 64 MiB")
+            if total > _ARCHIVE_IMAGE_LIMIT:
+                if first_bounds is None or len(rgba) > _ARCHIVE_IMAGE_LIMIT:
+                    raise ValueError("frame exceeds 64 MiB")
+                self._images = _ArchiveFrames(self.frames, dir_hash, kind)
+                self.bounding_box = vec2(*first_bounds)
+                return
             item = (w, h, rgba)
             seen[index] = item
             images.append(item)
@@ -1124,6 +1152,20 @@ class PathFindRegion(Region):
         return super().is_point_inside(p) and not any(
             region.is_point_inside(p) for region in _iter_regions(self.block_regions))
 
+    def _route_point(self, p):
+        # T2 tests collisions in screen space but returns local points plus
+        # the walk region's position (PathFindRegion_.cpp, find_path).
+        chain = []
+        node = self
+        while node is not None:
+            chain.append(node)
+            node = node.parent
+        for node in reversed(chain):
+            q = p - node.position
+            c, s = _math.cos(node.rotation), _math.sin(node.rotation)
+            p = vec2((c*q.x + s*q.y) / node.scale.x, (c*q.y - s*q.x) / node.scale.y)
+        return p + self.position
+
     def find_path(self, a, b):
         from collections import deque
         result = Path()
@@ -1156,8 +1198,8 @@ class PathFindRegion(Region):
             return _segment_clear(p.x, p.y, q.x, q.y, outer, blocks)
 
         if clear(a, b):
-            result.push(a)
-            result.push(b)
+            result.push(self._route_point(a))
+            result.push(self._route_point(b))
             return result
         step = 4
         goal = (round((b.x - a.x) / step), round((b.y - a.y) / step))
@@ -1177,7 +1219,7 @@ class PathFindRegion(Region):
                 if chain[-1] != b:
                     chain.append(b)
                 for p in _straighten(chain, clear):
-                    result.push(p)
+                    result.push(self._route_point(p))
                 break
             for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
                 nxt = (cell[0] + dx, cell[1] + dy)

@@ -619,3 +619,53 @@ assert s_anim.sequences["say"].is_over and voice.is_playing and not voice.is_ove
 voice.prolonged = True
 t.mix_audio(voice.frames)
 assert voice.is_over and not voice.is_playing
+
+# Python 2 classic mixins implicitly acquire object on the Python 3 host.
+Mixin = py24._py2_build_class("Mixin", (), {"answer": lambda self: 42})
+Combined = py24._py2_build_class("Combined", (object, Mixin), {})
+assert Combined().answer() == 42
+
+# Screen-space start and goal, route in the scrolling layer's coordinates.
+layer = t.GameObject()
+layer.position = t.vec2(-249, 30)
+layer.scale = t.vec2(2, 1)
+scroll_floor = _make_walk()
+scroll_floor.position = t.vec2(5, 6)
+layer.objects["floor"] = scroll_floor
+start, goal = t.vec2(-231, 40), t.vec2(-167, 40)
+assert list(scroll_floor.find_path(start, goal)) == [t.vec2(9, 10), t.vec2(41, 10)]
+layer.objects["wall"] = wall = _rect_rgn(22, 6, 24, 24)
+scroll_floor.block_regions["wall"] = wall
+detour = scroll_floor.find_path(start, goal)
+assert len(detour) > 2 and detour[0] == t.vec2(9, 10) and detour[-1] == t.vec2(41, 10)
+assert not _hits_rect(detour, 22, 24, 6, 24)
+
+# Exercise the large-animation fallback with a tiny decoded image budget.
+from unittest.mock import patch
+
+def sample_texture(session, directory, index, kind):
+    return 2, 1, 1, 1, bytes([index]) * 8
+
+with patch.object(t, "_ARCHIVE_IMAGE_LIMIT", 8), patch.object(
+    t, "_archive_texture", side_effect=sample_texture
+) as decode:
+    clip = t.Sequence("sample", [0, 1, 1, 2])
+    clip.load_archive(t.ResourceId(1, 1))
+    assert clip.bounding_box == t.vec2(1, 1) and decode.call_count == 2
+    assert clip._images[1] is clip._images[2] and decode.call_count == 3
+    assert clip._images[3][2] == bytes([2]) * 8
+    assert clip._images[0][2] == bytes(8) and decode.call_count == 5
+
+# Restore dotted-only saves after spawn. Leave explicit legacy handlers alone.
+from types import SimpleNamespace
+actors = SimpleNamespace(active_character=t.GameObject(), second_character=t.GameObject())
+py24._restore_positions(actors, {
+    "active_character.position": (21, 12),
+    "second_character.position": (34, 56),
+}, t)
+assert actors.active_character.position == t.vec2(21, 12)
+assert actors.second_character.position == t.vec2(34, 56)
+py24._restore_positions(actors, {
+    "active_character": True, "active_character.position": (0, 0)
+}, t)
+assert actors.active_character.position == t.vec2(21, 12)

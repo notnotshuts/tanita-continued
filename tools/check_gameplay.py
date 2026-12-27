@@ -1,4 +1,4 @@
-"""Optional T22 smoke test. Requires trusted game data and the Tanita2 extension."""
+"""Optional T22/T23 gameplay test. Requires trusted game data and the Tanita2 extension."""
 import argparse
 import json
 import os
@@ -53,6 +53,56 @@ def play(root, stage, mode):
             frames(1)
         raise RuntimeError("cursor stayed busy for 90 simulated seconds")
 
+    def check_tube(applied):
+        env = world.environment
+        game = env.triggers.game
+        tube = game.tray.tube3
+        items = [name for name, _ in env.tray.tray.objBoard.items]
+        if not game.location01.tube3.is_unlocked or not tube.is_taken:
+            raise RuntimeError("stool puzzle or pickup missing")
+        if tube.is_applied != applied or tube.in_tray == applied or items.count("tube3") != int(not applied):
+            raise RuntimeError(f"unexpected tube state: applied={tube.is_applied}, items={items}")
+        if applied and world.location.objects["Main"].objects["Tubes"].objects["Tube3"].state != "Stay":
+            raise RuntimeError("installed tube is not visible")
+        print(f"{mode}/{stage}: tube3 applied={applied}", flush=True)
+
+    def visit_stool():
+        click(310, 410)  # stool, with the camera scrolled
+        frames(95)
+        wait_ready()
+        tube = world.location.objects["Main"].objects["Tube3"]
+        if tube.state != "Stay_open":
+            raise RuntimeError(f"stool puzzle failed: {tube.state}")
+        click(round(world.location.position.x + 365), 460)
+        frames(35)
+        check_tube(False)
+        click(round(world.location.position.x + 885), 330)
+        frames(75)
+        check_location("Location02")
+        wait_ready()
+        check_tube(False)
+        click(60, 700)  # open tray
+        frames(15)
+        click(212, 690)  # select first item
+        click(760, 110)  # fit tube to machine
+        frames(65)
+        wait_ready()
+        check_tube(True)
+        # Leave the scripted installation point before saving.
+        click(530, 585)
+        frames(50)
+        wait_ready()
+
+    def save():
+        saved = position()
+        engine.on_keypress(27)
+        frames(40)
+        settings = world.environment.settings
+        slot = settings.params["save_data"][0]
+        if slot["current_location.name"] != "Location02" or not Path(settings.file).is_file():
+            raise RuntimeError("missing Location02 save")
+        checkpoint.write_text(json.dumps(saved))
+
     checkpoint = Path("checkpoint.json")
     try:
         frames(52)
@@ -77,24 +127,33 @@ def play(root, stage, mode):
             check_location("Location02")
             wait_ready()
             frames(10)
-            saved = position()
-            engine.on_keypress(27)
-            frames(40)
-            settings = world.environment.settings
-            slot = settings.params["save_data"][0]
-            if slot["current_location.name"] != "Location02" or not Path(settings.file).is_file():
-                raise RuntimeError("missing Location02 save")
-            checkpoint.write_text(json.dumps(saved))
+            save()
         else:
             click(300, 725)
             frames(45)
             check_location("Location02")
             if position() != json.loads(checkpoint.read_text()):
-                raise RuntimeError("loaded position differs from the saved position")
+                raise RuntimeError(f"loaded position {position()} differs from {checkpoint.read_text()}")
+            if stage == "verify":
+                check_tube(True)
             click(650, 370)
             frames(85)
             check_location("Location01")
             wait_ready()
+            if stage == "resume":
+                visit_stool()
+                save()
+            else:
+                tube = world.location.objects["Main"].objects["Tube3"]
+                if tube.state != "Stay_close_empty":
+                    raise RuntimeError(f"tube respawned after restart: {tube.state}")
+                click(974, 580)
+                frames(48)
+                click(975, 580)
+                frames(50)
+                click(965, 480)
+                frames(95)
+                check_location("Location03")
     finally:
         t._stop_media()
         engine.on_cleanup()
@@ -111,13 +170,13 @@ def main():
     for mode in modes:
         with tempfile.TemporaryDirectory() as profile:
             env = dict(os.environ, HOME=profile, APPDATA=profile, USERPROFILE=profile)
-            for stage in ("start", "resume"):
+            for stage in ("start", "resume", "verify"):
                 subprocess.run([sys.executable, str(Path(__file__).resolve()), str(root), stage, mode],
                                cwd=profile, env=env, check=True)
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 4 and sys.argv[2] in ("start", "resume") and sys.argv[3] in ("wait", "click"):
+    if len(sys.argv) == 4 and sys.argv[2] in ("start", "resume", "verify") and sys.argv[3] in ("wait", "click"):
         play(sys.argv[1], sys.argv[2], sys.argv[3])
     else:
         main()

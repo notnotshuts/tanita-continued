@@ -57,3 +57,11 @@ LayerImage и AnimatedObject передают кадры через Sequence.ren
 
 ## T20 · Clean-room Python 2.4 VM и `tanita-play`
 `script::install_py24` подключает встроенный `python/py24.py`: парсер marshal (`cp1251`), стековая VM для опкодов Python 2.4 (с `_FRAME_STACK` для `eval`/`globals`/`locals`, cp1251 `ord`/`chr`, `MAKE_CLOSURE` без `BUILD_TUPLE`, совместимостью `dict`/`list.sort` и `Scripts1..4.pak`). `crates/player` (`tanita-play`) запускает `py24.boot_game`, отображает очередь `Session.sprites` через `scene::SpriteBatch` в letterboxed `RenderTarget` `1024×768`, пробрасывает ввод и качает `mix_audio` в SDL2 `AudioQueue`. `tools/package.py --embed-python` добавляет официальный embeddable CPython 3.12.8 в `tanita2-rs-win64.zip`.
+
+## T23 · Прокрутка, анимации и загрузка прогресса
+
+Входные точки и препятствия `PathFindRegion.find_path` находятся в экранных координатах. Для результата `_route_point` обращает преобразования от корня до региона и прибавляет позицию региона, как в `PathFindRegion_.cpp`. Это относится и к прямому отрезку, и к маршруту после спрямления.
+
+Если суммарный объём уникальных RGBA-кадров при загрузке из архива превышает 64 МиБ, `Sequence` освобождает предварительную выборку и обращается к `_ArchiveFrames`. Этот объект хранит последний декодированный кадр. Размер одного кадра ограничен 64 МиБ. Для обычных файлов поведение не менялось.
+
+В VM классическая примесь Python 2 уже наследует `object` на стороне Python 3. При создании класса с несколькими базами VM убирает избыточный `object`. После вызова штатного `load_game` адаптер `_restore_positions` применяет координаты персонажей из ключей с суффиксом `.position`, если в сохранении отсутствуют соответствующие ключи без суффикса.

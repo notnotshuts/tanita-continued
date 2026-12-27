@@ -363,6 +363,10 @@ def _py2_import(name, globals_ns, locals_ns, fromlist):
 
 def _py2_build_class(name, bases, namespace):
     bases = tuple(bases)
+    # Python 2 permits an explicit object alongside a classic mixin.
+    # All VM classes already inherit object under Python 3.
+    if len(bases) > 1 and bases.count(object) == 1:
+        bases = tuple(base for base in bases if base is not object)
     if not bases:
         bases = (object,)
     attrs = dict(namespace)
@@ -1071,6 +1075,18 @@ def _parse_config(game_dir):
     return conf
 
 
+def _restore_positions(core, params, api):
+    # Some T2 saves contain only the dotted keys. The legacy trigger tests
+    # for the bare names instead, before the location finishes spawning actors.
+    for name in ("active_character", "second_character"):
+        key = name + ".position"
+        if name in params or key not in params:
+            continue
+        actor = getattr(core, name, None)
+        if isinstance(actor, api.GameObject):
+            actor.position = api.vec2(*params[key])
+
+
 def boot_game(game_dir):
     """Mount game_dir/Data, install Scripts2..4.pak Python 2.4 loader, and call Lib.engine.on_init(0)."""
     import Tanita2
@@ -1095,4 +1111,14 @@ def boot_game(game_dir):
     Lib.configure(conf)
     engine = _importlib.import_module("Lib.engine")
     engine.on_init(0)
+    world = _sys.modules.get("Lib.World")
+    runtime = getattr(world, "_engine", None)
+    core = _sys.modules.get("Lib.World.Core")
+    load = getattr(runtime, "load_game", None)
+    if core is not None and callable(load):
+        def load_game(params):
+            result = load(params)
+            _restore_positions(core, params, Tanita2)
+            return result
+        runtime.load_game = load_game
     return engine, conf
