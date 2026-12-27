@@ -1,47 +1,91 @@
-# Tanita Continued
+<h1 align="center">Tanita Continued</h1>
+<p align="center"><b>Движок квестов Tanita2 на Rust с поддержкой оригинальных сценариев Python 2.4</b></p>
 
-[Русский](README.ru.md) · [Compatibility](docs/COMPATIBILITY.md) · [Roadmap](docs/ROADMAP.md) · [Contributing](CONTRIBUTING.md)
+[![Альфа · 184 из 184 имён API · 16 821 проверенная запись · MIT](docs/status.svg)](docs/COMPATIBILITY.md)
 
-Tanita Continued is an independent Rust implementation of the Tanita2 adventure game engine. It reads legacy resource packs and runs Python 2.4 game scripts through a compatibility interpreter hosted by Python 3. The workspace also includes a scene editor and **Beacon**, a short original point-and-click adventure.
+<p align="center"><a href="README.en.md">English</a> · <a href="#запуск">Запуск</a> · <a href="docs/COMPATIBILITY.md">Совместимость</a> · <a href="docs/PERFORMANCE.md">Замеры</a> · <a href="docs/ROADMAP.md">План разработки</a></p>
 
-![Beacon demo showing the restored lighthouse guiding a ferry at night](docs/beacon.png)
+## Смешарики. Параллельные миры
 
-**Alpha.** Linux is the most tested platform. The player can load a real game, navigate early locations, solve puzzles and restore saves. Full playthroughs, shader compatibility, native Windows and macOS runs remain open. No commercial games are included.
+Уже можно начать новую игру, пройти первый диалог, решить головоломку с табуретом, установить деталь механизма и продолжить с сохранённой позиции. Плеер читает сценарии прямо из оригинальных архивов игры.
 
-## Play Beacon
+| Первые шаги Кроша и Ёжика | Двор у мастерской |
+|:---:|:---:|
+| [![Крош и Ёжик в мастерской](docs/screenshots/parallel-workshop.png)](docs/screenshots/parallel-workshop.png) | [![Локация с открытой дверью и Крошем](docs/screenshots/parallel-yard.png)](docs/screenshots/parallel-yard.png) |
+| **Главное меню** | **Механизм после загрузки сохранения** |
+| [![Главное меню игры](docs/screenshots/parallel-menu.png)](docs/screenshots/parallel-menu.png) | [![Крош у механизма после загрузки](docs/screenshots/parallel-machine.png)](docs/screenshots/parallel-machine.png) |
 
-Use current stable Rust with Cargo, Python 3.12 with development headers, FFmpeg and an OpenGL display. On Ubuntu 24.04, install the system dependencies with
+*Кадры из tanita-play на Linux, 1024 × 768. Нажмите на кадр, чтобы открыть оригинал. Для запуска нужна своя копия игры.*
+
+## Что уже работает
+
+| Компонент | Проверено | Что осталось |
+|---|---|---|
+| Игровой процесс | Вход в **4 из 21** локации. Оба варианта первого диалога, предметы Tube2 и Tube3, сохранение координат и инвентаря | Установка Tube2 и дальнейшее прохождение |
+| Ресурсы | **30 архивов**, 14 746 текстур DDS, 1 476 звуков WAV и 599 регионов. При декодировании выборки ошибок нет | Другие варианты DDS и кодировки путей |
+| Сценарии | Интерпретатор Python 2.4 на базе Python 3, ускорение частых вызовов. Доступны **184 из 184** имён API | Сверка сигнатур и поведения с оригиналом |
+| Графика и звук | Слои, анимации, прокрутка камеры, обработка кликов, потоковые музыка и видео | Эффекты оригинала, длинные ролики, проверка физического звука |
+| Платформы | Linux x86-64, кросс-сборка для Windows x64 | Нативные прогоны игры на Windows и macOS |
+
+[Автотест прохождения](tools/check_gameplay.py) проверяет маршрут **00 → 02 → 01 → 02 → 01 → 03 → 01** с перезапусками. В последней точке Tube2 остаётся в инвентаре.
+
+## Beacon
+
+В тумане потерялся паром. Найдите линзу на причале и верните её на маяк. Этот короткий квест входит в репозиторий и запускается без файлов «Смешариков».
+
+| Найти линзу | Зажечь маяк |
+|:---:|:---:|
+| [![Линза на причале](docs/screenshots/beacon-pier.png)](docs/screenshots/beacon-pier.png) | [![Луч маяка над бухтой](docs/beacon.png)](docs/beacon.png) |
+
+## Запуск
+
+Нужны стабильный Rust с Cargo, Python 3.12 с заголовками, FFmpeg и OpenGL. Для Ubuntu 24.04 установите зависимости и запустите Beacon из корня проекта.
 
 ```sh
 sudo apt-get update
 sudo apt-get install build-essential pkg-config python3-dev ffmpeg libsdl2-dev libgl1 libx11-6 libxi6
-```
-
-From the repository root, run
-
-```sh
 cargo run --locked --release -p beacon --features audio
 ```
 
-Click the lens on the pier, then the lighthouse. Press **R** to replay or **Esc** to exit. Omit `--features audio` to run without SDL2 output. To verify the Rust runtime without a display or Python, run `cargo run --locked -p tanita -- example.toml`.
+В Beacon нажмите на линзу, затем на маяк. **R** начинает заново, **Esc** закрывает окно. Для запуска без звука уберите `--features audio`.
 
-## Explore the workspace
+### Запуск своей копии игры
 
-| Task | Command |
-|---|---|
-| Open an editable scene | `cargo run --locked -p studio -- demo/orbit.json` |
-| Inspect the synthetic test archive | `cargo run --locked -p resources --bin tanita-inspect -- crates/resources/tests/data` |
-| Replay the demo automatically | `cargo run --locked -p beacon -- --replay` |
-| Start a game from your own files | `cargo run --locked --release -p player --features audio -- /path/to/game` |
+Укажите каталог, в котором находятся `Data/`, `Music/`, `Video/` и `config.info`.
 
-For the player, point to a trusted directory containing `Data/`, `Music/`, `Video/` and `config.info`. Game scripts run with your user permissions. Back up saves before testing. Keep game files outside the checkout.
+```sh
+cargo run --locked --release -p player --features audio -- "/path/to/game"
+```
 
-## Compatibility and development
+Сделайте резервную копию сохранений. Запускайте только доверенные сценарии, они получают права текущего пользователя. [Подробная инструкция](docs/RUN.md)
 
-The export check finds all 184 catalogued static API names. This measures name availability only. The [compatibility matrix](docs/COMPATIBILITY.md) records tested formats, scenarios and limitations. The [benchmarks](docs/PERFORMANCE.md) compare revisions of this port.
+## Tanita Studio
 
-Most technical documentation is in Russian. Start with the [SDK](docs/SDK.md), [architecture](docs/ARCHITECTURE.md), [player guide](docs/RUN.md) or [Studio guide](docs/STUDIO.md). See [known issues](docs/ISSUES.md) and [security reporting](SECURITY.md) before filing an issue.
+В редакторе можно расставить объекты, задать путь и границы региона, а затем посмотреть движение в сцене. Studio сохраняет сцены в JSON. Импорт проектов старого редактора пока не поддерживается.
 
-## Credits and license
+[![Редактор Tanita Studio с открытой сценой Orbit](docs/screenshots/studio.png)](docs/STUDIO.md)
 
-[MIT](LICENSE). Based on the published interfaces of Evgenii Zhirnov’s [Tanita2 engine](https://github.com/jirnov/tanita2_engine) and [Python editor](https://github.com/jirnov/tanita2_editor_python). See the [upstream MIT notice](docs/LICENSE.upstream) and [third-party notices](docs/LICENSES.md). Historical T2 sources credit Trickster Games, 2007. Game content is separate from the engine.
+```sh
+cargo run --locked -p studio -- demo/orbit.json
+```
+
+## Производительность
+
+Время одного кадра без вывода на экран, медиана трёх серий по 120 кадров на Linux. Замер включает сценарии, подготовку спрайтов и микширование звука.
+
+| Сцена | До оптимизации | После | Ускорение |
+|---|---:|---:|---:|
+| Меню | 14,99 мс | 7,45 мс | **2,01×** |
+| Первая локация | 11,87 мс | 7,61 мс | **1,56×** |
+
+[Методика и p95](docs/PERFORMANCE.md) сравнивают две версии Tanita Continued. FPS оригинального движка Win32 здесь не измерялся.
+
+## Разработка и авторство
+
+[SDK](docs/SDK.md) · [Архитектура](docs/ARCHITECTURE.md) · [Известные ограничения](docs/ISSUES.md) · [Как помочь](CONTRIBUTING.md) · [Безопасность](SECURITY.md)
+
+Независимая реализация по опубликованным интерфейсам [движка Tanita2](https://github.com/jirnov/tanita2_engine) и [редактора](https://github.com/jirnov/tanita2_editor_python) Евгения Жирнова. В исходниках T2 указана Trickster Games, 2007.
+
+[MIT](LICENSE) · [Лицензия оригинала](docs/LICENSE.upstream) · [Сторонние компоненты](docs/LICENSES.md)
+
+Кадры из «Смешарики. Параллельные миры» иллюстрируют совместимость. Права на игру и персонажей принадлежат их правообладателям. Лицензия кода на них не распространяется. Игровые архивы в проект не входят.
