@@ -10,6 +10,7 @@ on:
       - crates/script/**
       - crates/scene/**
       - crates/runtime/**
+      - python/api.py
       - python/py24.py
       - .github/workflows/windows-portable.yml
     tags:

@@ -5,6 +5,7 @@ import heapq as _heapq
 import math as _math
 from pathlib import Path as _Path
 import random as _random
+from types import MappingProxyType as _MappingProxyType
 import weakref as _weakref
 from enum import IntEnum as _IntEnum
 
@@ -2040,6 +2041,7 @@ class TextRenderObject(GameObject):
                 dst_off = (py0 + row) * dst_stride + px0 * 4
                 buf[dst_off:dst_off + row_bytes] = rgba[src_off:src_off + row_bytes]
             glyphs[i] = (w, h, px0 * inv_w, py0 * inv_h, (px0 + w) * inv_w, (py0 + h) * inv_h)
+        glyphs = _MappingProxyType(glyphs)
         atlas = (atlas_w, atlas_h, bytes(buf), _alloc_tex_id())
         sorted_keys = tuple(sorted(glyphs))
         if len(_FONT_CACHE) >= 32:
@@ -2052,7 +2054,10 @@ class TextRenderObject(GameObject):
         self._sequence = seq
 
     def setText(self, text):
-        self._codes = str(text).split("\0", 1)[0].encode("cp1251", "replace")
+        if isinstance(text, bytes):
+            self._codes = text.split(b"\0", 1)[0]
+        else:
+            self._codes = str(text).split("\0", 1)[0].encode("cp1251", "replace")
 
     def setTextWidth(self, width):
         w = float(width)
@@ -2126,7 +2131,7 @@ class TextRenderObject(GameObject):
     def _release(self):
         self._sequence = None
         self._atlas = None
-        self._glyphs.clear()
+        self._glyphs = {}
         super()._release()
 
 

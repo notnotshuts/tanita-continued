@@ -431,8 +431,20 @@ with TemporaryDirectory() as fd:
     txt.update(0)
     assert t.session.pending_sprites == 1 and txt.sequence.is_inside(t.vec2(2, 2))
     t._text_viewport = None
+    txt2 = t.TextObject()
+    txt2.loadFont(fdir, metrics)
+    txt2.setText("AB")
     txt._release()
-    assert txt.sequence is None
+    assert txt.sequence is None and len(txt2._glyphs) == 2
+    txt3 = t.TextObject()
+    txt3.loadFont(fdir, metrics)
+    txt3.setText(b"AB\0CD")
+    t.session.begin_frame()
+    txt2.update(0)
+    txt3.update(0)
+    assert t.session.pending_sprites == 4 and len(txt3._glyphs) == 2
+    txt2._release()
+    txt3._release()
 
 # T16: Core modules (Point, Regions, Cursor, Location) and layered sprite submission
 pt = Core.Point()
