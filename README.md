@@ -18,15 +18,15 @@
 
 1. Скачайте `TanitaContinued.exe` из [последнего релиза](https://github.com/notnotshuts/tanita-continued/releases/latest).
 2. Положите файл в папку установленной игры рядом с `anotherworld.exe` и запустите (либо выберите папку игры при первом запуске; путь запомнится).
-3. Горячие клавиши: `F1` — справка, `F2` — FPS/ms/RAM/локация, `F3`/`F4` — пауза и шаг кадра, `F5`/`Shift+F5` — быстрое сохранение/восстановление (`settings.sav.quick`, автобэкап `.bak`), `F6`/`F7` — скорость (`0.5x–4x`), `F8` — звук, `-`/`+` — громкость, `F9` — регионы/пути, `F10` — сглаживание (Smooth/Crisp), `F11`/`Alt+Enter` — полный экран (`windowed` берётся из `config.info`), `F12` — скриншот PNG.
-4. Флаги: `--location LocationXX`, `--fps-cap N`, `--crisp`, `--no-auto-pause`, `--no-disclaimer`, `--fullscreen`/`--windowed`. Сохранения, настройки (`player.ini`) и логи (`player.log`, `crash.log`) хранятся в `%APPDATA%\Tanita Continued` (существующий `settings.sav` копируется автоматически).
+3. Горячие клавиши: `F1` — меню движка, `Tab` (удерж.) — подсветка активных зон, `F2` — FPS/ms/RAM/локация, `F3`/`F4` — пауза и шаг кадра, `F5`/`Shift+F5` — быстрый слот/восстановление (3 слота + автобэкап `.bak`), `F6`/`F7` — скорость (`0.5x–4x`), `F8` — звук, `-`/`+` — громкость, `F9` — регионы/пути, `F10` — сглаживание (Smooth/Crisp), `F11`/`Alt+Enter` — полный экран (`windowed` берётся из `config.info`), `F12` — скриншот PNG.
+4. Флаги: `--location LocationXX`, `--fps-cap N`, `--crisp`, `--integer-scale`, `--no-auto-pause`, `--no-disclaimer`, `--fullscreen`/`--windowed`. Повторный запуск мгновенный (кэш в `%LOCALAPPDATA%\Tanita Continued\runtime`); сохранения, `player.ini` и логи хранятся в `%APPDATA%\Tanita Continued`.
 
 ## Linux
 
-Для сборки из исходников нужны Rust, Python 3.12 с заголовками, FFmpeg, SDL2 и OpenGL.
+Для сборки из исходников нужны Rust, Python 3.12 с заголовками, FFmpeg, ALSA и OpenGL.
 
 ```sh
-sudo apt-get install build-essential pkg-config python3-dev ffmpeg libsdl2-dev libgl1 libx11-6 libxi6
+sudo apt-get install build-essential pkg-config python3-dev ffmpeg libasound2-dev libgl1 libx11-6 libxi6
 cargo run --locked --release -p player --features audio -- "/path/to/game"
 ```
 

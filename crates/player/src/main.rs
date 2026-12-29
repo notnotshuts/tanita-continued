@@ -6,8 +6,27 @@ use std::path::{Path, PathBuf};
 
 const GAME_W: f32 = 1024.0;
 const GAME_H: f32 = 768.0;
+const UI_FONT_BYTES: &[u8] = include_bytes!("../assets/NotoMono-Regular.ttf");
 
 const SPEED_STEPS: [f64; 4] = [0.5, 1.0, 2.0, 4.0];
+
+fn ui_measure(font: Option<&Font>, text: &str, size: u16) -> TextDimensions {
+    measure_text(text, font, size, 1.0)
+}
+
+fn ui_text(font: Option<&Font>, text: &str, x: f32, y: f32, size: u16, color: Color) {
+    draw_text_ex(
+        text,
+        x,
+        y,
+        TextParams {
+            font,
+            font_size: size,
+            color,
+            ..Default::default()
+        },
+    );
+}
 
 #[derive(Default)]
 struct Args {
@@ -20,6 +39,7 @@ struct Args {
     location: Option<String>,
     fps_cap: Option<u32>,
     crisp: Option<bool>,
+    integer_scale: Option<bool>,
     no_auto_pause: bool,
 }
 
@@ -29,8 +49,12 @@ struct PlayerSettings {
     volume: u8,
     muted: bool,
     crisp: bool,
+    integer_scale: bool,
     debug_hud: bool,
     auto_pause: bool,
+    window_w: Option<u32>,
+    window_h: Option<u32>,
+    active_slot: u8,
 }
 
 impl Default for PlayerSettings {
@@ -40,8 +64,12 @@ impl Default for PlayerSettings {
             volume: 100,
             muted: false,
             crisp: false,
+            integer_scale: false,
             debug_hud: false,
             auto_pause: true,
+            window_w: None,
+            window_h: None,
+            active_slot: 1,
         }
     }
 }
@@ -53,14 +81,20 @@ impl PlayerSettings {
             Some(false) => "false",
             None => "auto",
         };
-        format!(
-            "fullscreen={fs}\nvolume={}\nmuted={}\ncrisp={}\ndebug_hud={}\nauto_pause={}\n",
+        let mut s = format!(
+            "fullscreen={fs}\nvolume={}\nmuted={}\ncrisp={}\ninteger_scale={}\ndebug_hud={}\nauto_pause={}\nactive_slot={}\n",
             self.volume.min(100),
             self.muted,
             self.crisp,
+            self.integer_scale,
             self.debug_hud,
             self.auto_pause,
-        )
+            self.active_slot.clamp(1, 3),
+        );
+        if let (Some(w), Some(h)) = (self.window_w, self.window_h) {
+            s.push_str(&format!("window_w={w}\nwindow_h={h}\n"));
+        }
+        s
     }
 
     fn from_ini(text: &str) -> Self {
@@ -87,8 +121,24 @@ impl PlayerSettings {
                 }
                 "muted" => s.muted = matches!(val, "true" | "1"),
                 "crisp" => s.crisp = matches!(val, "true" | "1"),
+                "integer_scale" => s.integer_scale = matches!(val, "true" | "1"),
                 "debug_hud" => s.debug_hud = matches!(val, "true" | "1"),
                 "auto_pause" => s.auto_pause = !matches!(val, "false" | "0"),
+                "window_w" => {
+                    if let Ok(w) = val.parse::<u32>() {
+                        s.window_w = Some(w.clamp(640, 3840));
+                    }
+                }
+                "window_h" => {
+                    if let Ok(h) = val.parse::<u32>() {
+                        s.window_h = Some(h.clamp(480, 2160));
+                    }
+                }
+                "active_slot" => {
+                    if let Ok(slot) = val.parse::<u8>() {
+                        s.active_slot = slot.clamp(1, 3);
+                    }
+                }
                 _ => {}
             }
         }
@@ -275,6 +325,7 @@ fn parse_args_from(iter: impl IntoIterator<Item = String>) -> Result<Args, Strin
             "--fullscreen" => args.fullscreen = Some(true),
             "--windowed" => args.fullscreen = Some(false),
             "--crisp" => args.crisp = Some(true),
+            "--integer-scale" => args.integer_scale = Some(true),
             "--no-auto-pause" => args.no_auto_pause = true,
             "--no-disclaimer" => args.no_disclaimer = true,
             "--bench" => args.bench = true,
@@ -323,8 +374,13 @@ fn resolve_game_dir(arg: Option<PathBuf>) -> Result<PathBuf, String> {
     Err("game data not found: copy Data/, Music/, Video/, and config.info next to tanita-play (or pass the game folder / set TANITA_GAME)".into())
 }
 
-fn letterbox(sw: f32, sh: f32) -> Rect {
-    let scale = (sw / GAME_W).min(sh / GAME_H).max(0.001);
+fn letterbox(sw: f32, sh: f32, integer_scale: bool) -> Rect {
+    let raw = (sw / GAME_W).min(sh / GAME_H).max(0.001);
+    let scale = if integer_scale && sw >= GAME_W && sh >= GAME_H {
+        raw.floor().max(1.0)
+    } else {
+        raw
+    };
     let w = GAME_W * scale;
     let h = GAME_H * scale;
     Rect::new((sw - w) * 0.5, (sh - h) * 0.5, w, h)
@@ -398,27 +454,87 @@ fn vk_code(k: KeyCode) -> Option<i32> {
 }
 
 #[cfg(feature = "audio")]
-fn open_audio() -> Option<sdl2::audio::AudioQueue<f32>> {
-    let queue = sdl2::init().and_then(|s| s.audio()).and_then(|a| {
-        a.open_queue(
-            None,
-            &sdl2::audio::AudioSpecDesired {
-                freq: Some(48000),
-                channels: Some(2),
-                samples: Some(512),
-            },
-        )
-    });
-    match queue {
-        Ok(q) => {
-            q.resume();
-            Some(q)
+struct AudioOutput {
+    queue: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<f32>>>,
+    _device: Option<tinyaudio::OutputDevice>,
+    dummy: bool,
+}
+
+#[cfg(feature = "audio")]
+impl AudioOutput {
+    fn dummy() -> Self {
+        Self {
+            queue: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+            _device: None,
+            dummy: true,
         }
+    }
+
+    fn size(&self) -> usize {
+        if self.dummy {
+            return 0;
+        }
+        self.queue.lock().map(|q| q.len() * 4).unwrap_or(0)
+    }
+
+    fn queue_audio(&self, pcm: &[f32]) -> Result<(), String> {
+        if self.dummy {
+            return Ok(());
+        }
+        const MAX_SAMPLES: usize = 48_000 * 2;
+        if let Ok(mut q) = self.queue.lock() {
+            let room = MAX_SAMPLES.saturating_sub(q.len());
+            q.extend(pcm.iter().take(room).copied());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "audio")]
+fn open_audio() -> Option<AudioOutput> {
+    if std::env::var("SDL_AUDIODRIVER").as_deref() == Ok("dummy")
+        || std::env::var("TANITA_AUDIO").as_deref() == Ok("dummy")
+    {
+        return Some(AudioOutput::dummy());
+    }
+    let queue = std::sync::Arc::new(std::sync::Mutex::new(
+        std::collections::VecDeque::with_capacity(8192),
+    ));
+    let reader = std::sync::Arc::clone(&queue);
+    let params = tinyaudio::OutputDeviceParameters {
+        channels_count: 2,
+        sample_rate: 48_000,
+        channel_sample_count: 1024,
+    };
+    match tinyaudio::run_output_device(params, move |samples| {
+        if let Ok(mut q) = reader.lock() {
+            for s in samples.iter_mut() {
+                *s = q.pop_front().unwrap_or(0.0);
+            }
+        } else {
+            samples.fill(0.0);
+        }
+    }) {
+        Ok(dev) => Some(AudioOutput {
+            queue,
+            _device: Some(dev),
+            dummy: false,
+        }),
         Err(e) => {
             eprintln!("audio disabled: {e}");
             None
         }
     }
+}
+
+fn open_folder(path: &Path) {
+    let _ = std::fs::create_dir_all(path);
+    #[cfg(windows)]
+    let _ = std::process::Command::new("explorer").arg(path).spawn();
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(path).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let _ = std::process::Command::new("xdg-open").arg(path).spawn();
 }
 
 fn process_rss_mib() -> Option<f64> {
@@ -508,15 +624,15 @@ fn screenshot_dir() -> PathBuf {
     base.join("screenshots")
 }
 
-async fn show_disclaimer() {
+async fn show_disclaimer(font: Option<&Font>) {
     const DURATION: f32 = 2.2;
     const LINES: &[&str] = &[
-        "Unofficial open-source engine (vibe-coded). No game assets included.",
-        "\"Smeshariki: Parallel Worlds\" (c) Riki Group / Petersburg Animation Studio.",
-        "Original T2 Game Engine (c) Trickster Games (2007).",
+        "Неофициальный открытый движок (вайбкод). Игровые файлы не входят.",
+        "«Смешарики: Параллельные миры» © ГК «Рики» / СКА «Петербург».",
+        "Оригинальный T2 Game Engine © Trickster Games (2007).",
     ];
     let title = concat!("TANITA CONTINUED v", env!("CARGO_PKG_VERSION"));
-    let prompt = "Press any key or click to continue";
+    let prompt = "Нажмите любую клавишу или кликните для продолжения";
     let mut elapsed = 0.0f32;
     loop {
         let dt = get_frame_time().clamp(0.0, 0.1);
@@ -534,8 +650,8 @@ async fn show_disclaimer() {
         let alpha = (elapsed / 0.2).clamp(0.0, 1.0);
         let sw = screen_width();
         let sh = screen_height();
-        let dest = letterbox(sw, sh);
-        let card_w = (dest.w * 0.72).clamp(500.0, 740.0);
+        let dest = letterbox(sw, sh, false);
+        let card_w = (dest.w * 0.78).clamp(520.0, 780.0);
         let card_h = 200.0f32;
         let cx = dest.x + (dest.w - card_w) * 0.5;
         let cy = dest.y + (dest.h - card_h) * 0.5;
@@ -552,16 +668,10 @@ async fn show_disclaimer() {
         );
 
         let center_text = |text: &str, y: f32, size: u16, color: Color| {
-            let dims = measure_text(text, None, size, 1.0);
-            draw_text(
-                text,
-                cx + (card_w - dims.width) * 0.5,
-                y,
-                size as f32,
-                color,
-            );
+            let dims = ui_measure(font, text, size);
+            ui_text(font, text, cx + (card_w - dims.width) * 0.5, y, size, color);
         };
-        center_text(title, cy + 40.0, 28, Color::new(0.96, 0.97, 0.99, alpha));
+        center_text(title, cy + 40.0, 26, Color::new(0.96, 0.97, 0.99, alpha));
         draw_line(
             cx + 40.0,
             cy + 56.0,
@@ -574,14 +684,14 @@ async fn show_disclaimer() {
             center_text(
                 line,
                 cy + 86.0 + i as f32 * 24.0,
-                17,
+                16,
                 Color::new(0.84, 0.87, 0.91, alpha),
             );
         }
         center_text(
             prompt,
             cy + card_h - 22.0,
-            15,
+            14,
             Color::new(0.58, 0.64, 0.74, alpha),
         );
         let prog = (elapsed / DURATION).clamp(0.0, 1.0);
@@ -614,6 +724,7 @@ struct DebugHud {
     muted: bool,
     volume: u8,
     crisp: bool,
+    integer_scale: bool,
 }
 
 impl DebugHud {
@@ -637,6 +748,7 @@ impl DebugHud {
         muted: bool,
         volume: u8,
         crisp: bool,
+        integer_scale: bool,
         refresh: impl FnOnce() -> (usize, usize, String),
     ) {
         self.speed = speed;
@@ -644,6 +756,7 @@ impl DebugHud {
         self.muted = muted;
         self.volume = volume;
         self.crisp = crisp;
+        self.integer_scale = integer_scale;
         if !self.visible {
             return;
         }
@@ -694,6 +807,9 @@ impl DebugHud {
         if self.crisp {
             s.push_str(" | CRISP");
         }
+        if self.integer_scale {
+            s.push_str(" | INT");
+        }
         if self.paused {
             s.push_str(" | PAUSED");
         }
@@ -703,25 +819,33 @@ impl DebugHud {
         s
     }
 
-    fn draw(&self, dest: Rect) {
+    fn draw(&self, dest: Rect, font: Option<&Font>) {
         if !self.visible {
             return;
         }
         let line1 = self.format_line();
         let line2 = self.format_detail();
-        let font_size = 18.0;
+        let font_size = 15u16;
         let pad_x = 8.0;
         let pad_y = 6.0;
-        let d1 = measure_text(&line1, None, font_size as u16, 1.0);
-        let d2 = measure_text(&line2, None, font_size as u16, 1.0);
+        let d1 = ui_measure(font, &line1, font_size);
+        let d2 = ui_measure(font, &line2, font_size);
         let x = dest.x + 10.0;
         let y = dest.y + 10.0;
         let w = d1.width.max(d2.width) + pad_x * 2.0;
         let h = d1.height + d2.height + 6.0 + pad_y * 2.0;
         draw_rectangle(x, y, w, h, Color::new(0.0, 0.0, 0.0, 0.72));
         draw_rectangle_lines(x, y, w, h, 1.0, Color::new(1.0, 1.0, 1.0, 0.3));
-        draw_text(&line1, x + pad_x, y + pad_y + d1.offset_y, font_size, WHITE);
-        draw_text(
+        ui_text(
+            font,
+            &line1,
+            x + pad_x,
+            y + pad_y + d1.offset_y,
+            font_size,
+            WHITE,
+        );
+        ui_text(
+            font,
             &line2,
             x + pad_x,
             y + pad_y + d1.height + 6.0 + d2.offset_y,
@@ -731,48 +855,561 @@ impl DebugHud {
     }
 }
 
-fn draw_help_overlay(dest: Rect) {
-    const ROWS: &[(&str, &str)] = &[
-        ("F1", "Toggle this help overlay"),
-        ("F2", "Toggle debug HUD (FPS / ms / RAM / Loc)"),
-        ("F3 / F4", "Pause / step single frame"),
-        ("F5 / Shift+F5", "Quick-save / restore settings.sav.quick"),
-        ("F6 / F7", "Speed down / up (0.5x - 4.0x)"),
-        ("F8", "Mute / unmute audio"),
-        ("- / +", "Volume down / up (10% steps)"),
-        ("F9", "Toggle regions & pathfind overlay"),
-        ("F10", "Toggle Smooth / Crisp scaling filter"),
-        ("F11 / Alt+Enter", "Toggle fullscreen"),
-        ("F12", "Save PNG screenshot"),
-    ];
-    let card_w = (dest.w * 0.56).clamp(420.0, 560.0);
-    let row_h = 24.0;
-    let card_h = 68.0 + ROWS.len() as f32 * row_h;
-    let cx = dest.x + (dest.w - card_w) * 0.5;
-    let cy = dest.y + (dest.h - card_h) * 0.5;
-    draw_rectangle(cx, cy, card_w, card_h, Color::new(0.06, 0.08, 0.12, 0.88));
-    draw_rectangle_lines(
-        cx,
-        cy,
-        card_w,
-        card_h,
-        1.5,
-        Color::new(0.45, 0.62, 0.85, 0.7),
+fn ui_button(
+    rect: Rect,
+    label: &str,
+    active: bool,
+    font: Option<&Font>,
+    mouse: (f32, f32),
+    clicked: bool,
+) -> bool {
+    let hover = rect.contains(vec2(mouse.0, mouse.1));
+    let bg = if active {
+        if hover {
+            Color::new(0.24, 0.44, 0.68, 0.96)
+        } else {
+            Color::new(0.18, 0.35, 0.56, 0.94)
+        }
+    } else if hover {
+        Color::new(0.20, 0.25, 0.34, 0.96)
+    } else {
+        Color::new(0.13, 0.16, 0.22, 0.94)
+    };
+    let border = if active {
+        Color::new(0.45, 0.76, 1.0, 0.95)
+    } else if hover {
+        Color::new(0.58, 0.68, 0.82, 0.85)
+    } else {
+        Color::new(0.35, 0.42, 0.54, 0.70)
+    };
+    draw_rectangle(rect.x, rect.y, rect.w, rect.h, bg);
+    draw_rectangle_lines(rect.x, rect.y, rect.w, rect.h, 1.0, border);
+    let size = 14u16;
+    let d = ui_measure(font, label, size);
+    ui_text(
+        font,
+        label,
+        rect.x + (rect.w - d.width) * 0.5,
+        rect.y + (rect.h + d.offset_y) * 0.5 - 1.0,
+        size,
+        WHITE,
     );
-    draw_text("HOTKEYS (F1 to close)", cx + 20.0, cy + 32.0, 22.0, WHITE);
-    draw_line(
-        cx + 18.0,
-        cy + 44.0,
-        cx + card_w - 18.0,
-        cy + 44.0,
-        1.0,
-        Color::new(0.45, 0.62, 0.85, 0.4),
+    hover && clicked
+}
+
+enum MenuAction {
+    Close,
+    VolDelta(i16),
+    ToggleMute,
+    ToggleFullscreen,
+    ToggleCrisp,
+    ToggleIntegerScale,
+    TogglePause,
+    SetSpeed(usize),
+    SaveSlot(u8),
+    LoadSlot(u8),
+    JumpLocation(String),
+    ToggleHud,
+    ToggleGeom,
+    Screenshot,
+    OpenSaves,
+    OpenScreenshots,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_engine_menu(
+    dest: Rect,
+    font: Option<&Font>,
+    mouse: (f32, f32),
+    clicked: bool,
+    volume: u8,
+    muted: bool,
+    fullscreen: bool,
+    crisp: bool,
+    integer_scale: bool,
+    paused: bool,
+    speed_idx: usize,
+    hud_visible: bool,
+    geom_overlay: bool,
+    active_slot: u8,
+    slots: &[(u8, String, String)],
+    locations: &[String],
+    loc_idx: &mut usize,
+) -> Option<MenuAction> {
+    draw_rectangle(
+        dest.x,
+        dest.y,
+        dest.w,
+        dest.h,
+        Color::new(0.0, 0.0, 0.0, 0.42),
     );
-    for (i, (key, desc)) in ROWS.iter().enumerate() {
-        let y = cy + 68.0 + i as f32 * row_h;
-        draw_text(key, cx + 22.0, y, 17.0, Color::new(1.0, 0.88, 0.52, 1.0));
-        draw_text(desc, cx + 170.0, y, 17.0, Color::new(0.86, 0.90, 0.95, 1.0));
+    let w = (dest.w - 24.0).clamp(520.0, 700.0);
+    let h = (dest.h - 24.0).clamp(460.0, 520.0);
+    let x = dest.x + (dest.w - w) * 0.5;
+    let y = dest.y + (dest.h - h) * 0.5;
+    draw_rectangle(x, y, w, h, Color::new(0.07, 0.09, 0.13, 0.94));
+    draw_rectangle_lines(x, y, w, h, 1.5, Color::new(0.42, 0.62, 0.88, 0.78));
+
+    let mut action = None;
+    let px = x + 18.0;
+    let inner_w = w - 36.0;
+    ui_text(
+        font,
+        concat!(
+            "TANITA CONTINUED v",
+            env!("CARGO_PKG_VERSION"),
+            " — МЕНЮ ДВИЖКА"
+        ),
+        px,
+        y + 30.0,
+        18,
+        WHITE,
+    );
+    if ui_button(
+        Rect::new(x + w - 48.0, y + 10.0, 32.0, 26.0),
+        "X",
+        false,
+        font,
+        mouse,
+        clicked,
+    ) {
+        action = Some(MenuAction::Close);
     }
+    draw_line(
+        px,
+        y + 42.0,
+        x + w - 18.0,
+        y + 42.0,
+        1.0,
+        Color::new(0.4, 0.55, 0.78, 0.45),
+    );
+
+    let mut ry = y + 54.0;
+    // Audio row
+    ui_text(
+        font,
+        "Аудио",
+        px,
+        ry + 18.0,
+        14,
+        Color::new(0.74, 0.82, 0.94, 1.0),
+    );
+    if ui_button(
+        Rect::new(px + 90.0, ry, 34.0, 26.0),
+        "-",
+        false,
+        font,
+        mouse,
+        clicked,
+    ) {
+        action = Some(MenuAction::VolDelta(-10));
+    }
+    let bar = Rect::new(px + 130.0, ry + 3.0, 170.0, 20.0);
+    draw_rectangle(
+        bar.x,
+        bar.y,
+        bar.w,
+        bar.h,
+        Color::new(0.14, 0.17, 0.23, 1.0),
+    );
+    draw_rectangle(
+        bar.x,
+        bar.y,
+        bar.w * (f32::from(volume) / 100.0),
+        bar.h,
+        if muted {
+            Color::new(0.55, 0.35, 0.35, 0.9)
+        } else {
+            Color::new(0.32, 0.66, 0.96, 0.95)
+        },
+    );
+    let vl = format!("{volume}%");
+    let vd = ui_measure(font, &vl, 13);
+    ui_text(
+        font,
+        &vl,
+        bar.x + (bar.w - vd.width) * 0.5,
+        bar.y + 15.0,
+        13,
+        WHITE,
+    );
+    if ui_button(
+        Rect::new(px + 306.0, ry, 34.0, 26.0),
+        "+",
+        false,
+        font,
+        mouse,
+        clicked,
+    ) {
+        action = Some(MenuAction::VolDelta(10));
+    }
+    if ui_button(
+        Rect::new(px + 350.0, ry, inner_w - 350.0, 26.0),
+        if muted {
+            "Звук: Выкл (F8)"
+        } else {
+            "Звук: Вкл (F8)"
+        },
+        !muted,
+        font,
+        mouse,
+        clicked,
+    ) {
+        action = Some(MenuAction::ToggleMute);
+    }
+
+    ry += 38.0;
+    // Display row
+    ui_text(
+        font,
+        "Экран",
+        px,
+        ry + 18.0,
+        14,
+        Color::new(0.74, 0.82, 0.94, 1.0),
+    );
+    let bw = (inner_w - 90.0 - 16.0) / 3.0;
+    if ui_button(
+        Rect::new(px + 90.0, ry, bw, 28.0),
+        if fullscreen {
+            "Полн.экран: Вкл"
+        } else {
+            "Полн.экран: Выкл"
+        },
+        fullscreen,
+        font,
+        mouse,
+        clicked,
+    ) {
+        action = Some(MenuAction::ToggleFullscreen);
+    }
+    if ui_button(
+        Rect::new(px + 90.0 + bw + 8.0, ry, bw, 28.0),
+        if crisp {
+            "Фильтр: Crisp"
+        } else {
+            "Фильтр: Smooth"
+        },
+        crisp,
+        font,
+        mouse,
+        clicked,
+    ) {
+        action = Some(MenuAction::ToggleCrisp);
+    }
+    if ui_button(
+        Rect::new(px + 90.0 + (bw + 8.0) * 2.0, ry, bw, 28.0),
+        if integer_scale {
+            "Integer: Вкл"
+        } else {
+            "Integer: Выкл"
+        },
+        integer_scale,
+        font,
+        mouse,
+        clicked,
+    ) {
+        action = Some(MenuAction::ToggleIntegerScale);
+    }
+
+    ry += 40.0;
+    // Time row
+    ui_text(
+        font,
+        "Время",
+        px,
+        ry + 18.0,
+        14,
+        Color::new(0.74, 0.82, 0.94, 1.0),
+    );
+    if ui_button(
+        Rect::new(px + 90.0, ry, 140.0, 28.0),
+        if paused {
+            "Пауза: Вкл (F3)"
+        } else {
+            "Пауза: Выкл (F3)"
+        },
+        paused,
+        font,
+        mouse,
+        clicked,
+    ) {
+        action = Some(MenuAction::TogglePause);
+    }
+    let chip_w = (inner_w - 90.0 - 148.0 - 18.0) / 4.0;
+    for (i, sp) in SPEED_STEPS.iter().enumerate() {
+        if ui_button(
+            Rect::new(px + 238.0 + (chip_w + 6.0) * i as f32, ry, chip_w, 28.0),
+            &format!("{sp:.1}x"),
+            speed_idx == i,
+            font,
+            mouse,
+            clicked,
+        ) {
+            action = Some(MenuAction::SetSpeed(i));
+        }
+    }
+
+    ry += 46.0;
+    // Quick-save slots
+    ui_text(
+        font,
+        "Быстрые сохранения (F5 / Shift+F5)",
+        px,
+        ry + 14.0,
+        14,
+        Color::new(1.0, 0.88, 0.56, 1.0),
+    );
+    ry += 22.0;
+    for row in 0..3 {
+        let slot = (row + 1) as u8;
+        let (loc, ts) = slots
+            .iter()
+            .find(|(s, _, _)| *s == slot)
+            .map(|(_, l, t)| (l.as_str(), t.as_str()))
+            .unwrap_or(("", ""));
+        let label = if loc.is_empty() {
+            format!("Слот {slot}: пусто")
+        } else if ts.is_empty() {
+            format!("Слот {slot}: {loc}")
+        } else {
+            format!("Слот {slot}: {loc}  ({ts})")
+        };
+        let row_bg = if slot == active_slot {
+            Color::new(0.14, 0.21, 0.30, 0.92)
+        } else {
+            Color::new(0.10, 0.13, 0.18, 0.86)
+        };
+        let row_w = inner_w - 220.0;
+        draw_rectangle(px, ry, row_w, 28.0, row_bg);
+        draw_rectangle_lines(
+            px,
+            ry,
+            row_w,
+            28.0,
+            1.0,
+            if slot == active_slot {
+                Color::new(0.45, 0.72, 0.98, 0.7)
+            } else {
+                Color::new(0.28, 0.35, 0.45, 0.5)
+            },
+        );
+        ui_text(font, &label, px + 10.0, ry + 19.0, 14, WHITE);
+        if ui_button(
+            Rect::new(px + row_w + 8.0, ry, 102.0, 28.0),
+            "Сохранить",
+            slot == active_slot,
+            font,
+            mouse,
+            clicked,
+        ) {
+            action = Some(MenuAction::SaveSlot(slot));
+        }
+        if ui_button(
+            Rect::new(px + row_w + 116.0, ry, 104.0, 28.0),
+            "Загрузить",
+            false,
+            font,
+            mouse,
+            clicked,
+        ) {
+            action = Some(MenuAction::LoadSlot(slot));
+        }
+        ry += 34.0;
+    }
+
+    ry += 10.0;
+    // Location switcher
+    ui_text(
+        font,
+        "Локация",
+        px,
+        ry + 18.0,
+        14,
+        Color::new(0.74, 0.82, 0.94, 1.0),
+    );
+    if !locations.is_empty() {
+        *loc_idx = (*loc_idx).min(locations.len() - 1);
+        if ui_button(
+            Rect::new(px + 90.0, ry, 34.0, 28.0),
+            "<",
+            false,
+            font,
+            mouse,
+            clicked,
+        ) {
+            *loc_idx = (*loc_idx + locations.len() - 1) % locations.len();
+        }
+        let loc_box = Rect::new(px + 130.0, ry, inner_w - 266.0, 28.0);
+        draw_rectangle(
+            loc_box.x,
+            loc_box.y,
+            loc_box.w,
+            loc_box.h,
+            Color::new(0.11, 0.14, 0.20, 1.0),
+        );
+        draw_rectangle_lines(
+            loc_box.x,
+            loc_box.y,
+            loc_box.w,
+            loc_box.h,
+            1.0,
+            Color::new(0.35, 0.45, 0.58, 0.7),
+        );
+        let name = &locations[*loc_idx];
+        let nd = ui_measure(font, name, 14);
+        ui_text(
+            font,
+            name,
+            loc_box.x + (loc_box.w - nd.width) * 0.5,
+            loc_box.y + 19.0,
+            14,
+            WHITE,
+        );
+        if ui_button(
+            Rect::new(loc_box.x + loc_box.w + 6.0, ry, 34.0, 28.0),
+            ">",
+            false,
+            font,
+            mouse,
+            clicked,
+        ) {
+            *loc_idx = (*loc_idx + 1) % locations.len();
+        }
+        if ui_button(
+            Rect::new(px + inner_w - 90.0, ry, 90.0, 28.0),
+            "Перейти",
+            true,
+            font,
+            mouse,
+            clicked,
+        ) {
+            action = Some(MenuAction::JumpLocation(name.clone()));
+        }
+    }
+
+    ry += 44.0;
+    // Debug & folders
+    let dw = (inner_w - 16.0) / 3.0;
+    if ui_button(
+        Rect::new(px, ry, dw, 28.0),
+        "HUD (F2)",
+        hud_visible,
+        font,
+        mouse,
+        clicked,
+    ) {
+        action = Some(MenuAction::ToggleHud);
+    }
+    if ui_button(
+        Rect::new(px + dw + 8.0, ry, dw, 28.0),
+        "Регионы (F9)",
+        geom_overlay,
+        font,
+        mouse,
+        clicked,
+    ) {
+        action = Some(MenuAction::ToggleGeom);
+    }
+    if ui_button(
+        Rect::new(px + (dw + 8.0) * 2.0, ry, dw, 28.0),
+        "Скриншот (F12)",
+        false,
+        font,
+        mouse,
+        clicked,
+    ) {
+        action = Some(MenuAction::Screenshot);
+    }
+    ry += 36.0;
+    let fw = (inner_w - 8.0) / 2.0;
+    if ui_button(
+        Rect::new(px, ry, fw, 28.0),
+        "Открыть папку сейвов",
+        false,
+        font,
+        mouse,
+        clicked,
+    ) {
+        action = Some(MenuAction::OpenSaves);
+    }
+    if ui_button(
+        Rect::new(px + fw + 8.0, ry, fw, 28.0),
+        "Открыть скриншоты",
+        false,
+        font,
+        mouse,
+        clicked,
+    ) {
+        action = Some(MenuAction::OpenScreenshots);
+    }
+
+    let footer = "Tab (удерж.) — подсветка зон | F4 — шаг | Esc/F1 — закрыть";
+    let fd = ui_measure(font, footer, 13);
+    ui_text(
+        font,
+        footer,
+        x + (w - fd.width) * 0.5,
+        y + h - 14.0,
+        13,
+        Color::new(0.62, 0.70, 0.82, 0.95),
+    );
+    action
+}
+
+fn draw_hotspots_overlay(
+    dest: Rect,
+    hotspots: &[(f32, f32, String, bool)],
+    font: Option<&Font>,
+    mouse_game: (f32, f32),
+    time: f32,
+) {
+    let sx = dest.w / GAME_W;
+    let sy = dest.h / GAME_H;
+    let pulse = (time * 5.0).sin() * 0.5 + 0.5;
+    let show_all_labels = hotspots.len() <= 8;
+    for (gx, gy, label, is_exit) in hotspots {
+        let px = dest.x + gx * sx;
+        let py = dest.y + gy * sy;
+        let near = (*gx - mouse_game.0).hypot(*gy - mouse_game.1) <= 90.0;
+        let col = if *is_exit {
+            Color::new(0.28, 0.92, 1.0, 0.78 + 0.2 * pulse)
+        } else {
+            Color::new(1.0, 0.84, 0.26, 0.78 + 0.2 * pulse)
+        };
+        let r = 10.0 + pulse * 4.0;
+        draw_circle(px, py, r + 2.0, Color::new(0.0, 0.0, 0.0, 0.35));
+        if *is_exit {
+            draw_line(px, py - r, px + r, py, 2.0, col);
+            draw_line(px + r, py, px, py + r, 2.0, col);
+            draw_line(px, py + r, px - r, py, 2.0, col);
+            draw_line(px - r, py, px, py - r, 2.0, col);
+        } else {
+            draw_circle_lines(px, py, r, 2.0, col);
+        }
+        draw_circle(px, py, 3.0, WHITE);
+        if (*is_exit || show_all_labels || near) && !label.is_empty() {
+            let d = ui_measure(font, label, 13);
+            let pad = 4.0;
+            let lw = d.width + pad * 2.0;
+            let lh = d.height + pad * 2.0;
+            let lx = (px - lw * 0.5).clamp(dest.x + 4.0, dest.x + dest.w - lw - 4.0);
+            let ly = (py - r - lh - 6.0).max(dest.y + 4.0);
+            draw_rectangle(lx, ly, lw, lh, Color::new(0.05, 0.07, 0.11, 0.84));
+            draw_rectangle_lines(lx, ly, lw, lh, 1.0, col);
+            ui_text(font, label, lx + pad, ly + pad + d.offset_y, 13, WHITE);
+        }
+    }
+    let header = format!("Tab: активные зоны ({})", hotspots.len());
+    let d = ui_measure(font, &header, 14);
+    let pad = 6.0;
+    let w = d.width + pad * 2.0;
+    let h = d.height + pad * 2.0;
+    let x = dest.x + (dest.w - w) * 0.5;
+    let y = dest.y + 10.0;
+    draw_rectangle(x, y, w, h, Color::new(0.05, 0.07, 0.11, 0.82));
+    draw_rectangle_lines(x, y, w, h, 1.0, Color::new(0.95, 0.82, 0.35, 0.7));
+    ui_text(font, &header, x + pad, y + pad + d.offset_y, 14, WHITE);
 }
 
 type DebugGeom = (
@@ -782,7 +1419,7 @@ type DebugGeom = (
     Vec<(f32, f32)>,
 );
 
-fn draw_geom_overlay(dest: Rect, geom: &DebugGeom) {
+fn draw_geom_overlay(dest: Rect, geom: &DebugGeom, font: Option<&Font>) {
     let sx = dest.w / GAME_W;
     let sy = dest.h / GAME_H;
     let to_scr = |(x, y): (f32, f32)| (dest.x + x * sx, dest.y + y * sy);
@@ -817,15 +1454,15 @@ fn draw_geom_overlay(dest: Rect, geom: &DebugGeom) {
             draw_circle(x, y, 3.5, path_color);
         }
     }
-    let label = "F9: Walk (green) | Block (red) | Region (cyan) | Path (yellow)";
-    let d = measure_text(label, None, 15, 1.0);
+    let label = "F9: Ходьба (зел.) | Блок (красн.) | Регион (голуб.) | Путь (жёлт.)";
+    let d = ui_measure(font, label, 13);
     let pad = 6.0;
     let w = d.width + pad * 2.0;
     let h = d.height + pad * 2.0;
     let x = dest.x + dest.w - w - 10.0;
     let y = dest.y + dest.h - h - 10.0;
     draw_rectangle(x, y, w, h, Color::new(0.0, 0.0, 0.0, 0.72));
-    draw_text(label, x + pad, y + pad + d.offset_y, 15.0, WHITE);
+    ui_text(font, label, x + pad, y + pad + d.offset_y, 13, WHITE);
 }
 
 fn draw_badges(
@@ -835,23 +1472,24 @@ fn draw_badges(
     muted: bool,
     speed: f64,
     toast: Option<&str>,
+    font: Option<&Font>,
 ) {
     let mut tags = Vec::new();
     if unfocused {
-        tags.push("UNFOCUSED - PAUSED".to_string());
+        tags.push("НЕТ ФОКУСА — ПАУЗА".to_string());
     } else if paused {
-        tags.push("PAUSED (F3: resume, F4: step)".to_string());
+        tags.push("ПАУЗА (F3: продолжить, F4: шаг)".to_string());
     }
     if (speed - 1.0).abs() > 1e-3 {
         tags.push(format!("{speed:.1}x"));
     }
     if muted {
-        tags.push("MUTED".to_string());
+        tags.push("БЕЗ ЗВУКА".to_string());
     }
     if !tags.is_empty() {
         let label = tags.join(" | ");
-        let size = 18u16;
-        let d = measure_text(&label, None, size, 1.0);
+        let size = 14u16;
+        let d = ui_measure(font, &label, size);
         let pad_x = 8.0;
         let pad_y = 5.0;
         let w = d.width + pad_x * 2.0;
@@ -860,17 +1498,18 @@ fn draw_badges(
         let y = dest.y + 10.0;
         draw_rectangle(x, y, w, h, Color::new(0.0, 0.0, 0.0, 0.72));
         draw_rectangle_lines(x, y, w, h, 1.0, Color::new(1.0, 0.85, 0.45, 0.55));
-        draw_text(
+        ui_text(
+            font,
             &label,
             x + pad_x,
             y + pad_y + d.offset_y,
-            size as f32,
+            size,
             Color::new(1.0, 0.92, 0.65, 1.0),
         );
     }
     if let Some(msg) = toast {
-        let size = 18u16;
-        let d = measure_text(msg, None, size, 1.0);
+        let size = 15u16;
+        let d = ui_measure(font, msg, size);
         let pad_x = 8.0;
         let pad_y = 5.0;
         let w = d.width + pad_x * 2.0;
@@ -879,11 +1518,12 @@ fn draw_badges(
         let y = dest.y + dest.h - h - 10.0;
         draw_rectangle(x, y, w, h, Color::new(0.0, 0.0, 0.0, 0.78));
         draw_rectangle_lines(x, y, w, h, 1.0, Color::new(0.45, 0.85, 0.55, 0.55));
-        draw_text(
+        ui_text(
+            font,
             msg,
             x + pad_x,
             y + pad_y + d.offset_y,
-            size as f32,
+            size,
             Color::new(0.85, 1.0, 0.88, 1.0),
         );
     }
@@ -920,19 +1560,46 @@ impl Runtime {
         })
     }
 
-    fn quick_save(&self) -> PyResult<String> {
+    fn quick_save_slot(&self, slot: u8) -> PyResult<String> {
         Python::attach(|py| {
             self.py24
-                .call_method0(py, "quick_save_snapshot")?
+                .call_method1(py, "quick_save_slot", (slot,))?
                 .extract(py)
         })
     }
 
-    fn quick_load(&self) -> PyResult<String> {
+    fn quick_load_slot(&self, slot: u8) -> PyResult<String> {
         Python::attach(|py| {
             self.py24
-                .call_method0(py, "quick_load_snapshot")?
+                .call_method1(py, "quick_load_slot", (slot,))?
                 .extract(py)
+        })
+    }
+
+    fn quick_slots(&self) -> Vec<(u8, String, String)> {
+        Python::attach(|py| {
+            self.py24
+                .call_method0(py, "list_quick_slots")
+                .and_then(|r| r.extract::<Vec<(u8, String, String)>>(py))
+                .unwrap_or_default()
+        })
+    }
+
+    fn locations(&self) -> Vec<String> {
+        Python::attach(|py| {
+            self.py24
+                .call_method0(py, "list_locations")
+                .and_then(|r| r.extract::<Vec<String>>(py))
+                .unwrap_or_default()
+        })
+    }
+
+    fn hotspots(&self) -> Vec<(f32, f32, String, bool)> {
+        Python::attach(|py| {
+            self.py24
+                .call_method0(py, "collect_hotspots")
+                .and_then(|r| r.extract::<Vec<(f32, f32, String, bool)>>(py))
+                .unwrap_or_default()
         })
     }
 
@@ -1160,14 +1827,20 @@ async fn run_player() -> Result<(), Box<dyn std::error::Error>> {
     };
     let mut fullscreen = args.fullscreen.or(settings.fullscreen).unwrap_or(false);
     let mut crisp = args.crisp.unwrap_or(settings.crisp);
+    let mut integer_scale = args.integer_scale.unwrap_or(settings.integer_scale);
     let mut muted = settings.muted;
     let mut volume = settings.volume.min(100);
+    let mut active_slot = settings.active_slot.clamp(1, 3);
     let auto_pause = !args.no_auto_pause && settings.auto_pause;
+    let ui_font = load_ttf_font_from_bytes(UI_FONT_BYTES).ok();
+    let font_ref = ui_font.as_ref();
     if fullscreen {
         set_fullscreen(true);
+    } else if !headless && let (Some(w), Some(h)) = (settings.window_w, settings.window_h) {
+        request_new_screen_size(w as f32, h as f32);
     }
     if !args.no_disclaimer && !headless {
-        show_disclaimer().await;
+        show_disclaimer(font_ref).await;
     }
     let rt = Runtime::boot(&game_dir)?;
     if let Some(loc) = &args.location {
@@ -1186,11 +1859,22 @@ async fn run_player() -> Result<(), Box<dyn std::error::Error>> {
         visible: !headless && settings.debug_hud,
         ..Default::default()
     };
-    let mut help_visible = false;
+    let mut menu_open = false;
+    let mut menu_slots: Vec<(u8, String, String)> = Vec::new();
+    let menu_locations = rt.locations();
+    let mut menu_loc_idx: usize = 0;
     let mut geom_overlay = false;
     let mut paused = false;
     let mut speed_idx: usize = 1;
     let mut toast: Option<(String, f32)> = None;
+    let mut hotspots_cache: Vec<(f32, f32, String, bool)> = Vec::new();
+    let mut hotspots_timer = 0.0f64;
+    let mut was_tab = false;
+    let mut last_win = (
+        screen_width().round() as u32,
+        screen_height().round() as u32,
+    );
+    let mut resize_timer = 0.0f64;
     let mut frame: u64 = 0;
     let mut elapsed_time: f32 = 0.0;
     let mut step_ms = Vec::new();
@@ -1203,8 +1887,11 @@ async fn run_player() -> Result<(), Box<dyn std::error::Error>> {
 
     loop {
         let frame_start = std::time::Instant::now();
-        let dest = letterbox(screen_width(), screen_height());
-        let (mx, my) = map_mouse(dest, mouse_position());
+        let sw = screen_width();
+        let sh = screen_height();
+        let dest = letterbox(sw, sh, integer_scale);
+        let raw_mouse = mouse_position();
+        let (mx, my) = map_mouse(dest, raw_mouse);
         let wheel = mouse_wheel().1;
         let mut buttons = if wheel > 0. {
             8
@@ -1213,21 +1900,32 @@ async fn run_player() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             0
         };
+        let left_clicked = is_mouse_button_pressed(MouseButton::Left);
         let pressed = |button| is_mouse_button_down(button) || is_mouse_button_pressed(button);
-        if pressed(MouseButton::Left) {
-            buttons |= 1;
-        }
-        if pressed(MouseButton::Right) {
-            buttons |= 2;
-        }
-        if pressed(MouseButton::Middle) {
-            buttons |= 4;
+        if !menu_open {
+            if pressed(MouseButton::Left) {
+                buttons |= 1;
+            }
+            if pressed(MouseButton::Right) {
+                buttons |= 2;
+            }
+            if pressed(MouseButton::Middle) {
+                buttons |= 4;
+            }
         }
         let mut step_once = false;
         let mut take_shot = false;
         for k in get_keys_pressed() {
             if k == KeyCode::F1 {
-                help_visible = !help_visible;
+                menu_open = !menu_open;
+                if menu_open {
+                    menu_slots = rt.quick_slots();
+                    show_mouse(true);
+                }
+                continue;
+            }
+            if k == KeyCode::Escape && menu_open {
+                menu_open = false;
                 continue;
             }
             if k == KeyCode::F2 {
@@ -1241,7 +1939,7 @@ async fn run_player() -> Result<(), Box<dyn std::error::Error>> {
                 continue;
             }
             if k == KeyCode::F4 {
-                if paused {
+                if paused && !menu_open {
                     step_once = true;
                 }
                 continue;
@@ -1249,13 +1947,18 @@ async fn run_player() -> Result<(), Box<dyn std::error::Error>> {
             if k == KeyCode::F5 {
                 let shift = is_key_down(KeyCode::LeftShift) || is_key_down(KeyCode::RightShift);
                 let res = if shift {
-                    rt.quick_load()
+                    rt.quick_load_slot(active_slot)
                 } else {
-                    rt.quick_save()
+                    rt.quick_save_slot(active_slot)
                 };
                 match res {
-                    Ok(msg) => toast = Some((msg, 2.5)),
-                    Err(e) => toast = Some((format!("Save error: {e}"), 2.5)),
+                    Ok(msg) => {
+                        if menu_open {
+                            menu_slots = rt.quick_slots();
+                        }
+                        toast = Some((msg, 2.5));
+                    }
+                    Err(e) => toast = Some((format!("Ошибка сохранения: {e}"), 2.5)),
                 }
                 continue;
             }
@@ -1271,14 +1974,22 @@ async fn run_player() -> Result<(), Box<dyn std::error::Error>> {
                 muted = !muted;
                 settings.muted = muted;
                 save_prefs(&settings);
-                toast = Some((if muted { "Audio: Muted" } else { "Audio: On" }.into(), 1.8));
+                toast = Some((
+                    if muted {
+                        "Звук: Выкл"
+                    } else {
+                        "Звук: Вкл"
+                    }
+                    .into(),
+                    1.8,
+                ));
                 continue;
             }
             if k == KeyCode::Minus || k == KeyCode::KpSubtract {
                 volume = volume.saturating_sub(10);
                 settings.volume = volume;
                 save_prefs(&settings);
-                toast = Some((format!("Volume: {volume}%"), 1.8));
+                toast = Some((format!("Громкость: {volume}%"), 1.8));
                 continue;
             }
             if k == KeyCode::Equal || k == KeyCode::KpAdd {
@@ -1289,7 +2000,7 @@ async fn run_player() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 settings.volume = volume;
                 save_prefs(&settings);
-                toast = Some((format!("Volume: {volume}%"), 1.8));
+                toast = Some((format!("Громкость: {volume}%"), 1.8));
                 continue;
             }
             if k == KeyCode::F9 {
@@ -1307,9 +2018,9 @@ async fn run_player() -> Result<(), Box<dyn std::error::Error>> {
                 save_prefs(&settings);
                 toast = Some((
                     if crisp {
-                        "Filter: Crisp"
+                        "Фильтр: Crisp"
                     } else {
-                        "Filter: Smooth"
+                        "Фильтр: Smooth"
                     }
                     .into(),
                     1.8,
@@ -1330,13 +2041,30 @@ async fn run_player() -> Result<(), Box<dyn std::error::Error>> {
                 set_fullscreen(fullscreen);
                 continue;
             }
-            if let Some(vk) = vk_code(k) {
+            if !menu_open
+                && k != KeyCode::Tab
+                && let Some(vk) = vk_code(k)
+            {
                 rt.key(vk)?;
             }
         }
         let unfocused = auto_pause && !headless && !is_app_focused();
-        let sim_paused = paused || unfocused;
+        let sim_paused = paused || unfocused || menu_open;
         let raw_dt = (get_frame_time() as f64).clamp(1e-4, 0.1);
+        if !headless && !fullscreen {
+            let cur = (sw.round() as u32, sh.round() as u32);
+            if cur != last_win && cur.0 >= 640 && cur.1 >= 480 {
+                last_win = cur;
+                resize_timer = 0.5;
+            } else if resize_timer > 0.0 {
+                resize_timer -= raw_dt;
+                if resize_timer <= 0.0 {
+                    settings.window_w = Some(last_win.0.clamp(640, 3840));
+                    settings.window_h = Some(last_win.1.clamp(480, 2160));
+                    save_prefs(&settings);
+                }
+            }
+        }
         let speed = SPEED_STEPS[speed_idx];
         let mut quit = false;
         let mut step_elapsed_ms = 0.0;
@@ -1388,6 +2116,15 @@ async fn run_player() -> Result<(), Box<dyn std::error::Error>> {
             let _ = rt.mix_audio(audio_frames)?;
             elapsed_time += sim_dt as f32;
         }
+        let tab_held = !menu_open && !headless && is_key_down(KeyCode::Tab);
+        if tab_held {
+            hotspots_timer -= raw_dt;
+            if !was_tab || hotspots_timer <= 0.0 {
+                hotspots_cache = rt.hotspots();
+                hotspots_timer = 0.25;
+            }
+        }
+        was_tab = tab_held;
         let sprite_count = batch.sprite_count();
         debug_hud.record(
             raw_dt,
@@ -1397,6 +2134,7 @@ async fn run_player() -> Result<(), Box<dyn std::error::Error>> {
             muted,
             volume,
             crisp,
+            integer_scale,
             || {
                 let (voices, loc) = rt.debug_stats();
                 (sprite_count, voices, loc)
@@ -1428,10 +2166,10 @@ async fn run_player() -> Result<(), Box<dyn std::error::Error>> {
                     save_capture(target.texture.get_texture_data(), &dir.join(&fname), 0, 0)
                         .map_err(|e| e.to_string())
                 }) {
-                Ok(()) => toast = Some((format!("Screenshot saved: {fname}"), 2.5)),
+                Ok(()) => toast = Some((format!("Скриншот: {fname}"), 2.5)),
                 Err(err) => {
                     eprintln!("failed to save screenshot {fname}: {err}");
-                    toast = Some((format!("Screenshot error: {err}"), 2.5));
+                    toast = Some((format!("Ошибка скриншота: {err}"), 2.5));
                 }
             }
         }
@@ -1466,11 +2204,139 @@ async fn run_player() -> Result<(), Box<dyn std::error::Error>> {
         );
         if geom_overlay {
             let geom = rt.debug_geometry();
-            draw_geom_overlay(dest, &geom);
+            draw_geom_overlay(dest, &geom, font_ref);
         }
-        debug_hud.draw(dest);
-        if help_visible {
-            draw_help_overlay(dest);
+        if tab_held {
+            draw_hotspots_overlay(dest, &hotspots_cache, font_ref, (mx, my), elapsed_time);
+        }
+        debug_hud.draw(dest, font_ref);
+        if menu_open {
+            show_mouse(true);
+            if let Some(act) = draw_engine_menu(
+                dest,
+                font_ref,
+                raw_mouse,
+                left_clicked,
+                volume,
+                muted,
+                fullscreen,
+                crisp,
+                integer_scale,
+                paused,
+                speed_idx,
+                debug_hud.visible,
+                geom_overlay,
+                active_slot,
+                &menu_slots,
+                &menu_locations,
+                &mut menu_loc_idx,
+            ) {
+                match act {
+                    MenuAction::Close => menu_open = false,
+                    MenuAction::VolDelta(d) => {
+                        volume = (i16::from(volume) + d).clamp(0, 100) as u8;
+                        if d > 0 && muted && volume > 0 {
+                            muted = false;
+                            settings.muted = false;
+                        }
+                        settings.volume = volume;
+                        save_prefs(&settings);
+                    }
+                    MenuAction::ToggleMute => {
+                        muted = !muted;
+                        settings.muted = muted;
+                        save_prefs(&settings);
+                    }
+                    MenuAction::ToggleFullscreen => {
+                        fullscreen = !fullscreen;
+                        settings.fullscreen = Some(fullscreen);
+                        save_prefs(&settings);
+                        set_fullscreen(fullscreen);
+                    }
+                    MenuAction::ToggleCrisp => {
+                        crisp = !crisp;
+                        target.texture.set_filter(if crisp {
+                            FilterMode::Nearest
+                        } else {
+                            FilterMode::Linear
+                        });
+                        settings.crisp = crisp;
+                        save_prefs(&settings);
+                    }
+                    MenuAction::ToggleIntegerScale => {
+                        integer_scale = !integer_scale;
+                        settings.integer_scale = integer_scale;
+                        save_prefs(&settings);
+                    }
+                    MenuAction::TogglePause => paused = !paused,
+                    MenuAction::SetSpeed(i) => speed_idx = i.min(SPEED_STEPS.len() - 1),
+                    MenuAction::SaveSlot(slot) => {
+                        active_slot = slot;
+                        settings.active_slot = slot;
+                        save_prefs(&settings);
+                        match rt.quick_save_slot(slot) {
+                            Ok(msg) => {
+                                menu_slots = rt.quick_slots();
+                                toast = Some((msg, 2.5));
+                            }
+                            Err(e) => toast = Some((format!("Ошибка сохранения: {e}"), 2.5)),
+                        }
+                    }
+                    MenuAction::LoadSlot(slot) => {
+                        active_slot = slot;
+                        settings.active_slot = slot;
+                        save_prefs(&settings);
+                        match rt.quick_load_slot(slot) {
+                            Ok(msg) => {
+                                menu_slots = rt.quick_slots();
+                                toast = Some((msg, 2.5));
+                            }
+                            Err(e) => toast = Some((format!("Ошибка загрузки: {e}"), 2.5)),
+                        }
+                    }
+                    MenuAction::JumpLocation(loc) => match rt.jump_to_location(&loc) {
+                        Ok(()) => {
+                            menu_open = false;
+                            toast = Some((format!("Локация: {loc}"), 2.2));
+                        }
+                        Err(e) => toast = Some((format!("Ошибка перехода: {e}"), 2.5)),
+                    },
+                    MenuAction::ToggleHud => {
+                        debug_hud.toggle();
+                        settings.debug_hud = debug_hud.visible;
+                        save_prefs(&settings);
+                    }
+                    MenuAction::ToggleGeom => geom_overlay = !geom_overlay,
+                    MenuAction::Screenshot => {
+                        let dir = screenshot_dir();
+                        let ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis();
+                        let fname = format!("shot_{ms}.png");
+                        match std::fs::create_dir_all(&dir)
+                            .map_err(|e| e.to_string())
+                            .and_then(|()| {
+                                save_capture(
+                                    target.texture.get_texture_data(),
+                                    &dir.join(&fname),
+                                    0,
+                                    0,
+                                )
+                                .map_err(|e| e.to_string())
+                            }) {
+                            Ok(()) => toast = Some((format!("Скриншот: {fname}"), 2.5)),
+                            Err(err) => toast = Some((format!("Ошибка скриншота: {err}"), 2.5)),
+                        }
+                    }
+                    MenuAction::OpenSaves => {
+                        if let Some(p) = profile_dir() {
+                            open_folder(&p);
+                        }
+                    }
+                    MenuAction::OpenScreenshots => open_folder(&screenshot_dir()),
+                }
+            }
         }
         draw_badges(
             dest,
@@ -1479,6 +2345,7 @@ async fn run_player() -> Result<(), Box<dyn std::error::Error>> {
             muted,
             speed,
             toast.as_ref().map(|(s, _)| s.as_str()),
+            font_ref,
         );
         frame += 1;
         if args.bench {
@@ -1507,8 +2374,8 @@ async fn run_player() -> Result<(), Box<dyn std::error::Error>> {
         }
         if unfocused {
             std::thread::sleep(std::time::Duration::from_millis(30));
-        } else if paused && !step_once && !headless {
-            std::thread::sleep(std::time::Duration::from_millis(25));
+        } else if (paused || menu_open) && !step_once && !headless {
+            std::thread::sleep(std::time::Duration::from_millis(20));
         } else if let Some(cap) = args.fps_cap {
             let target_dur = std::time::Duration::from_secs_f64(1.0 / f64::from(cap));
             let spent = frame_start.elapsed();
@@ -1524,10 +2391,14 @@ async fn run_player() -> Result<(), Box<dyn std::error::Error>> {
 
 #[test]
 fn menu_pointer_tracks_letterbox() {
-    let dest = letterbox(1600., 900.);
+    let dest = letterbox(1600., 900., false);
     let pos = map_mouse(dest, (200. + 200. * 900. / GAME_H, 725. * 900. / GAME_H));
     assert_eq!(pos, (200., 725.));
     assert_eq!(map_mouse(dest, (0., 0.)), (0., 0.));
+    let int_dest = letterbox(2560., 1600., true);
+    assert_eq!((int_dest.w, int_dest.h), (2048., 1536.));
+    let int_small = letterbox(1600., 900., true);
+    assert_eq!((int_small.w, int_small.h), (1024., 768.));
 }
 
 #[test]
@@ -1549,7 +2420,7 @@ fn debug_hud_formats_and_reads_rss() {
     assert!(!hud.visible);
     hud.toggle();
     assert!(hud.visible);
-    hud.record(1.0 / 60.0, 2.5, 2.0, false, true, 70, true, || {
+    hud.record(1.0 / 60.0, 2.5, 2.0, false, true, 70, true, true, || {
         (48, 12, "Location00".into())
     });
     let line = hud.format_line();
@@ -1562,6 +2433,7 @@ fn debug_hud_formats_and_reads_rss() {
             && detail.contains("2.0x")
             && detail.contains("Vol: 70%")
             && detail.contains("CRISP")
+            && detail.contains("INT")
             && detail.contains("MUTED")
     );
     assert_eq!(SPEED_STEPS[step_speed(1, 1)], 2.0);
@@ -1583,14 +2455,19 @@ fn settings_args_and_icon() {
         volume: 60,
         muted: true,
         crisp: true,
+        integer_scale: true,
         debug_hud: true,
         auto_pause: false,
+        window_w: Some(1280),
+        window_h: Some(960),
+        active_slot: 2,
     };
     assert_eq!(PlayerSettings::from_ini(&orig.to_ini()), orig);
     assert_eq!(
-        PlayerSettings::from_ini("volume=200\nfullscreen=wat\n").volume,
+        PlayerSettings::from_ini("volume=200\nfullscreen=wat\nactive_slot=9\n").volume,
         100
     );
+    assert_eq!(PlayerSettings::from_ini("active_slot=9\n").active_slot, 3);
     let args = parse_args_from(
         [
             "--location",
@@ -1598,6 +2475,7 @@ fn settings_args_and_icon() {
             "--fps-cap",
             "60",
             "--crisp",
+            "--integer-scale",
             "--no-auto-pause",
             "C:/game",
         ]
@@ -1608,6 +2486,7 @@ fn settings_args_and_icon() {
     assert_eq!(args.location.as_deref(), Some("Location04"));
     assert_eq!(args.fps_cap, Some(60));
     assert_eq!(args.crisp, Some(true));
+    assert_eq!(args.integer_scale, Some(true));
     assert!(args.no_auto_pause);
     assert_eq!(args.game_dir.as_deref(), Some(Path::new("C:/game")));
     assert!(parse_args_from(["--fps-cap".into(), "0".into()]).is_err());

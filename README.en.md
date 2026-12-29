@@ -18,15 +18,15 @@
 
 1. Download `TanitaContinued.exe` from the [latest release](https://github.com/notnotshuts/tanita-continued/releases/latest).
 2. Place it in your installed game folder next to `anotherworld.exe` and launch it (or pick the game folder on first launch; the path is remembered).
-3. Hotkeys: `F1` help overlay, `F2` debug HUD (FPS/ms/RAM/location), `F3`/`F4` pause & step, `F5`/`Shift+F5` quick-save/restore (`settings.sav.quick`, auto `.bak` backup), `F6`/`F7` speed (`0.5x–4x`), `F8` mute, `-`/`+` volume, `F9` regions/path overlay, `F10` filter (Smooth/Crisp), `F11`/`Alt+Enter` fullscreen (`windowed` from `config.info`), `F12` PNG screenshot.
-4. Flags: `--location LocationXX`, `--fps-cap N`, `--crisp`, `--no-auto-pause`, `--no-disclaimer`, `--fullscreen`/`--windowed`. Saves, settings (`player.ini`), and logs (`player.log`, `crash.log`) live in `%APPDATA%\Tanita Continued` (any existing `settings.sav` is copied automatically on first launch).
+3. Hotkeys: `F1` engine menu, `Tab` (hold) hotspot highlight, `F2` debug HUD (FPS/ms/RAM/location), `F3`/`F4` pause & step, `F5`/`Shift+F5` quick-save/restore (3 slots + auto `.bak`), `F6`/`F7` speed (`0.5x–4x`), `F8` mute, `-`/`+` volume, `F9` regions/path overlay, `F10` filter (Smooth/Crisp), `F11`/`Alt+Enter` fullscreen (`windowed` from `config.info`), `F12` PNG screenshot.
+4. Flags: `--location LocationXX`, `--fps-cap N`, `--crisp`, `--integer-scale`, `--no-auto-pause`, `--no-disclaimer`, `--fullscreen`/`--windowed`. Warm launches reuse `%LOCALAPPDATA%\Tanita Continued\runtime`; saves, `player.ini`, and logs live in `%APPDATA%\Tanita Continued`.
 
 ## Linux
 
-Building from source requires Rust, Python 3.12 dev headers, FFmpeg, SDL2, and OpenGL.
+Building from source requires Rust, Python 3.12 dev headers, FFmpeg, ALSA, and OpenGL.
 
 ```sh
-sudo apt-get install build-essential pkg-config python3-dev ffmpeg libsdl2-dev libgl1 libx11-6 libxi6
+sudo apt-get install build-essential pkg-config python3-dev ffmpeg libasound2-dev libgl1 libx11-6 libxi6
 cargo run --locked --release -p player --features audio -- "/path/to/game"
 ```
 

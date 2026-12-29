@@ -27,7 +27,7 @@ jobs:
         name: Install audio and display dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg libsdl2-dev xvfb xauth
+          sudo apt-get install -y ffmpeg libasound2-dev xvfb xauth
       - run: rustup component add clippy rustfmt
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
@@ -45,19 +45,13 @@ jobs:
           python3 python/test_scenario.py
           python3 python/test_sound.py
       - if: runner.os == 'Windows'
-        name: Check Windows player with SDL2 and Mesa softpipe
+        name: Check Windows player with Mesa softpipe
         env:
           GALLIUM_DRIVER: softpipe
           SDL_AUDIODRIVER: dummy
         run: |
-          Invoke-WebRequest https://github.com/libsdl-org/SDL/releases/download/release-2.32.10/SDL2-devel-2.32.10-VC.zip -OutFile sdl.zip
-          if ((Get-FileHash sdl.zip).Hash -ne 'af347939395a58b365846aaea27391e69f9ec9d4dd650d6ac40802159b418a6e') { throw 'SDL checksum' }
-          Expand-Archive sdl.zip -DestinationPath sdl
-          $lib = (Resolve-Path sdl/SDL2-2.32.10/lib/x64).Path
-          $env:LIB = "$lib;$env:LIB"
           cargo build --locked -p player --features audio
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          Copy-Item sdl/SDL2-2.32.10/lib/x64/SDL2.dll target/debug/
           Invoke-WebRequest https://github.com/pal1000/mesa-dist-win/releases/download/26.3.3/mesa3d-26.3.3-release-msvc.7z -OutFile mesa.7z
           if ((Get-FileHash mesa.7z).Hash -ne '13e1eac06eae95235d9fc539479e76249aae620073db2a9f3724c25a4d92f48c') { throw 'Mesa checksum' }
           7z x mesa.7z -omesa -y

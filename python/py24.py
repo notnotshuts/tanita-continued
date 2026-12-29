@@ -2180,32 +2180,192 @@ def _get_settings():
     return settings, str(save_file)
 
 
-def quick_save_snapshot():
+def _slot_paths(save_file, slot):
+    if not (1 <= int(slot) <= 3):
+        raise ValueError(f"invalid save slot: {slot}")
+    base = f"{save_file}.quick{int(slot)}"
+    return base, base + ".meta"
+
+
+def _current_location_name():
+    core = _sys.modules.get("Lib.World.Core")
+    eng = getattr(core, "engine", None)
+    loc = getattr(eng, "current_location", None)
+    return str(getattr(loc, "name", "") or "")
+
+
+def quick_save_slot(slot=1):
+    import time as _time
     settings, save_file = _get_settings()
+    slot_path, meta_path = _slot_paths(save_file, slot)
     save_fn = getattr(settings, "save", None)
     if callable(save_fn):
         save_fn()
     if not _Path(save_file).is_file():
         raise RuntimeError("save file missing")
-    _atomic_copy(save_file, save_file + ".quick")
-    return "Quick-saved"
+    _atomic_copy(save_file, slot_path)
+    loc = _current_location_name() or "-"
+    ts = _time.strftime("%Y-%m-%d %H:%M")
+    _Path(meta_path).write_text(f"{loc}|{ts}", encoding="utf-8")
+    return f"Слот {int(slot)} сохранён ({loc})"
 
 
-def quick_load_snapshot():
+def quick_load_slot(slot=1):
     settings, save_file = _get_settings()
-    quick = save_file + ".quick"
-    if not _Path(quick).is_file():
-        raise RuntimeError("no quick-save yet")
+    slot_path, _ = _slot_paths(save_file, slot)
+    src = _Path(slot_path)
+    if not src.is_file() and int(slot) == 1:
+        legacy = _Path(save_file + ".quick")
+        if legacy.is_file():
+            src = legacy
+    if not src.is_file():
+        raise RuntimeError(f"слот {int(slot)} пуст")
     if _Path(save_file).is_file() and _Path(save_file).stat().st_size > 0:
         try:
             _atomic_copy(save_file, save_file + ".bak")
         except OSError:
             pass
-    _atomic_copy(quick, save_file)
+    _atomic_copy(str(src), save_file)
     load_fn = getattr(settings, "load", None)
     if callable(load_fn):
         load_fn()
-    return "Quick-save restored (load slot in menu)"
+    return f"Слот {int(slot)} восстановлен (загрузите в меню)"
+
+
+def list_quick_slots():
+    try:
+        _, save_file = _get_settings()
+    except RuntimeError:
+        return [(1, "", ""), (2, "", ""), (3, "", "")]
+    out = []
+    for slot in (1, 2, 3):
+        slot_path, meta_path = _slot_paths(save_file, slot)
+        p = _Path(slot_path)
+        if not p.is_file() and slot == 1:
+            legacy = _Path(save_file + ".quick")
+            if legacy.is_file():
+                p = legacy
+        if not p.is_file():
+            out.append((slot, "", ""))
+            continue
+        mp = _Path(meta_path)
+        if mp.is_file():
+            raw = mp.read_text(encoding="utf-8", errors="replace").strip()
+            loc, _, ts = raw.partition("|")
+            out.append((slot, loc or "save", ts))
+        else:
+            out.append((slot, "save", ""))
+    return out
+
+
+def quick_save_snapshot():
+    return quick_save_slot(1)
+
+
+def quick_load_snapshot():
+    return quick_load_slot(1)
+
+
+_LOCATIONS_CACHE = None
+
+
+def list_locations():
+    global _LOCATIONS_CACHE
+    if _LOCATIONS_CACHE is not None:
+        return list(_LOCATIONS_CACHE)
+    import re as _re
+    found = set()
+    for finder in _sys.meta_path:
+        if isinstance(finder, _ScriptsPakFinder):
+            for zf in finder._zips:
+                for name in zf.namelist():
+                    norm = name.replace("\\", "/")
+                    m = _re.match(r"^World/(Location[0-9A-Za-z_]+)/__init__\.pyc$", norm)
+                    if m:
+                        found.add(m.group(1))
+    _LOCATIONS_CACHE = sorted(found)
+    return list(_LOCATIONS_CACHE)
+
+
+def collect_hotspots():
+    import re as _re
+    import Tanita2
+
+    world = _sys.modules.get("Lib.World")
+    runtime = getattr(world, "_engine", None)
+    loc = getattr(runtime, "location", None)
+    out = []
+    seen = set()
+    centroids = []
+    generic = {"over", "click", "take", "apply", "region", "zone"}
+
+    def hidden(obj):
+        if obj is None:
+            return False
+        if getattr(obj, "visible", None) is False:
+            return True
+        if getattr(obj, "enabled", None) is False:
+            return True
+        if getattr(obj, "is_enabled", None) is False:
+            return True
+        return False
+
+    def scan(obj, key="", path="", depth=0):
+        if depth > 10 or obj is None:
+            return
+        oid = id(obj)
+        if oid in seen:
+            return
+        seen.add(oid)
+        if type(obj).__name__ == "Region":
+            parent = getattr(obj, "parent", None)
+            if hidden(obj) or hidden(parent):
+                return
+            pts = getattr(obj, "_pts", None)
+            if not pts or len(pts) < 3:
+                return
+            try:
+                wpts = obj._world_points_xy(obj._xy_points())
+            except Exception:
+                return
+            xs = [p[0] for p in wpts]
+            ys = [p[1] for p in wpts]
+            x0, x1 = min(xs), max(xs)
+            y0, y1 = min(ys), max(ys)
+            if x1 - x0 < 4.0 and y1 - y0 < 4.0:
+                return
+            cx = (x0 + x1) * 0.5
+            cy = (y0 + y1) * 0.5
+            if not (-20.0 <= cx <= 1044.0 and -20.0 <= cy <= 788.0):
+                return
+            for px, py in centroids:
+                if (cx - px) ** 2 + (cy - py) ** 2 < 14.0 * 14.0:
+                    return
+            is_exit = "Junctions" in path or "Pass_location" in path
+            m = _re.search(r"Pass_location([0-9A-Za-z_]+)", path)
+            if m:
+                label = f"-> Loc{m.group(1)}"
+            else:
+                parts = [p for p in path.split("/") if p]
+                label = key
+                if label.lower() in generic and len(parts) >= 2:
+                    label = parts[-2]
+            centroids.append((cx, cy))
+            out.append((float(cx), float(cy), str(label), bool(is_exit)))
+            return
+        objs = getattr(obj, "objects", None)
+        if objs is not None:
+            try:
+                items = list(objs.items())
+            except Exception:
+                items = ()
+            for ck, child in items:
+                ck_s = str(ck)
+                cpath = f"{path}/{ck_s}" if path else ck_s
+                scan(child, ck_s, cpath, depth + 1)
+
+    scan(loc)
+    return out
 
 
 def jump_to_location(name):

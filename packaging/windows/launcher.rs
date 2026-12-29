@@ -5,7 +5,6 @@ use std::io::{self, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 include!(env!("TANITA_PAYLOAD"));
 const GAME: &str = "Смешарики - Параллельные миры";
@@ -464,11 +463,50 @@ fn tail_lines(path: &Path, count: usize) -> String {
     let start = lines.len().saturating_sub(count);
     lines[start..].join("\n")
 }
-struct Runtime(PathBuf);
-impl Drop for Runtime {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+fn prepare_runtime_cache(log: &mut File) -> io::Result<PathBuf> {
+    let cache_root = env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(env::temp_dir)
+        .join("Tanita Continued")
+        .join("runtime");
+    fs::create_dir_all(&cache_root)?;
+    if let Ok(entries) = fs::read_dir(&cache_root) {
+        for ent in entries.flatten() {
+            let name = ent.file_name();
+            if name.to_str() != Some(PAYLOAD_HASH) {
+                let p = ent.path();
+                if p.is_dir() {
+                    let _ = fs::remove_dir_all(p);
+                } else {
+                    let _ = fs::remove_file(p);
+                }
+            }
+        }
     }
+    let rt_dir = cache_root.join(PAYLOAD_HASH);
+    let ready = rt_dir.join(".ready");
+    if ready.is_file() {
+        writeln!(log, "Кэш рантайма готов: {}", rt_dir.display())?;
+        return Ok(rt_dir);
+    }
+    writeln!(log, "Распаковка рантайма в кэш {}", rt_dir.display())?;
+    let tmp = cache_root.join(format!("{PAYLOAD_HASH}.tmp.{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp)?;
+    if let Err(err) = extract_payload(&tmp).and_then(|()| fs::write(tmp.join(".ready"), b"ok")) {
+        let _ = fs::remove_dir_all(&tmp);
+        return Err(err);
+    }
+    if rt_dir.exists() {
+        let _ = fs::remove_dir_all(&rt_dir);
+    }
+    if let Err(err) = fs::rename(&tmp, &rt_dir) {
+        let _ = fs::remove_dir_all(&tmp);
+        if !ready.is_file() {
+            return Err(err);
+        }
+    }
+    Ok(rt_dir)
 }
 
 fn config_windowed(path: &Path) -> bool {
@@ -542,15 +580,7 @@ fn run(profile: &Path, log_path: &Path, log: &mut File) -> io::Result<()> {
         let mut dest = File::create_new(new)?;
         io::copy(&mut src, &mut dest)?;
     }
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let dir = env::temp_dir().join(format!("Tanita-{}-{stamp}", std::process::id()));
-    writeln!(log, "Подготовка временной папки {}", dir.display())?;
-    fs::create_dir(&dir)?;
-    let rt = Runtime(dir);
-    extract_payload(&rt.0)?;
+    let rt_dir = prepare_runtime_cache(log)?;
     if !args
         .iter()
         .any(|a| a == "--fullscreen" || a == "--windowed")
@@ -563,7 +593,7 @@ fn run(profile: &Path, log_path: &Path, log: &mut File) -> io::Result<()> {
         args.push(mode.into());
     }
     writeln!(log, "Запуск tanita-play.exe {args:?}")?;
-    let status = Command::new(rt.0.join("tanita-play.exe"))
+    let status = Command::new(rt_dir.join("tanita-play.exe"))
         .arg(&root)
         .args(args)
         .current_dir(&root)

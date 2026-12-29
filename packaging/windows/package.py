@@ -1,5 +1,6 @@
 """Package an offline Windows player (native MSVC or Linux GNU cross-build)."""
 from pathlib import Path
+import hashlib
 import json
 import os
 import shutil
@@ -119,7 +120,6 @@ if sys.argv[2] == "notices":
 out = Path(sys.argv[2]).resolve()
 here = Path(__file__).resolve().parent
 runtime = stage / "py"
-sdl = stage / "SDL2-2.32.10"
 ff = stage / "ffmpeg-7.1.3"
 player_exe = Path("target") / target / "release/tanita-play.exe"
 verify_pe(player_exe, check_no_vcruntime=False)
@@ -312,8 +312,8 @@ def compile_windows_resource(stage: Path, target: str) -> Path | None:
     rc_file.write_text(
         f'1 ICON "{ico_esc}"\n'
         "1 VERSIONINFO\n"
-        "FILEVERSION 0,1,4,0\n"
-        "PRODUCTVERSION 0,1,4,0\n"
+        "FILEVERSION 0,1,5,0\n"
+        "PRODUCTVERSION 0,1,5,0\n"
         "FILEFLAGSMASK 0x3fL\n"
         "FILEFLAGS 0x0L\n"
         "FILEOS 0x40004L\n"
@@ -325,9 +325,9 @@ def compile_windows_resource(stage: Path, target: str) -> Path | None:
         '    BLOCK "040904B0"\n'
         "    BEGIN\n"
         '      VALUE "FileDescription", "Tanita Continued"\n'
-        '      VALUE "FileVersion", "0.1.4"\n'
+        '      VALUE "FileVersion", "0.1.5"\n'
         '      VALUE "ProductName", "Tanita Continued"\n'
-        '      VALUE "ProductVersion", "0.1.4"\n'
+        '      VALUE "ProductVersion", "0.1.5"\n'
         '      VALUE "InternalName", "TanitaContinued"\n'
         '      VALUE "OriginalFilename", "TanitaContinued.exe"\n'
         "    END\n"
@@ -362,7 +362,7 @@ def compile_windows_resource(stage: Path, target: str) -> Path | None:
     return obj_path
 
 
-files = [player_exe, sdl / "lib/x64/SDL2.dll", ff / "ffmpeg.exe"]
+files = [player_exe, ff / "ffmpeg.exe"]
 for unused_pyd in ("_decimal.pyd", "_socket.pyd", "select.pyd", "unicodedata.pyd"):
     p = runtime / unused_pyd
     if p.is_file():
@@ -387,7 +387,6 @@ with notice.open("w", encoding="utf8") as f:
         Path("LICENSE"),
         Path("docs/LICENSE.upstream"),
         runtime / "LICENSE.txt",
-        sdl / "LICENSE.txt",
         ff / "COPYING.LGPLv2.1",
         here / "build-ffmpeg.sh",
     ]:
@@ -412,8 +411,10 @@ print(
     f"Payload raw={len(bundle) / 1024 / 1024:.2f} MiB -> "
     f"deflate={len(packed) / 1024 / 1024:.2f} MiB"
 )
+payload_hash = hashlib.sha256(packed).hexdigest()[:16]
 payload = stage / "payload.rs"
 payload.write_text(
+    f'const PAYLOAD_HASH: &str = "{payload_hash}";\n'
     f"const PAYLOAD_RAW_LEN: usize = {len(bundle)};\n"
     f"const PAYLOAD_DEFLATE: &[u8] = include_bytes!({json.dumps(str(payload_bin.resolve()))});\n"
 )
