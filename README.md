@@ -18,7 +18,7 @@
 
 1. Скачайте `TanitaContinued.exe` из [последнего релиза](https://github.com/notnotshuts/tanita-continued/releases/latest).
 2. Положите файл в папку установленной игры рядом с `anotherworld.exe` и запустите (оригинал удалять не нужно).
-3. `F11` или `Alt+Enter` переключает полноэкранный режим (`windowed` берётся из `config.info`). Сохранения и журнал хранятся в `%APPDATA%\Tanita Continued` (существующий `settings.sav` копируется автоматически).
+3. `F11` или `Alt+Enter` переключает полноэкранный режим (`windowed` берётся из `config.info`), `F2` показывает FPS, время кадра (ms) и RAM. Сохранения и журнал хранятся в `%APPDATA%\Tanita Continued` (существующий `settings.sav` копируется автоматически).
 
 ## Linux
 

@@ -188,6 +188,161 @@ fn open_audio() -> Option<sdl2::audio::AudioQueue<f32>> {
     }
 }
 
+fn process_rss_mib() -> Option<f64> {
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        let line = status.lines().find(|l| l.starts_with("VmRSS:"))?;
+        let kib: f64 = line.split_whitespace().nth(1)?.parse().ok()?;
+        Some(kib / 1024.0)
+    }
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct ProcessMemoryCounters {
+            cb: u32,
+            page_fault_count: u32,
+            peak_working_set_size: usize,
+            working_set_size: usize,
+            quota_peak_paged_pool_usage: usize,
+            quota_paged_pool_usage: usize,
+            quota_peak_non_paged_pool_usage: usize,
+            quota_non_paged_pool_usage: usize,
+            pagefile_usage: usize,
+            peak_pagefile_usage: usize,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> *mut core::ffi::c_void;
+            fn K32GetProcessMemoryInfo(
+                process: *mut core::ffi::c_void,
+                ppsmem_counters: *mut ProcessMemoryCounters,
+                cb: u32,
+            ) -> i32;
+        }
+        let mut pmc: ProcessMemoryCounters = unsafe { core::mem::zeroed() };
+        pmc.cb = core::mem::size_of::<ProcessMemoryCounters>() as u32;
+        let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) };
+        (ok != 0).then_some(pmc.working_set_size as f64 / (1024.0 * 1024.0))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        #[repr(C)]
+        struct TimeValue {
+            seconds: i32,
+            microseconds: i32,
+        }
+        #[repr(C)]
+        struct MachTaskBasicInfo {
+            virtual_size: u64,
+            resident_size: u64,
+            resident_size_max: u64,
+            user_time: TimeValue,
+            system_time: TimeValue,
+            policy: i32,
+            suspend_count: i32,
+        }
+        unsafe extern "C" {
+            static mach_task_self_: u32;
+            fn task_info(
+                target_task: u32,
+                flavor: i32,
+                task_info_out: *mut MachTaskBasicInfo,
+                task_info_out_cnt: *mut u32,
+            ) -> i32;
+        }
+        let mut info: MachTaskBasicInfo = unsafe { core::mem::zeroed() };
+        let mut count =
+            (core::mem::size_of::<MachTaskBasicInfo>() / core::mem::size_of::<u32>()) as u32;
+        let kr = unsafe { task_info(mach_task_self_, 20, &mut info, &mut count) };
+        (kr == 0).then_some(info.resident_size as f64 / (1024.0 * 1024.0))
+    }
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+    {
+        None
+    }
+}
+
+#[derive(Default)]
+struct DebugHud {
+    visible: bool,
+    accum_dt: f64,
+    accum_cpu_ms: f64,
+    accum_frames: u32,
+    fps: f64,
+    frame_ms: f64,
+    cpu_ms: f64,
+    ram_mib: Option<f64>,
+}
+
+impl DebugHud {
+    fn toggle(&mut self) {
+        self.visible = !self.visible;
+        self.accum_dt = 0.0;
+        self.accum_cpu_ms = 0.0;
+        self.accum_frames = 0;
+        if self.visible {
+            self.ram_mib = process_rss_mib();
+        }
+    }
+
+    fn record(&mut self, dt: f64, cpu_ms: f64) {
+        if !self.visible {
+            return;
+        }
+        self.accum_dt += dt;
+        self.accum_cpu_ms += cpu_ms;
+        self.accum_frames += 1;
+        if self.fps == 0.0 || self.accum_dt >= 0.25 {
+            let frames = f64::from(self.accum_frames);
+            self.fps = frames / self.accum_dt.max(1e-6);
+            self.frame_ms = self.accum_dt * 1000.0 / frames;
+            self.cpu_ms = self.accum_cpu_ms / frames;
+            self.ram_mib = process_rss_mib();
+            self.accum_dt = 0.0;
+            self.accum_cpu_ms = 0.0;
+            self.accum_frames = 0;
+        }
+    }
+
+    fn format_line(&self) -> String {
+        match self.ram_mib {
+            Some(ram) => format!(
+                "FPS: {:.1} | {:.1} ms (CPU {:.1} ms) | RAM: {:.1} MiB",
+                self.fps, self.frame_ms, self.cpu_ms, ram
+            ),
+            None => format!(
+                "FPS: {:.1} | {:.1} ms (CPU {:.1} ms)",
+                self.fps, self.frame_ms, self.cpu_ms
+            ),
+        }
+    }
+
+    fn draw(&self, dest: Rect) {
+        if !self.visible {
+            return;
+        }
+        let line = self.format_line();
+        let font_size = 20.0;
+        let pad_x = 8.0;
+        let pad_y = 6.0;
+        let dims = measure_text(&line, None, font_size as u16, 1.0);
+        let x = dest.x + 10.0;
+        let y = dest.y + 10.0;
+        let w = dims.width + pad_x * 2.0;
+        let h = dims.height + pad_y * 2.0;
+        draw_rectangle(x, y, w, h, Color::new(0.0, 0.0, 0.0, 0.72));
+        draw_rectangle_lines(x, y, w, h, 1.0, Color::new(1.0, 1.0, 1.0, 0.3));
+        draw_text(
+            &line,
+            x + pad_x,
+            y + pad_y + dims.offset_y,
+            font_size,
+            WHITE,
+        );
+    }
+}
+
 struct Runtime {
     t2: Py<PyModule>,
     voices: Py<PyAny>,
@@ -385,6 +540,7 @@ async fn run_player() -> Result<(), Box<dyn std::error::Error>> {
     let target = render_target(GAME_W as u32, GAME_H as u32);
     target.texture.set_filter(FilterMode::Linear);
     let mut batch = SpriteBatch::default();
+    let mut debug_hud = DebugHud::default();
     let mut frame: u64 = 0;
     let mut elapsed_time: f32 = 0.0;
     let mut step_ms = Vec::new();
@@ -413,6 +569,10 @@ async fn run_player() -> Result<(), Box<dyn std::error::Error>> {
             buttons |= 4;
         }
         for k in get_keys_pressed() {
+            if k == KeyCode::F2 {
+                debug_hud.toggle();
+                continue;
+            }
             if k == KeyCode::F11
                 || (k == KeyCode::Enter
                     && (is_key_down(KeyCode::LeftAlt) || is_key_down(KeyCode::RightAlt)))
@@ -428,8 +588,10 @@ async fn run_player() -> Result<(), Box<dyn std::error::Error>> {
         let dt = (get_frame_time() as f64).clamp(1e-4, 0.1);
         let step_start = std::time::Instant::now();
         let quit = rt.step(dt, mx, my, buttons, &mut batch)?;
+        let step_elapsed_ms = step_start.elapsed().as_secs_f64() * 1000.0;
+        debug_hud.record(dt, step_elapsed_ms);
         if args.bench {
-            step_ms.push(step_start.elapsed().as_secs_f64() * 1000.0);
+            step_ms.push(step_elapsed_ms);
         }
         let audio_frames = ((dt * 48_000.0).round() as usize).clamp(1, 48_000);
         #[cfg(feature = "audio")]
@@ -486,6 +648,7 @@ async fn run_player() -> Result<(), Box<dyn std::error::Error>> {
                 ..Default::default()
             },
         );
+        debug_hud.draw(dest);
         frame += 1;
         if args.bench {
             total_ms.push(frame_start.elapsed().as_secs_f64() * 1000.0);
@@ -536,4 +699,22 @@ fn screenshot_flips_and_scales() {
     assert_eq!(pixels.dimensions(), (2, 4));
     assert_eq!(pixels.get_pixel(0, 0).0, [255, 0, 0, 255]);
     assert_eq!(pixels.get_pixel(1, 3).0, [0, 0, 255, 255]);
+}
+
+#[test]
+fn debug_hud_formats_and_reads_rss() {
+    let mut hud = DebugHud::default();
+    assert!(!hud.visible);
+    hud.toggle();
+    assert!(hud.visible);
+    hud.record(1.0 / 60.0, 2.5);
+    let line = hud.format_line();
+    assert!(line.contains("FPS: 60.0") && line.contains("CPU 2.5 ms"));
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+    {
+        assert!(process_rss_mib().is_some_and(|v| v > 0.0));
+        assert!(line.contains("RAM:"));
+    }
+    hud.toggle();
+    assert!(!hud.visible);
 }
