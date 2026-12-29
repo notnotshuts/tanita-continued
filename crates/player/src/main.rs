@@ -453,9 +453,55 @@ fn vk_code(k: KeyCode) -> Option<i32> {
     })
 }
 
+#[cfg(any(feature = "audio", test))]
+const AUDIO_CALLBACK_FRAMES: usize = 1024;
+#[cfg(any(feature = "audio", test))]
+const AUDIO_TARGET_FRAMES: usize = 4096;
+#[cfg(any(feature = "audio", test))]
+const AUDIO_MAX_FRAMES: usize = 8192;
+
+#[cfg(any(feature = "audio", test))]
+#[derive(Default)]
+struct AudioRing {
+    buf: std::collections::VecDeque<[f32; 2]>,
+    last: [f32; 2],
+}
+
+#[cfg(any(feature = "audio", test))]
+impl AudioRing {
+    fn queued_frames(&self) -> usize {
+        self.buf.len()
+    }
+
+    fn push_interleaved(&mut self, pcm: &[f32]) {
+        for &frame in pcm.as_chunks::<2>().0 {
+            if self.buf.len() >= AUDIO_MAX_FRAMES {
+                break;
+            }
+            self.buf.push_back(frame);
+        }
+    }
+
+    fn pull_interleaved(&mut self, out: &mut [f32]) {
+        for frame in out.as_chunks_mut::<2>().0 {
+            if let Some(f) = self.buf.pop_front() {
+                self.last = [f[0].clamp(-1.0, 1.0), f[1].clamp(-1.0, 1.0)];
+            } else {
+                self.last[0] *= 0.92;
+                self.last[1] *= 0.92;
+            }
+            *frame = self.last;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.buf.clear();
+    }
+}
+
 #[cfg(feature = "audio")]
 struct AudioOutput {
-    queue: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<f32>>>,
+    ring: std::sync::Arc<std::sync::Mutex<AudioRing>>,
     _device: Option<tinyaudio::OutputDevice>,
     dummy: bool,
 }
@@ -464,29 +510,39 @@ struct AudioOutput {
 impl AudioOutput {
     fn dummy() -> Self {
         Self {
-            queue: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+            ring: std::sync::Arc::new(std::sync::Mutex::new(AudioRing::default())),
             _device: None,
             dummy: true,
         }
     }
 
-    fn size(&self) -> usize {
+    fn is_dummy(&self) -> bool {
+        self.dummy
+    }
+
+    fn queued_frames(&self) -> usize {
         if self.dummy {
             return 0;
         }
-        self.queue.lock().map(|q| q.len() * 4).unwrap_or(0)
+        self.ring.lock().map(|r| r.queued_frames()).unwrap_or(0)
     }
 
-    fn queue_audio(&self, pcm: &[f32]) -> Result<(), String> {
+    fn queue_audio(&self, pcm: &[f32]) {
         if self.dummy {
-            return Ok(());
+            return;
         }
-        const MAX_SAMPLES: usize = 48_000 * 2;
-        if let Ok(mut q) = self.queue.lock() {
-            let room = MAX_SAMPLES.saturating_sub(q.len());
-            q.extend(pcm.iter().take(room).copied());
+        if let Ok(mut r) = self.ring.lock() {
+            r.push_interleaved(pcm);
         }
-        Ok(())
+    }
+
+    fn clear(&self) {
+        if self.dummy {
+            return;
+        }
+        if let Ok(mut r) = self.ring.lock() {
+            r.clear();
+        }
     }
 }
 
@@ -497,26 +553,25 @@ fn open_audio() -> Option<AudioOutput> {
     {
         return Some(AudioOutput::dummy());
     }
-    let queue = std::sync::Arc::new(std::sync::Mutex::new(
-        std::collections::VecDeque::with_capacity(8192),
-    ));
-    let reader = std::sync::Arc::clone(&queue);
+    let ring = std::sync::Arc::new(std::sync::Mutex::new(AudioRing {
+        buf: std::collections::VecDeque::with_capacity(AUDIO_MAX_FRAMES),
+        last: [0.0; 2],
+    }));
+    let reader = std::sync::Arc::clone(&ring);
     let params = tinyaudio::OutputDeviceParameters {
         channels_count: 2,
         sample_rate: 48_000,
-        channel_sample_count: 1024,
+        channel_sample_count: AUDIO_CALLBACK_FRAMES,
     };
     match tinyaudio::run_output_device(params, move |samples| {
-        if let Ok(mut q) = reader.lock() {
-            for s in samples.iter_mut() {
-                *s = q.pop_front().unwrap_or(0.0);
-            }
+        if let Ok(mut r) = reader.lock() {
+            r.pull_interleaved(samples);
         } else {
             samples.fill(0.0);
         }
     }) {
         Ok(dev) => Some(AudioOutput {
-            queue,
+            ring,
             _device: Some(dev),
             dummy: false,
         }),
@@ -2091,30 +2146,39 @@ async fn run_player() -> Result<(), Box<dyn std::error::Error>> {
             if args.bench {
                 step_ms.push(step_elapsed_ms);
             }
-            let audio_frames = ((raw_dt * 48_000.0).round() as usize).clamp(1, 48_000);
             #[cfg(feature = "audio")]
-            if let Some(q) = &audio {
-                let mix_n = if q.size() == 0 {
-                    audio_frames.max(1024)
-                } else {
-                    audio_frames
-                };
-                let mut pcm = rt.mix_audio(mix_n)?;
-                if volume < 100 {
-                    let gain = f32::from(volume) / 100.0;
-                    for s in &mut pcm {
-                        *s *= gain;
+            if let Some(q) = &audio
+                && !q.is_dummy()
+            {
+                let need = AUDIO_TARGET_FRAMES.saturating_sub(q.queued_frames());
+                if need > 0 {
+                    let mix_n = need.min(4800);
+                    let mut pcm = rt.mix_audio(mix_n)?;
+                    if muted || volume == 0 {
+                        pcm.fill(0.0);
+                    } else if volume < 100 {
+                        let gain = f32::from(volume) / 100.0;
+                        for s in &mut pcm {
+                            *s *= gain;
+                        }
                     }
-                }
-                if !muted && volume > 0 && q.size() < 9600 * 8 {
-                    q.queue_audio(&pcm)?;
+                    q.queue_audio(&pcm);
                 }
             } else {
+                let audio_frames = ((raw_dt * 48_000.0).round() as usize).clamp(1, 48_000);
                 let _ = rt.mix_audio(audio_frames)?;
             }
             #[cfg(not(feature = "audio"))]
-            let _ = rt.mix_audio(audio_frames)?;
+            {
+                let audio_frames = ((raw_dt * 48_000.0).round() as usize).clamp(1, 48_000);
+                let _ = rt.mix_audio(audio_frames)?;
+            }
             elapsed_time += sim_dt as f32;
+        } else {
+            #[cfg(feature = "audio")]
+            if let Some(q) = &audio {
+                q.clear();
+            }
         }
         let tab_held = !menu_open && !headless && is_key_down(KeyCode::Tab);
         if tab_held {
@@ -2494,4 +2558,51 @@ fn settings_args_and_icon() {
     assert!(icon.small.iter().any(|&b| b != 0));
     assert!(icon.medium.iter().any(|&b| b != 0));
     assert!(icon.big.iter().any(|&b| b != 0));
+}
+
+#[test]
+fn audio_ring_continuous_without_underruns() {
+    for fps in [60u32, 144u32] {
+        let mut ring = AudioRing::default();
+        let mut produced = 0usize;
+        let mut consumed = 0usize;
+        let mut hw_accum = 0.0f64;
+        let frame_dt = 1.0 / f64::from(fps);
+        let mut out = vec![0.0f32; AUDIO_CALLBACK_FRAMES * 2];
+        let mut max_err = 0.0f32;
+        let sine = |idx: usize| (2.0 * std::f32::consts::PI * 440.0 * idx as f32 / 48_000.0).sin();
+
+        for tick in 0..fps {
+            let dt = if tick == fps / 2 { 0.06 } else { frame_dt };
+            let need = AUDIO_TARGET_FRAMES.saturating_sub(ring.queued_frames());
+            if need > 0 {
+                let mix_n = need.min(4800);
+                let mut pcm = Vec::with_capacity(mix_n * 2);
+                for _ in 0..mix_n {
+                    let s = sine(produced);
+                    pcm.push(s);
+                    pcm.push(-s);
+                    produced += 1;
+                }
+                ring.push_interleaved(&pcm);
+            }
+            hw_accum += dt * 48_000.0;
+            while hw_accum >= AUDIO_CALLBACK_FRAMES as f64 {
+                hw_accum -= AUDIO_CALLBACK_FRAMES as f64;
+                ring.pull_interleaved(&mut out);
+                for f in out.as_chunks::<2>().0 {
+                    let exp = sine(consumed);
+                    max_err = max_err.max((f[0] - exp).abs()).max((f[1] + exp).abs());
+                    consumed += 1;
+                }
+            }
+        }
+        assert!(max_err < 1e-5, "fps={fps} max_err={max_err}");
+        // Verify smooth decay to zero on clear() instead of hard drop.
+        ring.clear();
+        let prev = ring.last[0].abs();
+        let mut fade = [0.0f32; 8];
+        ring.pull_interleaved(&mut fade);
+        assert!(fade[0].abs() <= prev && fade[6].abs() < fade[0].abs());
+    }
 }
