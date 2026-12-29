@@ -7,7 +7,7 @@ publish = false
 
 [dependencies]
 lewton = "0.10"
-sdl2={version="0.38",optional=true}
+sdl2={version="0.39",optional=true}
 [features]
 playback=["sdl2"]
 [[example]]
