@@ -2108,7 +2108,7 @@ async fn run_player() -> Result<(), Box<dyn std::error::Error>> {
     let mut fullscreen = args.fullscreen.or(settings.fullscreen).unwrap_or(false);
     let mut crisp = args.crisp.unwrap_or(settings.crisp);
     let mut integer_scale = args.integer_scale.unwrap_or(settings.integer_scale);
-    let mut ambilight = args.ambilight.unwrap_or(settings.ambilight);
+    let mut ambilight = args.ambilight.unwrap_or(!headless && settings.ambilight);
     let mut post_shader = args.shader.unwrap_or(settings.post_shader);
     let mut hd_fonts = args.hd_fonts.unwrap_or(settings.hd_fonts);
     let hd_render = args.hd.unwrap_or(settings.hd_render);

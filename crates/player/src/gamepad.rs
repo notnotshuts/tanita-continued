@@ -129,18 +129,18 @@ impl Gamepad {
         }
         #[link(name = "kernel32")]
         unsafe extern "system" {
-            fn LoadLibraryA(name: *const u8) -> usize;
-            fn GetProcAddress(module: usize, name: *const u8) -> usize;
+            fn LoadLibraryA(name: *const core::ffi::c_char) -> usize;
+            fn GetProcAddress(module: usize, name: *const core::ffi::c_char) -> usize;
         }
         if !self.xinput_tried {
             self.xinput_tried = true;
             unsafe {
-                let mut h = LoadLibraryA(b"xinput1_4.dll\0".as_ptr());
+                let mut h = LoadLibraryA(c"xinput1_4.dll".as_ptr());
                 if h == 0 {
-                    h = LoadLibraryA(b"xinput9_1_0.dll\0".as_ptr());
+                    h = LoadLibraryA(c"xinput9_1_0.dll".as_ptr());
                 }
                 if h != 0 {
-                    let sym = GetProcAddress(h, b"XInputGetState\0".as_ptr());
+                    let sym = GetProcAddress(h, c"XInputGetState".as_ptr());
                     if sym != 0 {
                         self.xinput_fn = Some(sym);
                     }
