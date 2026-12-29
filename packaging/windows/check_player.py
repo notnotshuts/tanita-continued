@@ -1,11 +1,13 @@
 """Exercise tanita-play.exe with an isolated synthetic scene."""
 import argparse
+import math
 import os
 from pathlib import Path
 import shutil
 import struct
 import subprocess
 import tempfile
+import wave
 
 from PIL import Image
 
@@ -19,9 +21,20 @@ args = parser.parse_args()
 if not args.player and not args.runtime_dir:
     parser.error("provide either a player executable path or --runtime-dir")
 
-wav = str(Path("demo/switch.wav").resolve())
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
+    wav_path = root / "switch.wav"
+    with wave.open(str(wav_path), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(48000)
+        w.writeframes(
+            struct.pack(
+                "<6000h",
+                *(int(16000 * math.sin(2 * math.pi * 440 * i / 48000)) for i in range(6000)),
+            )
+        )
+    wav = str(wav_path)
     if args.runtime_dir:
         src = Path(args.runtime_dir)
         for item in src.iterdir():

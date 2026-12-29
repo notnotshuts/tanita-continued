@@ -118,19 +118,49 @@ log = t._PythonLogger()
 log.traceback("line")
 assert log.engine_traceback() == "line\n" and not log.engine_traceback()
 
-import Core, struct
-root = Path(Core.__file__).resolve().parents[2] / "demo"
+import atexit, Core, math, struct, wave, zlib
+_demo_tmp = TemporaryDirectory()
+atexit.register(_demo_tmp.cleanup)
+root = Path(_demo_tmp.name)
+_coral = root / "assets" / "coral.dds"
+_coral.parent.mkdir(parents=True)
+_dds = bytearray(128)
+_dds[0:4] = b"DDS "
+struct.pack_into("<III", _dds, 4, 124, 528391, 4)
+struct.pack_into("<II", _dds, 16, 4, 16)
+struct.pack_into("<I", _dds, 36, 3 | (2 << 16))
+struct.pack_into("<II", _dds, 76, 32, 4)
+_dds[84:88] = b"DXT3"
+struct.pack_into("<I", _dds, 108, 0x1000)
+_dds.extend(bytes.fromhex("ffffffffffffffff00f8000000000000"))
+_coral.write_bytes(bytes(_dds))
+_lens = root / "lens"
+_lens.mkdir()
+def _png_chunk(tag, data):
+    return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+_tiny_png = (
+    b"\x89PNG\r\n\x1a\n"
+    + _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 2, 8, 6, 0, 0, 0))
+    + _png_chunk(b"IDAT", zlib.compress(b"".join(b"\x00" + b"\xff\x00\x00\xff" * 2 for _ in range(2))))
+    + _png_chunk(b"IEND", b"")
+)
+for _i in range(4):
+    (_lens / f"{_i}.png").write_bytes(_tiny_png)
+with wave.open(str(root / "switch.wav"), "wb") as _w:
+    _w.setnchannels(1)
+    _w.setsampwidth(2)
+    _w.setframerate(48000)
+    _w.writeframes(struct.pack("<6000h", *(int(16000 * math.sin(2 * math.pi * 440 * i / 48000)) for i in range(6000))))
 zone = t.Region()
-with TemporaryDirectory() as _rgn_dir:
-    _rgn_path = Path(_rgn_dir) / "lens.rgn"
-    _rgn_path.write_bytes(b"RGN0" + struct.pack("<I8f", 4, 280, 380, 344, 380, 344, 444, 280, 444))
-    zone.load(t.ResourceId(str(_rgn_path), t.ResourceType.RESOURCE_TYPE_RGN))
+_rgn_path = root / "lens.rgn"
+_rgn_path.write_bytes(b"RGN0" + struct.pack("<I8f", 4, 280, 380, 344, 380, 344, 444, 280, 444))
+zone.load(t.ResourceId(str(_rgn_path), t.ResourceType.RESOURCE_TYPE_RGN))
 assert len(zone) == 4 and zone.is_point_inside(t.vec2(312, 410))
 layer = t.LayerImage()
-layer.load_image(str(root/"assets/coral.dds"))
+layer.load_image(str(_coral))
 assert layer.sequence.bounding_box == t.vec2(3,2)
 assert len(layer.update(0)) == 16 and layer.sequence._current_image()[4] == 3
-assert t._texture(str(root/"assets/coral.dds"))[4] == bytes([255,0,0,255])*16
+assert t._texture(str(_coral))[4] == bytes([255,0,0,255])*16
 layer._release()
 assert layer.sequence is None
 
@@ -140,7 +170,7 @@ parent.position = t.vec2(100, 80)
 parent.rotation = 90.0
 parent.scale = t.vec2(2, 3)
 parent.objects["sprite"] = layer
-layer.direct_load_image(root/"assets/coral.dds")
+layer.direct_load_image(_coral)
 layer.position = t.vec2(5, 10)
 parent.update(0)
 assert t.session.pending_sprites == 1
@@ -153,7 +183,7 @@ assert t.session.pending_sprites == 2
 t.session.begin_frame()
 assert t.session.pending_sprites == 0
 anim = t.AnimatedObject()
-anim.add_sequence("glint", root/"lens", [0,1,2,3])
+anim.add_sequence("glint", _lens, [0,1,2,3])
 anim.states["go"] = t.State("glint")
 anim.state = "go"
 anim.update(0.05)

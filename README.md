@@ -1,7 +1,10 @@
 <h1 align="center">Tanita Continued</h1>
 <p align="center"><b>Открытый движок Tanita2 на Rust для игры «Смешарики. Параллельные миры» (Windows и Linux).</b></p>
 
-<p align="center"><a href="README.en.md">English</a> · <a href="#windows">Windows</a> · <a href="#linux">Linux</a> · <a href="#документация">Документация</a> · <a href="https://github.com/notnotshuts/tanita-continued/releases/latest">Релизы</a></p>
+<p align="center"><a href="README.en.md">English</a> · <a href="#windows">Windows</a> · <a href="#linux">Linux</a> · <a href="https://github.com/notnotshuts/tanita-continued/releases/latest">Релизы</a></p>
+
+> [!NOTE]
+> Проект написан в формате вайбкода (с помощью ИИ). Движок экспериментальный — запускайте только с доверенными файлами игры и держите резервную копию сохранений.
 
 | Мастерская | Двор |
 |:---:|:---:|
@@ -26,10 +29,8 @@ sudo apt-get install build-essential pkg-config python3-dev ffmpeg libsdl2-dev l
 cargo run --locked --release -p player --features audio -- "/path/to/game"
 ```
 
-Подробнее о запуске и сборке — в [docs/RUN.md](docs/RUN.md). Редактор сцен [Tanita Studio](docs/STUDIO.md): `cargo run --locked -p studio -- demo/orbit.json`.
+Редактор сцен: `cargo run --locked -p studio`.
 
-## Документация
-
-[Совместимость](docs/COMPATIBILITY.md) · [Производительность](docs/PERFORMANCE.md) · [Архитектура](docs/ARCHITECTURE.md) · [Ограничения](docs/ISSUES.md) · [План](docs/ROADMAP.md) · [Лицензии](docs/LICENSES.md) · [Безопасность](SECURITY.md)
+## Лицензия
 
 Независимая реализация на основе [tanita2_engine](https://github.com/jirnov/tanita2_engine) и [tanita2_editor_python](https://github.com/jirnov/tanita2_editor_python), лицензия [MIT](LICENSE) ([оригинальное уведомление](docs/LICENSE.upstream)). Права на игру и персонажей принадлежат правообладателям.

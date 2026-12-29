@@ -1,7 +1,10 @@
 <h1 align="center">Tanita Continued</h1>
 <p align="center"><b>An open-source Rust implementation of Tanita2 for <i>Smeshariki: Parallel Worlds</i> (Windows &amp; Linux).</b></p>
 
-<p align="center"><a href="README.md">Русский</a> · <a href="#windows">Windows</a> · <a href="#linux">Linux</a> · <a href="#docs">Docs</a> · <a href="https://github.com/notnotshuts/tanita-continued/releases/latest">Releases</a></p>
+<p align="center"><a href="README.md">Русский</a> · <a href="#windows">Windows</a> · <a href="#linux">Linux</a> · <a href="https://github.com/notnotshuts/tanita-continued/releases/latest">Releases</a></p>
+
+> [!NOTE]
+> This project was built via vibe coding (with AI assistance). The engine is experimental — run it only with trusted game files and keep a backup of your saves.
 
 | Inside the workshop | In the yard |
 |:---:|:---:|
@@ -26,10 +29,8 @@ sudo apt-get install build-essential pkg-config python3-dev ffmpeg libsdl2-dev l
 cargo run --locked --release -p player --features audio -- "/path/to/game"
 ```
 
-See [docs/RUN.md](docs/RUN.md) for more options. Scene editor [Tanita Studio](docs/STUDIO.md): `cargo run --locked -p studio -- demo/orbit.json`.
+Scene editor: `cargo run --locked -p studio`.
 
-## Docs
-
-[Compatibility](docs/COMPATIBILITY.md) · [Performance](docs/PERFORMANCE.md) · [Architecture](docs/ARCHITECTURE.md) · [Known issues](docs/ISSUES.md) · [Roadmap](docs/ROADMAP.md) · [Licenses](docs/LICENSES.md) · [Security](SECURITY.md)
+## License
 
 Independent implementation based on [tanita2_engine](https://github.com/jirnov/tanita2_engine) and [tanita2_editor_python](https://github.com/jirnov/tanita2_editor_python), licensed under [MIT](LICENSE) ([upstream notice](docs/LICENSE.upstream)). Rights to the game and characters belong to their respective owners.

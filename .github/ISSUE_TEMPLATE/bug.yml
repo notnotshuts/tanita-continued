@@ -3,7 +3,7 @@ description: Report a reproducible engine, editor or player problem.
 body:
   - type: markdown
     attributes:
-      value: "Please omit game files, personal paths and secrets. For sensitive reports, follow SECURITY.md."
+      value: "Please omit game files, personal paths and secrets."
   - type: input
     id: environment
     attributes:
@@ -14,7 +14,7 @@ body:
     id: steps
     attributes:
       label: Steps to reproduce
-      description: Prefer a demo command or a synthetic test case.
+      description: Include exact steps, location name, or a minimal synthetic test case.
     validations:
       required: true
   - type: textarea
