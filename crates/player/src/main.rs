@@ -280,20 +280,14 @@ fn screenshot_dir() -> PathBuf {
 }
 
 async fn show_disclaimer() {
-    const DURATION: f32 = 3.5;
+    const DURATION: f32 = 2.2;
     const LINES: &[&str] = &[
-        "\"Smeshariki: Parallel Worlds\" and all characters, art, music, and voices",
-        "are copyright (c) Riki Group / Petersburg Animation Studio.",
-        "",
-        "Original T2 Game Engine copyright (c) Trickster Games (2007).",
-        "Based on open interfaces of tanita2_engine & tanita2_editor_python.",
-        "",
-        "This non-commercial project includes no game assets.",
-        "All rights belong to their respective owners.",
+        "Unofficial open-source engine (vibe-coded). No game assets included.",
+        "\"Smeshariki: Parallel Worlds\" (c) Riki Group / Petersburg Animation Studio.",
+        "Original T2 Game Engine (c) Trickster Games (2007).",
     ];
     let title = concat!("TANITA CONTINUED v", env!("CARGO_PKG_VERSION"));
-    let subtitle = "Unofficial Open-Source Engine Reimplementation (Vibe-Coded / Experimental)";
-    let prompt = "Press any key or click to continue...";
+    let prompt = "Press any key or click to continue";
     let mut elapsed = 0.0f32;
     loop {
         let dt = get_frame_time().clamp(0.0, 0.1);
@@ -312,8 +306,8 @@ async fn show_disclaimer() {
         let sw = screen_width();
         let sh = screen_height();
         let dest = letterbox(sw, sh);
-        let card_w = (dest.w * 0.78).clamp(520.0, 800.0);
-        let card_h = 330.0f32;
+        let card_w = (dest.w * 0.72).clamp(500.0, 740.0);
+        let card_h = 200.0f32;
         let cx = dest.x + (dest.w - card_w) * 0.5;
         let cy = dest.y + (dest.h - card_h) * 0.5;
 
@@ -338,29 +332,27 @@ async fn show_disclaimer() {
                 color,
             );
         };
-        center_text(title, cy + 46.0, 30, Color::new(0.96, 0.97, 0.99, alpha));
-        center_text(subtitle, cy + 74.0, 16, Color::new(0.68, 0.74, 0.84, alpha));
+        center_text(title, cy + 40.0, 28, Color::new(0.96, 0.97, 0.99, alpha));
         draw_line(
             cx + 40.0,
-            cy + 92.0,
+            cy + 56.0,
             cx + card_w - 40.0,
-            cy + 92.0,
+            cy + 56.0,
             1.0,
             Color::new(0.45, 0.52, 0.65, 0.35 * alpha),
         );
-        let mut y = cy + 122.0;
-        for line in LINES {
-            if !line.is_empty() {
-                center_text(line, y, 18, Color::new(0.84, 0.87, 0.91, alpha));
-                y += 22.0;
-            } else {
-                y += 12.0;
-            }
+        for (i, line) in LINES.iter().enumerate() {
+            center_text(
+                line,
+                cy + 86.0 + i as f32 * 24.0,
+                17,
+                Color::new(0.84, 0.87, 0.91, alpha),
+            );
         }
         center_text(
             prompt,
-            cy + card_h - 24.0,
-            16,
+            cy + card_h - 22.0,
+            15,
             Color::new(0.58, 0.64, 0.74, alpha),
         );
         let prog = (elapsed / DURATION).clamp(0.0, 1.0);
