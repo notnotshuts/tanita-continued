@@ -461,14 +461,28 @@ const AUDIO_TARGET_FRAMES: usize = 4096;
 const AUDIO_MAX_FRAMES: usize = 8192;
 
 #[cfg(any(feature = "audio", test))]
-#[derive(Default)]
 struct AudioRing {
     buf: std::collections::VecDeque<[f32; 2]>,
-    last: [f32; 2],
+    cur: [f32; 2],
+    resample_pos: f64,
+    step: f64,
+    device_channels: usize,
+    primed: bool,
 }
 
 #[cfg(any(feature = "audio", test))]
 impl AudioRing {
+    fn new(device_sr: u32, device_channels: usize) -> Self {
+        Self {
+            buf: std::collections::VecDeque::with_capacity(AUDIO_MAX_FRAMES),
+            cur: [0.0; 2],
+            resample_pos: 0.0,
+            step: 48_000.0 / f64::from(device_sr.max(1)),
+            device_channels: device_channels.max(1),
+            primed: false,
+        }
+    }
+
     fn queued_frames(&self) -> usize {
         self.buf.len()
     }
@@ -482,27 +496,71 @@ impl AudioRing {
         }
     }
 
-    fn pull_interleaved(&mut self, out: &mut [f32]) {
-        for frame in out.as_chunks_mut::<2>().0 {
-            if let Some(f) = self.buf.pop_front() {
-                self.last = [f[0].clamp(-1.0, 1.0), f[1].clamp(-1.0, 1.0)];
+    fn next_stereo_frame(&mut self) -> [f32; 2] {
+        if !self.primed {
+            if self.buf.len() >= AUDIO_CALLBACK_FRAMES {
+                self.primed = true;
             } else {
-                self.last[0] *= 0.92;
-                self.last[1] *= 0.92;
+                return [0.0, 0.0];
             }
-            *frame = self.last;
+        }
+        if (self.step - 1.0).abs() < 1e-6 {
+            if let Some(f) = self.buf.pop_front() {
+                self.cur = [f[0].clamp(-1.0, 1.0), f[1].clamp(-1.0, 1.0)];
+            } else {
+                self.cur[0] *= 0.92;
+                self.cur[1] *= 0.92;
+            }
+            return self.cur;
+        }
+        while self.resample_pos >= 1.0 {
+            if let Some(f) = self.buf.pop_front() {
+                self.cur = [f[0].clamp(-1.0, 1.0), f[1].clamp(-1.0, 1.0)];
+                self.resample_pos -= 1.0;
+            } else {
+                self.cur[0] *= 0.92;
+                self.cur[1] *= 0.92;
+                self.resample_pos = 0.0;
+                return self.cur;
+            }
+        }
+        let next = self.buf.front().copied().unwrap_or(self.cur);
+        let frac = self.resample_pos as f32;
+        let out = [
+            (self.cur[0] + (next[0] - self.cur[0]) * frac).clamp(-1.0, 1.0),
+            (self.cur[1] + (next[1] - self.cur[1]) * frac).clamp(-1.0, 1.0),
+        ];
+        self.resample_pos += self.step;
+        out
+    }
+
+    fn fill_samples<T: Copy>(&mut self, out: &mut [T], convert: impl Fn(f32) -> T) {
+        let ch = self.device_channels.max(1);
+        for frame in out.chunks_mut(ch) {
+            let [l, r] = self.next_stereo_frame();
+            if ch == 1 {
+                frame[0] = convert((l + r) * 0.5);
+            } else {
+                frame[0] = convert(l);
+                frame[1] = convert(r);
+                for s in &mut frame[2..] {
+                    *s = convert(0.0);
+                }
+            }
         }
     }
 
     fn clear(&mut self) {
         self.buf.clear();
+        self.resample_pos = 0.0;
+        self.primed = false;
     }
 }
 
 #[cfg(feature = "audio")]
 struct AudioOutput {
     ring: std::sync::Arc<std::sync::Mutex<AudioRing>>,
-    _device: Option<tinyaudio::OutputDevice>,
+    _stream: Option<cpal::Stream>,
     dummy: bool,
 }
 
@@ -510,8 +568,8 @@ struct AudioOutput {
 impl AudioOutput {
     fn dummy() -> Self {
         Self {
-            ring: std::sync::Arc::new(std::sync::Mutex::new(AudioRing::default())),
-            _device: None,
+            ring: std::sync::Arc::new(std::sync::Mutex::new(AudioRing::new(48_000, 2))),
+            _stream: None,
             dummy: true,
         }
     }
@@ -547,34 +605,71 @@ impl AudioOutput {
 }
 
 #[cfg(feature = "audio")]
+fn build_cpal_stream<T>(
+    device: &cpal::Device,
+    config: cpal::StreamConfig,
+    ring: std::sync::Arc<std::sync::Mutex<AudioRing>>,
+) -> Result<cpal::Stream, Box<dyn std::error::Error>>
+where
+    T: cpal::SizedSample + cpal::FromSample<f32>,
+{
+    use cpal::traits::{DeviceTrait, StreamTrait};
+    let stream = device.build_output_stream(
+        config,
+        move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
+            if let Ok(mut r) = ring.lock() {
+                r.fill_samples(data, T::from_sample);
+            } else {
+                data.fill(T::from_sample(0.0));
+            }
+        },
+        |err| eprintln!("audio stream error: {err}"),
+        None,
+    )?;
+    stream.play()?;
+    Ok(stream)
+}
+
+#[cfg(feature = "audio")]
 fn open_audio() -> Option<AudioOutput> {
+    use cpal::traits::{DeviceTrait, HostTrait};
     if std::env::var("SDL_AUDIODRIVER").as_deref() == Ok("dummy")
         || std::env::var("TANITA_AUDIO").as_deref() == Ok("dummy")
     {
         return Some(AudioOutput::dummy());
     }
-    let ring = std::sync::Arc::new(std::sync::Mutex::new(AudioRing {
-        buf: std::collections::VecDeque::with_capacity(AUDIO_MAX_FRAMES),
-        last: [0.0; 2],
-    }));
-    let reader = std::sync::Arc::clone(&ring);
-    let params = tinyaudio::OutputDeviceParameters {
-        channels_count: 2,
-        sample_rate: 48_000,
-        channel_sample_count: AUDIO_CALLBACK_FRAMES,
-    };
-    match tinyaudio::run_output_device(params, move |samples| {
-        if let Ok(mut r) = reader.lock() {
-            r.pull_interleaved(samples);
-        } else {
-            samples.fill(0.0);
-        }
-    }) {
-        Ok(dev) => Some(AudioOutput {
+    let res: Result<AudioOutput, Box<dyn std::error::Error>> = (|| {
+        let host = cpal::default_host();
+        let device = host
+            .default_output_device()
+            .ok_or("no default output audio device")?;
+        let supported = device.default_output_config()?;
+        let fmt = supported.sample_format();
+        let cfg: cpal::StreamConfig = supported.into();
+        let ring = std::sync::Arc::new(std::sync::Mutex::new(AudioRing::new(
+            cfg.sample_rate,
+            usize::from(cfg.channels),
+        )));
+        let r = std::sync::Arc::clone(&ring);
+        let stream = match fmt {
+            cpal::SampleFormat::F32 => build_cpal_stream::<f32>(&device, cfg, r)?,
+            cpal::SampleFormat::F64 => build_cpal_stream::<f64>(&device, cfg, r)?,
+            cpal::SampleFormat::I16 => build_cpal_stream::<i16>(&device, cfg, r)?,
+            cpal::SampleFormat::I32 => build_cpal_stream::<i32>(&device, cfg, r)?,
+            cpal::SampleFormat::U16 => build_cpal_stream::<u16>(&device, cfg, r)?,
+            cpal::SampleFormat::I8 => build_cpal_stream::<i8>(&device, cfg, r)?,
+            cpal::SampleFormat::U8 => build_cpal_stream::<u8>(&device, cfg, r)?,
+            cpal::SampleFormat::I24 => build_cpal_stream::<cpal::I24>(&device, cfg, r)?,
+            other => return Err(format!("unsupported sample format: {other}").into()),
+        };
+        Ok(AudioOutput {
             ring,
-            _device: Some(dev),
+            _stream: Some(stream),
             dummy: false,
-        }),
+        })
+    })();
+    match res {
+        Ok(out) => Some(out),
         Err(e) => {
             eprintln!("audio disabled: {e}");
             None
@@ -2562,15 +2657,16 @@ fn settings_args_and_icon() {
 
 #[test]
 fn audio_ring_continuous_without_underruns() {
+    let sine = |idx: usize| (2.0 * std::f32::consts::PI * 440.0 * idx as f32 / 48_000.0).sin();
+    // Exact 1:1 48 kHz stereo continuity across 60 Hz / 144 Hz + 60 ms stall.
     for fps in [60u32, 144u32] {
-        let mut ring = AudioRing::default();
+        let mut ring = AudioRing::new(48_000, 2);
         let mut produced = 0usize;
         let mut consumed = 0usize;
         let mut hw_accum = 0.0f64;
         let frame_dt = 1.0 / f64::from(fps);
         let mut out = vec![0.0f32; AUDIO_CALLBACK_FRAMES * 2];
         let mut max_err = 0.0f32;
-        let sine = |idx: usize| (2.0 * std::f32::consts::PI * 440.0 * idx as f32 / 48_000.0).sin();
 
         for tick in 0..fps {
             let dt = if tick == fps / 2 { 0.06 } else { frame_dt };
@@ -2589,7 +2685,7 @@ fn audio_ring_continuous_without_underruns() {
             hw_accum += dt * 48_000.0;
             while hw_accum >= AUDIO_CALLBACK_FRAMES as f64 {
                 hw_accum -= AUDIO_CALLBACK_FRAMES as f64;
-                ring.pull_interleaved(&mut out);
+                ring.fill_samples(&mut out, |s| s);
                 for f in out.as_chunks::<2>().0 {
                     let exp = sine(consumed);
                     max_err = max_err.max((f[0] - exp).abs()).max((f[1] + exp).abs());
@@ -2599,10 +2695,28 @@ fn audio_ring_continuous_without_underruns() {
         }
         assert!(max_err < 1e-5, "fps={fps} max_err={max_err}");
         // Verify smooth decay to zero on clear() instead of hard drop.
+        let prev = ring.cur[0].abs();
         ring.clear();
-        let prev = ring.last[0].abs();
+        ring.primed = true;
         let mut fade = [0.0f32; 8];
-        ring.pull_interleaved(&mut fade);
+        ring.fill_samples(&mut fade, |s| s);
         assert!(fade[0].abs() <= prev && fade[6].abs() < fade[0].abs());
+    }
+    // Resampling 48 kHz -> 44.1 kHz, 96 kHz, and 6-channel surround mapping.
+    for (sr, ch) in [(44_100u32, 2usize), (96_000u32, 6usize)] {
+        let mut ring = AudioRing::new(sr, ch);
+        let mut pcm = Vec::with_capacity(4800 * 2);
+        for i in 0..4800 {
+            let s = sine(i);
+            pcm.push(s);
+            pcm.push(-s);
+        }
+        ring.push_interleaved(&pcm);
+        let mut out = vec![0.0f32; 512 * ch];
+        ring.fill_samples(&mut out, |s| s);
+        assert!(out.chunks(ch).any(|f| f[0].abs() > 0.2));
+        if ch > 2 {
+            assert!(out.chunks(ch).all(|f| f[2..].iter().all(|&s| s == 0.0)));
+        }
     }
 }
