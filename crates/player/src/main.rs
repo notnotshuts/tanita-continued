@@ -1,4 +1,9 @@
-use ::scene::{EffectSpan, EffectTexture, EffectUniform, PixelFormat, SpriteBatch, SpriteCmd};
+mod coop;
+mod gamepad;
+use ::scene::{
+    EffectSpan, EffectTexture, EffectUniform, PixelFormat, PostEffects, PostMode, SpriteBatch,
+    SpriteCmd,
+};
 use macroquad::prelude::*;
 use pyo3::prelude::*;
 use pyo3::types::PyModule;
@@ -6,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 const GAME_W: f32 = 1024.0;
 const GAME_H: f32 = 768.0;
-const UI_FONT_BYTES: &[u8] = include_bytes!("../assets/NotoMono-Regular.ttf");
+const UI_FONT_BYTES: &[u8] = script::UI_FONT_BYTES;
 
 const SPEED_STEPS: [f64; 4] = [0.5, 1.0, 2.0, 4.0];
 
@@ -41,6 +46,12 @@ struct Args {
     crisp: Option<bool>,
     integer_scale: Option<bool>,
     no_auto_pause: bool,
+    hd: Option<bool>,
+    hd_fonts: Option<bool>,
+    ambilight: Option<bool>,
+    shader: Option<PostMode>,
+    coop_host: Option<u16>,
+    coop_join: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,6 +66,10 @@ struct PlayerSettings {
     window_w: Option<u32>,
     window_h: Option<u32>,
     active_slot: u8,
+    ambilight: bool,
+    post_shader: PostMode,
+    hd_fonts: bool,
+    hd_render: bool,
 }
 
 impl Default for PlayerSettings {
@@ -70,6 +85,10 @@ impl Default for PlayerSettings {
             window_w: None,
             window_h: None,
             active_slot: 1,
+            ambilight: true,
+            post_shader: PostMode::Off,
+            hd_fonts: false,
+            hd_render: false,
         }
     }
 }
@@ -82,7 +101,7 @@ impl PlayerSettings {
             None => "auto",
         };
         let mut s = format!(
-            "fullscreen={fs}\nvolume={}\nmuted={}\ncrisp={}\ninteger_scale={}\ndebug_hud={}\nauto_pause={}\nactive_slot={}\n",
+            "fullscreen={fs}\nvolume={}\nmuted={}\ncrisp={}\ninteger_scale={}\ndebug_hud={}\nauto_pause={}\nactive_slot={}\nambilight={}\npost_shader={}\nhd_fonts={}\nhd_render={}\n",
             self.volume.min(100),
             self.muted,
             self.crisp,
@@ -90,6 +109,10 @@ impl PlayerSettings {
             self.debug_hud,
             self.auto_pause,
             self.active_slot.clamp(1, 3),
+            self.ambilight,
+            self.post_shader.as_str(),
+            self.hd_fonts,
+            self.hd_render,
         );
         if let (Some(w), Some(h)) = (self.window_w, self.window_h) {
             s.push_str(&format!("window_w={w}\nwindow_h={h}\n"));
@@ -124,6 +147,10 @@ impl PlayerSettings {
                 "integer_scale" => s.integer_scale = matches!(val, "true" | "1"),
                 "debug_hud" => s.debug_hud = matches!(val, "true" | "1"),
                 "auto_pause" => s.auto_pause = !matches!(val, "false" | "0"),
+                "ambilight" => s.ambilight = !matches!(val, "false" | "0"),
+                "post_shader" => s.post_shader = PostMode::parse(val),
+                "hd_fonts" => s.hd_fonts = matches!(val, "true" | "1"),
+                "hd_render" => s.hd_render = matches!(val, "true" | "1"),
                 "window_w" => {
                     if let Ok(w) = val.parse::<u32>() {
                         s.window_w = Some(w.clamp(640, 3840));
@@ -326,6 +353,29 @@ fn parse_args_from(iter: impl IntoIterator<Item = String>) -> Result<Args, Strin
             "--windowed" => args.fullscreen = Some(false),
             "--crisp" => args.crisp = Some(true),
             "--integer-scale" => args.integer_scale = Some(true),
+            "--hd" => args.hd = Some(true),
+            "--hd-fonts" => args.hd_fonts = Some(true),
+            "--ambilight" => args.ambilight = Some(true),
+            "--shader" => {
+                let v = it.next().ok_or("--shader requires off, cas, or warm")?;
+                args.shader = Some(PostMode::parse(&v));
+            }
+            "--coop-host" => {
+                let port = match it.next() {
+                    Some(v) if !v.starts_with('-') => v
+                        .parse::<u16>()
+                        .map_err(|_| format!("invalid --coop-host port: {v}"))?,
+                    Some(other) => {
+                        return Err(format!("expected port after --coop-host, got {other}"));
+                    }
+                    None => 17777,
+                };
+                args.coop_host = Some(port);
+            }
+            "--coop-join" => {
+                let addr = it.next().ok_or("--coop-join requires HOST:PORT")?;
+                args.coop_join = Some(addr);
+            }
             "--no-auto-pause" => args.no_auto_pause = true,
             "--no-disclaimer" => args.no_disclaimer = true,
             "--bench" => args.bench = true,
@@ -875,6 +925,8 @@ struct DebugHud {
     volume: u8,
     crisp: bool,
     integer_scale: bool,
+    mods_count: usize,
+    coop_status: Option<String>,
 }
 
 impl DebugHud {
@@ -959,6 +1011,12 @@ impl DebugHud {
         }
         if self.integer_scale {
             s.push_str(" | INT");
+        }
+        if self.mods_count > 0 {
+            s.push_str(&format!(" | Mods: {}", self.mods_count));
+        }
+        if let Some(cs) = &self.coop_status {
+            s.push_str(&format!(" | Co-op: {cs}"));
         }
         if self.paused {
             s.push_str(" | PAUSED");
@@ -1054,6 +1112,9 @@ enum MenuAction {
     ToggleFullscreen,
     ToggleCrisp,
     ToggleIntegerScale,
+    ToggleAmbilight,
+    CycleShader,
+    ToggleHdFonts,
     TogglePause,
     SetSpeed(usize),
     SaveSlot(u8),
@@ -1062,6 +1123,7 @@ enum MenuAction {
     ToggleHud,
     ToggleGeom,
     Screenshot,
+    OpenMods,
     OpenSaves,
     OpenScreenshots,
 }
@@ -1077,6 +1139,10 @@ fn draw_engine_menu(
     fullscreen: bool,
     crisp: bool,
     integer_scale: bool,
+    ambilight: bool,
+    post_shader: PostMode,
+    hd_fonts: bool,
+    mods_count: usize,
     paused: bool,
     speed_idx: usize,
     hud_visible: bool,
@@ -1093,8 +1159,8 @@ fn draw_engine_menu(
         dest.h,
         Color::new(0.0, 0.0, 0.0, 0.42),
     );
-    let w = (dest.w - 24.0).clamp(520.0, 700.0);
-    let h = (dest.h - 24.0).clamp(460.0, 520.0);
+    let w = (dest.w - 24.0).clamp(540.0, 720.0);
+    let h = (dest.h - 24.0).clamp(500.0, 560.0);
     let x = dest.x + (dest.w - w) * 0.5;
     let y = dest.y + (dest.h - h) * 0.5;
     draw_rectangle(x, y, w, h, Color::new(0.07, 0.09, 0.13, 0.94));
@@ -1262,7 +1328,61 @@ fn draw_engine_menu(
         action = Some(MenuAction::ToggleIntegerScale);
     }
 
-    ry += 40.0;
+    ry += 38.0;
+    // Remaster row
+    ui_text(
+        font,
+        "Ремастер",
+        px,
+        ry + 18.0,
+        14,
+        Color::new(0.82, 0.90, 1.0, 1.0),
+    );
+    if ui_button(
+        Rect::new(px + 90.0, ry, bw, 28.0),
+        if ambilight {
+            "16:9: Ambilight"
+        } else {
+            "16:9: 4:3 Чёрный"
+        },
+        ambilight,
+        font,
+        mouse,
+        clicked,
+    ) {
+        action = Some(MenuAction::ToggleAmbilight);
+    }
+    let sh_label = match post_shader {
+        PostMode::Off => "Шейдер: Выкл",
+        PostMode::Cas => "Шейдер: CAS",
+        PostMode::Warm => "Шейдер: Тёплый",
+    };
+    if ui_button(
+        Rect::new(px + 90.0 + bw + 8.0, ry, bw, 28.0),
+        sh_label,
+        post_shader != PostMode::Off,
+        font,
+        mouse,
+        clicked,
+    ) {
+        action = Some(MenuAction::CycleShader);
+    }
+    if ui_button(
+        Rect::new(px + 90.0 + (bw + 8.0) * 2.0, ry, bw, 28.0),
+        if hd_fonts {
+            "HD-шрифты: Вкл"
+        } else {
+            "HD-шрифты: Выкл"
+        },
+        hd_fonts,
+        font,
+        mouse,
+        clicked,
+    ) {
+        action = Some(MenuAction::ToggleHdFonts);
+    }
+
+    ry += 38.0;
     // Time row
     ui_text(
         font,
@@ -1472,10 +1592,20 @@ fn draw_engine_menu(
         action = Some(MenuAction::Screenshot);
     }
     ry += 36.0;
-    let fw = (inner_w - 8.0) / 2.0;
+    let fw = (inner_w - 16.0) / 3.0;
     if ui_button(
         Rect::new(px, ry, fw, 28.0),
-        "Открыть папку сейвов",
+        &format!("Моды ({mods_count})"),
+        mods_count > 0,
+        font,
+        mouse,
+        clicked,
+    ) {
+        action = Some(MenuAction::OpenMods);
+    }
+    if ui_button(
+        Rect::new(px + fw + 8.0, ry, fw, 28.0),
+        "Папка сейвов",
         false,
         font,
         mouse,
@@ -1484,8 +1614,8 @@ fn draw_engine_menu(
         action = Some(MenuAction::OpenSaves);
     }
     if ui_button(
-        Rect::new(px + fw + 8.0, ry, fw, 28.0),
-        "Открыть скриншоты",
+        Rect::new(px + (fw + 8.0) * 2.0, ry, fw, 28.0),
+        "Скриншоты",
         false,
         font,
         mouse,
@@ -1978,6 +2108,10 @@ async fn run_player() -> Result<(), Box<dyn std::error::Error>> {
     let mut fullscreen = args.fullscreen.or(settings.fullscreen).unwrap_or(false);
     let mut crisp = args.crisp.unwrap_or(settings.crisp);
     let mut integer_scale = args.integer_scale.unwrap_or(settings.integer_scale);
+    let mut ambilight = args.ambilight.unwrap_or(settings.ambilight);
+    let mut post_shader = args.shader.unwrap_or(settings.post_shader);
+    let mut hd_fonts = args.hd_fonts.unwrap_or(settings.hd_fonts);
+    let hd_render = args.hd.unwrap_or(settings.hd_render);
     let mut muted = settings.muted;
     let mut volume = settings.volume.min(100);
     let mut active_slot = settings.active_slot.clamp(1, 3);
@@ -1993,12 +2127,32 @@ async fn run_player() -> Result<(), Box<dyn std::error::Error>> {
         show_disclaimer(font_ref).await;
     }
     let rt = Runtime::boot(&game_dir)?;
+    let mods_count = Python::attach(|py| rt.session.borrow(py).mod_count());
+    Python::attach(|py| {
+        let _ = rt.t2.call_method1(py, "set_hd_fonts", (hd_fonts,));
+    });
     if let Some(loc) = &args.location {
         rt.jump_to_location(loc)?;
     }
+    let mut coop = if let Some(port) = args.coop_host {
+        Some(coop::CoopSession::host(port)?)
+    } else if let Some(addr) = &args.coop_join {
+        Some(coop::CoopSession::join(addr)?)
+    } else {
+        None
+    };
+    let mut pad = gamepad::Gamepad::default();
+    let mut pad_cursor = (GAME_W * 0.5, GAME_H * 0.5);
+    let mut pad_active = false;
+    let mut post_fx = PostEffects::default();
     #[cfg(feature = "audio")]
     let audio = open_audio();
-    let target = render_target(GAME_W as u32, GAME_H as u32);
+    let mut rt_scale: u32 = if !headless && (hd_render || hd_fonts || mods_count > 0) {
+        2
+    } else {
+        1
+    };
+    let mut target = render_target(GAME_W as u32 * rt_scale, GAME_H as u32 * rt_scale);
     target.texture.set_filter(if crisp {
         FilterMode::Nearest
     } else {
@@ -2201,6 +2355,55 @@ async fn run_player() -> Result<(), Box<dyn std::error::Error>> {
         let unfocused = auto_pause && !headless && !is_app_focused();
         let sim_paused = paused || unfocused || menu_open;
         let raw_dt = (get_frame_time() as f64).clamp(1e-4, 0.1);
+        let pad_in = if headless {
+            gamepad::PadInput::default()
+        } else {
+            pad.poll()
+        };
+        if pad_in.menu_pressed {
+            menu_open = !menu_open;
+            if menu_open {
+                menu_slots = rt.quick_slots();
+                show_mouse(true);
+            }
+        }
+        if pad_in.speed_delta != 0 {
+            speed_idx = step_speed(speed_idx, pad_in.speed_delta);
+        }
+        if pad_in.move_x.abs() > 0.0 || pad_in.move_y.abs() > 0.0 {
+            pad_active = true;
+            pad_cursor.0 =
+                (pad_cursor.0 + pad_in.move_x * 620.0 * raw_dt as f32).clamp(0.0, GAME_W);
+            pad_cursor.1 =
+                (pad_cursor.1 + pad_in.move_y * 620.0 * raw_dt as f32).clamp(0.0, GAME_H);
+        }
+        if let Some(dir) = pad_in.snap_dir {
+            if hotspots_cache.is_empty() {
+                hotspots_cache = rt.hotspots();
+            }
+            if let Some(next_pt) = gamepad::snap_to_hotspot(pad_cursor, dir, &hotspots_cache) {
+                pad_cursor = next_pt;
+                pad_active = true;
+            }
+        }
+        if !menu_open && pad_in.lmb_down {
+            buttons |= 1;
+        }
+        if !menu_open && pad_in.rmb_pressed {
+            buttons |= 2;
+        }
+        let mut eff_pos = if pad_active { pad_cursor } else { (mx, my) };
+        if mouse_delta_position().length_squared() > 0.01 {
+            pad_active = false;
+            eff_pos = (mx, my);
+        }
+        if let Some(c) = &mut coop
+            && let Some((peer_btns, peer_pos)) = c.tick(eff_pos, buttons)
+            && !menu_open
+        {
+            buttons |= peer_btns;
+            eff_pos = peer_pos;
+        }
         if !headless && !fullscreen {
             let cur = (sw.round() as u32, sh.round() as u32);
             if cur != last_win && cur.0 >= 640 && cur.1 >= 480 {
@@ -2232,7 +2435,7 @@ async fn run_player() -> Result<(), Box<dyn std::error::Error>> {
             let sub_dt = (sim_dt / substeps as f64).clamp(1e-4, 0.1);
             let step_start = std::time::Instant::now();
             for _ in 0..substeps {
-                quit = rt.step(sub_dt, mx, my, buttons, &mut batch)?;
+                quit = rt.step(sub_dt, eff_pos.0, eff_pos.1, buttons, &mut batch)?;
                 if quit {
                     break;
                 }
@@ -2275,7 +2478,8 @@ async fn run_player() -> Result<(), Box<dyn std::error::Error>> {
                 q.clear();
             }
         }
-        let tab_held = !menu_open && !headless && is_key_down(KeyCode::Tab);
+        let tab_held =
+            !menu_open && !headless && (is_key_down(KeyCode::Tab) || pad_in.hotspots_held);
         if tab_held {
             hotspots_timer -= raw_dt;
             if !was_tab || hotspots_timer <= 0.0 {
@@ -2285,6 +2489,14 @@ async fn run_player() -> Result<(), Box<dyn std::error::Error>> {
         }
         was_tab = tab_held;
         let sprite_count = batch.sprite_count();
+        debug_hud.mods_count = mods_count;
+        debug_hud.coop_status = coop.as_ref().map(|c| {
+            if c.connected() {
+                format!("{} OK", c.role_label())
+            } else {
+                format!("{} wait", c.role_label())
+            }
+        });
         debug_hud.record(
             raw_dt,
             step_elapsed_ms,
@@ -2305,8 +2517,8 @@ async fn run_player() -> Result<(), Box<dyn std::error::Error>> {
         set_camera(&cam);
         clear_background(BLACK);
         batch.draw_with_effects(
-            GAME_W as u32,
-            GAME_H as u32,
+            GAME_W as u32 * rt_scale,
+            GAME_H as u32 * rt_scale,
             &target,
             elapsed_time,
             sim_dt as f32,
@@ -2350,23 +2562,34 @@ async fn run_player() -> Result<(), Box<dyn std::error::Error>> {
             eprintln!("failed to save screenshot {path}: {err}");
         }
         clear_background(BLACK);
-        draw_texture_ex(
-            &target.texture,
-            dest.x,
-            dest.y,
-            WHITE,
-            DrawTextureParams {
-                dest_size: Some(vec2(dest.w, dest.h)),
-                flip_y: true,
-                ..Default::default()
-            },
-        );
+        if ambilight && !integer_scale && (dest.x > 1.0 || dest.y > 1.0) {
+            post_fx.draw_ambilight(&target.texture, sw, sh);
+        }
+        post_fx.draw_viewport(&target.texture, dest, post_shader);
+        if let Some(c) = &coop
+            && c.connected()
+        {
+            let sx = dest.w / GAME_W;
+            let sy = dest.h / GAME_H;
+            let px = dest.x + c.peer_pos.0 * sx;
+            let py = dest.y + c.peer_pos.1 * sy;
+            draw_circle(px, py, 8.0, Color::new(0.25, 0.88, 1.0, 0.35));
+            draw_circle_lines(px, py, 8.0, 1.8, Color::new(0.28, 0.92, 1.0, 0.95));
+            ui_text(
+                font_ref,
+                "Игрок 2",
+                px + 11.0,
+                py - 4.0,
+                12,
+                Color::new(0.65, 0.96, 1.0, 1.0),
+            );
+        }
         if geom_overlay {
             let geom = rt.debug_geometry();
             draw_geom_overlay(dest, &geom, font_ref);
         }
         if tab_held {
-            draw_hotspots_overlay(dest, &hotspots_cache, font_ref, (mx, my), elapsed_time);
+            draw_hotspots_overlay(dest, &hotspots_cache, font_ref, eff_pos, elapsed_time);
         }
         debug_hud.draw(dest, font_ref);
         if menu_open {
@@ -2381,6 +2604,10 @@ async fn run_player() -> Result<(), Box<dyn std::error::Error>> {
                 fullscreen,
                 crisp,
                 integer_scale,
+                ambilight,
+                post_shader,
+                hd_fonts,
+                mods_count,
                 paused,
                 speed_idx,
                 debug_hud.visible,
@@ -2426,6 +2653,39 @@ async fn run_player() -> Result<(), Box<dyn std::error::Error>> {
                         integer_scale = !integer_scale;
                         settings.integer_scale = integer_scale;
                         save_prefs(&settings);
+                    }
+                    MenuAction::ToggleAmbilight => {
+                        ambilight = !ambilight;
+                        settings.ambilight = ambilight;
+                        save_prefs(&settings);
+                    }
+                    MenuAction::CycleShader => {
+                        post_shader = post_shader.next();
+                        settings.post_shader = post_shader;
+                        save_prefs(&settings);
+                    }
+                    MenuAction::ToggleHdFonts => {
+                        hd_fonts = !hd_fonts;
+                        settings.hd_fonts = hd_fonts;
+                        save_prefs(&settings);
+                        Python::attach(|py| {
+                            let _ = rt.t2.call_method1(py, "set_hd_fonts", (hd_fonts,));
+                        });
+                        let want = if !headless && (hd_render || hd_fonts || mods_count > 0) {
+                            2
+                        } else {
+                            1
+                        };
+                        if want != rt_scale {
+                            rt_scale = want;
+                            target =
+                                render_target(GAME_W as u32 * rt_scale, GAME_H as u32 * rt_scale);
+                            target.texture.set_filter(if crisp {
+                                FilterMode::Nearest
+                            } else {
+                                FilterMode::Linear
+                            });
+                        }
                     }
                     MenuAction::TogglePause => paused = !paused,
                     MenuAction::SetSpeed(i) => speed_idx = i.min(SPEED_STEPS.len() - 1),
@@ -2488,6 +2748,7 @@ async fn run_player() -> Result<(), Box<dyn std::error::Error>> {
                             Err(err) => toast = Some((format!("Ошибка скриншота: {err}"), 2.5)),
                         }
                     }
+                    MenuAction::OpenMods => open_folder(&game_dir.join("Mods")),
                     MenuAction::OpenSaves => {
                         if let Some(p) = profile_dir() {
                             open_folder(&p);
@@ -2620,6 +2881,10 @@ fn settings_args_and_icon() {
         window_w: Some(1280),
         window_h: Some(960),
         active_slot: 2,
+        ambilight: false,
+        post_shader: PostMode::Warm,
+        hd_fonts: true,
+        hd_render: true,
     };
     assert_eq!(PlayerSettings::from_ini(&orig.to_ini()), orig);
     assert_eq!(

@@ -15,6 +15,19 @@ _videos = _weakref.WeakSet()
 _UPDATE_STACK = []
 _NO_DYN = object()
 _last_debug_path = []
+_mod_dirs = []
+_hd_fonts = False
+
+
+def set_mod_dirs(dirs):
+    global _mod_dirs
+    _mod_dirs = [str(d) for d in dirs]
+    session.set_mod_dirs(_mod_dirs)
+
+
+def set_hd_fonts(enabled):
+    global _hd_fonts
+    _hd_fonts = bool(enabled)
 
 
 def mix_audio(frames):
@@ -117,6 +130,15 @@ def _resolve_ci(base, rel_parts):
 def _resolve_path(path):
     raw = str(path).replace("\\", "/")
     p = _Path(raw)
+    if not p.is_absolute():
+        parts = raw.split("/")
+        for m in reversed(_mod_dirs):
+            cand = _Path(m) / p
+            if cand.exists():
+                return cand
+            ci = _resolve_ci(m, parts)
+            if ci is not None:
+                return ci
     if p.exists():
         return p
     root = session.game_root
@@ -967,10 +989,10 @@ class _ArchiveFrames:
         key = (self.directory, index, self.kind)
         item = _ARCHIVE_CACHE.get(key)
         if item is None:
-            w, h, _, _, fmt, data = _archive_texture_raw(session, self.directory, index, self.kind)
+            w, h, bw, bh, fmt, data, is_mod = _archive_texture_hd(session, self.directory, index, self.kind)
             if len(data) > _ARCHIVE_IMAGE_LIMIT:
                 raise ValueError("frame exceeds 64 MiB")
-            item = (w, h, data, _alloc_tex_id(), fmt)
+            item = (w, h, data, _alloc_tex_id(), fmt, (bw, bh) if is_mod else None)
             _ARCHIVE_CACHE.put(key, item, min(_ARCHIVE_GLOBAL_BUDGET, _ARCHIVE_IMAGE_LIMIT))
         self.image = item
         self.index = index
@@ -1102,7 +1124,7 @@ class Sequence:
             if index in seen:
                 images.append(seen[index])
                 continue
-            w, h, bw, bh, fmt, data = _archive_texture_raw(session, dir_hash, index, kind)
+            w, h, bw, bh, fmt, data, is_mod = _archive_texture_hd(session, dir_hash, index, kind)
             if first_bounds is None:
                 first_bounds = (bw, bh)
             total += len(data)
@@ -1113,11 +1135,15 @@ class Sequence:
                     budget = min(_ARCHIVE_GLOBAL_BUDGET, _ARCHIVE_IMAGE_LIMIT)
                     for idx, cached in seen.items():
                         _ARCHIVE_CACHE.put((dir_hash, idx, kind), cached, budget)
-                    _ARCHIVE_CACHE.put((dir_hash, index, kind), (w, h, data, _alloc_tex_id(), fmt), budget)
+                    _ARCHIVE_CACHE.put(
+                        (dir_hash, index, kind),
+                        (w, h, data, _alloc_tex_id(), fmt, (bw, bh) if is_mod else None),
+                        budget,
+                    )
                 self._images = _ArchiveFrames(self.frames, dir_hash, kind)
                 self.bounding_box = vec2(*first_bounds)
                 return
-            item = (w, h, data, _alloc_tex_id(), fmt)
+            item = (w, h, data, _alloc_tex_id(), fmt, (bw, bh) if is_mod else None)
             seen[index] = item
             images.append(item)
         self._images = tuple(images)
@@ -1145,30 +1171,40 @@ class Sequence:
         if not 0 <= f < len(imgs):
             return None
         img = imgs[f]
-        if len(img) == 5:
+        n = len(img)
+        if n == 6:
             return img
-        if len(img) == 4:
-            return (*img, 0)
-        return (*img, 0, 0)
+        if n == 5:
+            return (*img, None)
+        if n == 4:
+            return (*img, 0, None)
+        return (*img, 0, 0, None)
 
     def _submit(self, image, owner, position=None, yuv=False):
         n = len(image)
-        if n == 5:
+        if n == 6:
+            w, h, rgba, tex_id, fmt, draw_size = image
+        elif n == 5:
             w, h, rgba, tex_id, fmt = image
+            draw_size = None
         elif n == 4:
             w, h, rgba, tex_id = image
             fmt = 1 if yuv else 0
+            draw_size = None
         else:
             w, h, rgba = image
             tex_id = 0
             fmt = 1 if yuv else 0
+            draw_size = None
         bb = self.bounding_box
         # DDS padding belongs to the texture quad, not to the hit box.
         quad = self._corners(bb.x, bb.y, owner, position)
         self._quad = quad
         opacity = self.opacity
         if self.visible and opacity > 0:
-            if (w, h) != (bb.x, bb.y):
+            if draw_size is not None:
+                quad = self._corners(draw_size[0], draw_size[1], owner, position)
+            elif (w, h) != (bb.x, bb.y):
                 quad = self._corners(w, h, owner, position)
             session._draw(rgba, (w, h), quad, opacity, self.layer, yuv, tex_id, None, fmt)
 
@@ -1904,8 +1940,8 @@ class LayerImage(GameObject):
             key = (dir_hash, None, kind)
             cached = _ARCHIVE_CACHE.get(key)
             if cached is None:
-                w, h, bw, bh, fmt, data = _archive_texture_raw(session, dir_hash, None, kind)
-                item = (w, h, data, _alloc_tex_id(), fmt)
+                w, h, bw, bh, fmt, data, is_mod = _archive_texture_hd(session, dir_hash, None, kind)
+                item = (w, h, data, _alloc_tex_id(), fmt, (bw, bh) if is_mod else None)
                 _ARCHIVE_CACHE.put(key, item, min(_ARCHIVE_GLOBAL_BUDGET, _ARCHIVE_IMAGE_LIMIT))
                 _ARCHIVE_CACHE._bounds[key] = (bw, bh)
             else:
@@ -1943,8 +1979,15 @@ class LayerImage(GameObject):
 _text_viewport = None
 
 
+_HD_FONT_COLORS = {
+    4116451600: (250, 232, 220, 255),
+    4097831392: (62, 146, 62, 255),
+    644593111: (66, 108, 158, 255),
+}
+
+
 class TextRenderObject(GameObject):
-    __slots__ = ("_sequence", "_atlas", "_glyphs", "_widths", "_codes", "_width", "_center_align")
+    __slots__ = ("_sequence", "_atlas", "_glyphs", "_widths", "_codes", "_width", "_center_align", "_font_hash", "_hd_cache")
 
     def __init__(self):
         super().__init__()
@@ -1955,6 +1998,8 @@ class TextRenderObject(GameObject):
         self._codes = b""
         self._width = 0.0
         self._center_align = False
+        self._font_hash = 0
+        self._hd_cache = None
 
     @property
     def sequence(self):
@@ -1967,6 +2012,7 @@ class TextRenderObject(GameObject):
         self._widths = widths + [0] * (256 - len(widths))
         if _is_archive_id(directory_path):
             dir_hash = _resolve_dir_hash(directory_path.path)
+            self._font_hash = dir_hash
             kind = int(directory_path.kind)
             font_key = ("archive", dir_hash, kind, tuple(widths))
             cached = _FONT_CACHE.get(font_key)
@@ -1987,6 +2033,7 @@ class TextRenderObject(GameObject):
                 if not first_bounds[0]:
                     first_bounds = (bw, bh)
         else:
+            self._font_hash = 0
             directory = _resolve_path(directory_path.path if isinstance(directory_path, ResourceId) else directory_path)
             font_key = ("file", str(directory), tuple(widths))
             cached = _FONT_CACHE.get(font_key)
@@ -2058,6 +2105,7 @@ class TextRenderObject(GameObject):
             self._codes = text.split(b"\0", 1)[0]
         else:
             self._codes = str(text).split("\0", 1)[0].encode("cp1251", "replace")
+        self._hd_cache = None
 
     def setTextWidth(self, width):
         w = float(width)
@@ -2083,25 +2131,47 @@ class TextRenderObject(GameObject):
             self.end_update()
 
     def _draw_text(self, seq):
-        # T2 applies glyph advances along the screen X axis after transforming
-        # the origin. Keep the actual texture bounds for partial visibility.
         codes = self._codes
         widths = self._widths
-        total = sum(widths[c] for c in codes)
-        align = 0.0
-        if self._center_align and self._width * 0.75 < total < self._width:
-            align = (self._width - total) / len(codes)
         pos = seq.position
         px, py = pos.x, pos.y
         bb = seq.bounding_box
         bw, bh = bb.x, bb.y
         seq._quad = self._world_points_xy(((px, py), (px + bw, py), (px + bw, py + bh), (px, py + bh)))
-        hflip, vflip = seq.horizontal_flip, seq.vertical_flip
         opacity, layer = seq.opacity, seq.layer
+        draw = session._draw
+        if _hd_fonts:
+            # Strip leading invisible 0x95 spacer bytes used by Task Board centering.
+            lead = 0
+            while lead < len(codes) and codes[lead] == 149:
+                lead += 1
+            body = codes[lead:].decode("cp1251", "replace")
+            if not body.strip():
+                return
+            lead_x = lead * widths[149]
+            color = _HD_FONT_COLORS.get(self._font_hash, (245, 240, 230, 255))
+            key = (body, color)
+            cached = self._hd_cache
+            if cached is None or cached[0] != key:
+                rw, rh, rgba = _rasterize_hd_text(body, color, 34.0)
+                cached = (key, rw, rh, rgba, _alloc_tex_id())
+                self._hd_cache = cached
+            _, rw, rh, rgba, tid = cached
+            lw, lh = rw * 0.5, rh * 0.5
+            x0, y0 = px + lead_x, py + 3.0
+            quad = self._world_points_xy(((x0, y0), (x0 + lw, y0), (x0 + lw, y0 + lh), (x0, y0 + lh)))
+            draw(rgba, (rw, rh), quad, opacity, layer, False, tid, None, 0)
+            return
+        # T2 applies glyph advances along the screen X axis after transforming
+        # the origin. Keep the actual texture bounds for partial visibility.
+        total = sum(widths[c] for c in codes)
+        align = 0.0
+        if self._center_align and self._width * 0.75 < total < self._width:
+            align = (self._width - total) / len(codes)
+        hflip, vflip = seq.horizontal_flip, seq.vertical_flip
         aw, ah, atlas_rgba, atlas_id = self._atlas
         glyphs = self._glyphs
         viewport = _text_viewport
-        draw = session._draw
         quads = {}
         offset = 0.0
         for c in codes:
@@ -2132,6 +2202,7 @@ class TextRenderObject(GameObject):
         self._sequence = None
         self._atlas = None
         self._glyphs = {}
+        self._hd_cache = None
         super()._release()
 
 

@@ -773,10 +773,10 @@ assert not _hits_rect(detour, 22, 24, 6, 24)
 from unittest.mock import patch
 
 def sample_texture(session, directory, index, kind):
-    return 2, 1, 1, 1, 0, bytes([index]) * 8
+    return 2, 1, 1, 1, 0, bytes([index]) * 8, False
 
 with patch.object(t, "_ARCHIVE_IMAGE_LIMIT", 8), patch.object(
-    t, "_archive_texture_raw", side_effect=sample_texture
+    t, "_archive_texture_hd", side_effect=sample_texture
 ) as decode:
     clip = t.Sequence("sample", [0, 1, 1, 2])
     clip.load_archive(t.ResourceId(1, 1))

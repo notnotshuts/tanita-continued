@@ -153,6 +153,8 @@ pub struct Sound {
     group: usize,
     volume: i32,
     pan: i32,
+    env_gain: f32,
+    fading_out: bool,
 }
 
 fn new_sound(py: Python<'_>, source: Source, music: bool) -> PyResult<Sound> {
@@ -166,6 +168,8 @@ fn new_sound(py: Python<'_>, source: Source, music: bool) -> PyResult<Sound> {
         group: usize::from(music),
         volume: 0,
         pan: 0,
+        env_gain: 1.0,
+        fading_out: false,
     })
 }
 
@@ -189,6 +193,10 @@ pub fn _load_archive_sound(
     frame: Option<u32>,
     music: bool,
 ) -> PyResult<Sound> {
+    if let Some(mod_path) = session.find_mod_sound(directory, frame) {
+        let voice = py.detach(|| media::voice_from_path(&mod_path, 0.))?;
+        return new_sound(py, Source::Buffered(voice), music);
+    }
     let archive = session
         .archive
         .as_ref()
@@ -271,7 +279,7 @@ impl Sound {
     }
     #[getter]
     fn is_playing(&self) -> bool {
-        self.source.is_playing()
+        !self.fading_out && self.source.is_playing()
     }
     #[getter]
     fn is_over(&self) -> bool {
@@ -279,12 +287,24 @@ impl Sound {
     }
     fn play(&mut self) {
         self.queued = true;
+        if self.group == 1 && (!self.source.is_playing() || self.fading_out) {
+            self.env_gain = 0.0;
+        }
+        self.fading_out = false;
         self.source.play()
     }
     fn stop(&mut self) {
-        self.source.stop()
+        if self.group == 1 && self.source.is_playing() && !self.fading_out {
+            self.fading_out = true;
+        } else {
+            self.fading_out = false;
+            self.env_gain = 1.0;
+            self.source.stop()
+        }
     }
     fn rewind(&mut self) {
+        self.fading_out = false;
+        self.env_gain = 1.0;
         self.source.rewind()
     }
     #[pyo3(signature=(world_pos=None))]
@@ -299,11 +319,25 @@ impl Sound {
             self.queued = false;
             return;
         }
-        if !self.queued && !self.prolonged {
+        if !self.queued && !self.prolonged && !self.fading_out {
             self.rewind();
             return;
         }
         self.queued = false;
+        if self.group == 1 {
+            let step = (out.len() as f32 / media::RATE as f32) / 0.25;
+            if self.fading_out {
+                self.env_gain = (self.env_gain - step).max(0.0);
+                if self.env_gain <= 0.001 {
+                    self.fading_out = false;
+                    self.env_gain = 1.0;
+                    self.source.stop();
+                    return;
+                }
+            } else if self.env_gain < 1.0 {
+                self.env_gain = (self.env_gain + step).min(1.0);
+            }
+        }
         let (distance, offset) = if self.nonpositionable {
             (1., 0.)
         } else {
@@ -316,7 +350,7 @@ impl Sound {
             (512. / dx.hypot(dy).max(512.), dx / 1024.)
         };
         let pan = (self.pan as f32 / 100. + offset).clamp(-1., 1.);
-        let gain = self.volume as f32 / 100. * distance;
+        let gain = self.volume as f32 / 100. * distance * self.env_gain;
         self.source.add_to(out, pan, gain, levels[self.group]);
     }
 }

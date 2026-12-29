@@ -1945,8 +1945,9 @@ class _ZipPy24Loader(_abc.Loader):
 
 
 class _ScriptsPakFinder(_abc.MetaPathFinder):
-    def __init__(self, zip_paths):
+    def __init__(self, zip_paths, mod_dirs=()):
         self._zips = []
+        self._mod_dirs = [_Path(d) for d in mod_dirs]
         self._index = {}
         for zp in zip_paths:
             p = _Path(zp)
@@ -1965,7 +1966,27 @@ class _ScriptsPakFinder(_abc.MetaPathFinder):
                     mod = norm.replace("/", ".")
                     self._index.setdefault(mod, (zf, name, False))
 
+    def _find_mod_script(self, fullname):
+        rel = fullname.replace(".", "/")
+        for m in reversed(self._mod_dirs):
+            base = m / "Scripts"
+            pkg = base / rel / "__init__.py"
+            if pkg.is_file():
+                return pkg, True
+            mod = base / (rel + ".py")
+            if mod.is_file():
+                return mod, False
+        return None
+
     def find_spec(self, fullname, path, target=None):
+        mod_hit = self._find_mod_script(fullname)
+        if mod_hit is not None:
+            mod_path, is_pkg = mod_hit
+            return _util.spec_from_file_location(
+                fullname,
+                str(mod_path),
+                submodule_search_locations=[str(mod_path.parent)] if is_pkg else None,
+            )
         hit = self._index.get(fullname)
         if hit is None:
             for extra in _sys.path:
@@ -2368,13 +2389,48 @@ def collect_hotspots():
     return out
 
 
+_LOADED_MODS = []
+
+
+def discover_mods(game_dir):
+    import os as _os
+    roots = [_Path(game_dir) / "Mods"]
+    appdata = _os.environ.get("APPDATA")
+    if appdata:
+        roots.append(_Path(appdata) / "Mods")
+    found = []
+    for base in roots:
+        if not base.is_dir():
+            continue
+        for entry in sorted(base.iterdir(), key=lambda p: p.name.lower()):
+            if entry.is_dir() and not entry.name.startswith((".", "_")):
+                found.append(str(entry.resolve()))
+    return found
+
+
+def list_mods():
+    return [_Path(p).name for p in _LOADED_MODS]
+
+
 def jump_to_location(name):
     world = _sys.modules.get("Lib.World")
+    core = _sys.modules.get("Lib.World.Core")
     runtime = getattr(world, "_engine", None)
     load = getattr(runtime, "load_location", None)
     if not callable(load):
         raise RuntimeError("engine.load_location unavailable")
+    msgs = getattr(core, "messages", None)
+    if msgs is not None and not str(name).startswith(("Launcher", "Interface_")):
+        try:
+            msgs.send("MainMenu", "Hide")
+        except Exception:
+            pass
     load(name)
+    if msgs is not None and not str(name).startswith(("Launcher", "Interface_")):
+        try:
+            msgs.send("Tray", "Enable")
+        except Exception:
+            pass
 
 
 def collect_debug_geometry():
@@ -2457,10 +2513,14 @@ def boot_game(game_dir):
     # The game draws its own cursor unless a script requests the OS pointer.
     Tanita2.show_cursor(False)
     Tanita2.session.set_game_root(str(root))
+    mods = discover_mods(root)
+    global _LOADED_MODS
+    _LOADED_MODS = list(mods)
+    Tanita2.set_mod_dirs(mods)
     Tanita2.mount_archive(str(data_dir))
     pak_paths = [data_dir / f"Scripts{i}.pak" for i in (2, 3, 4)]
     _sys.meta_path[:] = [f for f in _sys.meta_path if not isinstance(f, _ScriptsPakFinder)]
-    _sys.meta_path.insert(0, _ScriptsPakFinder(pak_paths))
+    _sys.meta_path.insert(0, _ScriptsPakFinder(pak_paths, mods))
     conf = _parse_config(root)
     import importlib as _importlib
     Lib = _importlib.import_module("Lib")

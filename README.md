@@ -18,8 +18,9 @@
 
 1. Скачайте `TanitaContinued.exe` из [последнего релиза](https://github.com/notnotshuts/tanita-continued/releases/latest).
 2. Положите файл в папку установленной игры рядом с `anotherworld.exe` и запустите (либо выберите папку игры при первом запуске; путь запомнится).
-3. Горячие клавиши: `F1` — меню движка, `Tab` (удерж.) — подсветка активных зон, `F2` — FPS/ms/RAM/локация, `F3`/`F4` — пауза и шаг кадра, `F5`/`Shift+F5` — быстрый слот/восстановление (3 слота + автобэкап `.bak`), `F6`/`F7` — скорость (`0.5x–4x`), `F8` — звук, `-`/`+` — громкость, `F9` — регионы/пути, `F10` — сглаживание (Smooth/Crisp), `F11`/`Alt+Enter` — полный экран (`windowed` берётся из `config.info`), `F12` — скриншот PNG.
-4. Флаги: `--location LocationXX`, `--fps-cap N`, `--crisp`, `--integer-scale`, `--no-auto-pause`, `--no-disclaimer`, `--fullscreen`/`--windowed`. Повторный запуск мгновенный (кэш в `%LOCALAPPDATA%\Tanita Continued\runtime`); сохранения, `player.ini` и логи хранятся в `%APPDATA%\Tanita Continued`.
+3. Горячие клавиши: `F1` — меню движка/ремастера, `Tab` (удерж.) — подсветка активных зон, `F2` — FPS/ms/RAM/локация/моды/кооп, `F3`/`F4` — пауза и шаг кадра, `F5`/`Shift+F5` — быстрый слот/восстановление (3 слота + `.bak`), `F6`/`F7` — скорость (`0.5x–4x`), `F8` — звук, `-`/`+` — громкость, `F9` — регионы/пути, `F10` — сглаживание (Smooth/Crisp), `F11`/`Alt+Enter` — полный экран, `F12` — скриншот PNG.
+4. **Ремастер и моды (`Mods/`):** положите мод в `<папка_игры>/Mods/<имя>/` или `%APPDATA%\Tanita Continued\Mods/<имя>/` (`Textures/<hash_hex>/<frame>.png|.dds`, `Sounds/<hash_hex>/<frame>.ogg|.wav`, `Music/`, `Video/`, `Scripts/`). Экспорт текстур для апскейла: `tanita-inspect export-textures "<Data>" "<out>"`.
+5. **Кооператив, геймпад и флаги:** `--coop-host 17777` / `--coop-join IP:17777` (второй курсор и совместные клики по LAN/UDP), `--hd`, `--hd-fonts`, `--ambilight`, `--shader off|cas|warm`, `--location LocationXX`, `--fps-cap N`, `--crisp`, `--integer-scale`, `--no-auto-pause`, `--no-disclaimer`. Геймпад (XInput / Linux `js0`): левый стик — курсор, крестовина — прыжок по хотспотам, `A` — клик, `B` — правый клик/`Esc`, `Y` — хотспоты, `Start` — меню, `LB/RB` — скорость.
 
 ## Linux
 

@@ -141,6 +141,160 @@ impl Renderer {
         gl_use_default_material();
     }
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PostMode {
+    #[default]
+    Off,
+    Cas,
+    Warm,
+}
+
+impl PostMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Off => Self::Cas,
+            Self::Cas => Self::Warm,
+            Self::Warm => Self::Off,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Cas => "cas",
+            Self::Warm => "warm",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.to_ascii_lowercase().as_str() {
+            "cas" | "sharp" => Self::Cas,
+            "warm" | "remaster" => Self::Warm,
+            _ => Self::Off,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct PostEffects {
+    ambilight: Option<Material>,
+    ambilight_failed: bool,
+    cas: Option<Material>,
+    cas_failed: bool,
+}
+
+impl PostEffects {
+    fn ensure_ambilight(&mut self) -> Option<&Material> {
+        if self.ambilight.is_none() && !self.ambilight_failed {
+            match load_material(
+                ShaderSource::Glsl {
+                    vertex: include_str!("screen.vert"),
+                    fragment: include_str!("ambilight.frag"),
+                },
+                MaterialParams {
+                    uniforms: vec![UniformDesc::new("u_texel_size", UniformType::Float2)],
+                    ..Default::default()
+                },
+            ) {
+                Ok(m) => self.ambilight = Some(m),
+                Err(e) => {
+                    eprintln!("ambilight shader disabled: {e}");
+                    self.ambilight_failed = true;
+                }
+            }
+        }
+        self.ambilight.as_ref()
+    }
+
+    fn ensure_cas(&mut self) -> Option<&Material> {
+        if self.cas.is_none() && !self.cas_failed {
+            match load_material(
+                ShaderSource::Glsl {
+                    vertex: include_str!("screen.vert"),
+                    fragment: include_str!("cas.frag"),
+                },
+                MaterialParams {
+                    uniforms: vec![
+                        UniformDesc::new("u_texel_size", UniformType::Float2),
+                        UniformDesc::new("u_sharpness", UniformType::Float1),
+                        UniformDesc::new("u_warm", UniformType::Float1),
+                    ],
+                    ..Default::default()
+                },
+            ) {
+                Ok(m) => self.cas = Some(m),
+                Err(e) => {
+                    eprintln!("cas shader disabled: {e}");
+                    self.cas_failed = true;
+                }
+            }
+        }
+        self.cas.as_ref()
+    }
+
+    pub fn draw_ambilight(&mut self, tex: &Texture2D, sw: f32, sh: f32) {
+        let Some(mat) = self.ensure_ambilight() else {
+            return;
+        };
+        let texel = (1.0 / tex.width().max(1.0), 1.0 / tex.height().max(1.0));
+        mat.set_uniform("u_texel_size", texel);
+        gl_use_material(mat);
+        draw_texture_ex(
+            tex,
+            0.0,
+            0.0,
+            WHITE,
+            DrawTextureParams {
+                dest_size: Some(vec2(sw, sh)),
+                flip_y: true,
+                ..Default::default()
+            },
+        );
+        gl_use_default_material();
+    }
+
+    pub fn draw_viewport(&mut self, tex: &Texture2D, dest: Rect, mode: PostMode) {
+        if mode != PostMode::Off
+            && let Some(mat) = self.ensure_cas()
+        {
+            let texel = (1.0 / tex.width().max(1.0), 1.0 / tex.height().max(1.0));
+            let (sharp, warm) = match mode {
+                PostMode::Cas => (0.75f32, 0.0f32),
+                PostMode::Warm => (0.55f32, 1.0f32),
+                PostMode::Off => (0.0, 0.0),
+            };
+            mat.set_uniform("u_texel_size", texel);
+            mat.set_uniform("u_sharpness", sharp);
+            mat.set_uniform("u_warm", warm);
+            gl_use_material(mat);
+            draw_texture_ex(
+                tex,
+                dest.x,
+                dest.y,
+                WHITE,
+                DrawTextureParams {
+                    dest_size: Some(vec2(dest.w, dest.h)),
+                    flip_y: true,
+                    ..Default::default()
+                },
+            );
+            gl_use_default_material();
+            return;
+        }
+        draw_texture_ex(
+            tex,
+            dest.x,
+            dest.y,
+            WHITE,
+            DrawTextureParams {
+                dest_size: Some(vec2(dest.w, dest.h)),
+                flip_y: true,
+                ..Default::default()
+            },
+        );
+    }
+}
+
 pub fn follow(current: Vec2, goal: Vec2, dt: f32) -> Vec2 {
     current.lerp(goal, 1. - (-dt.max(0.) * 4.).exp())
 }

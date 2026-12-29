@@ -312,8 +312,8 @@ def compile_windows_resource(stage: Path, target: str) -> Path | None:
     rc_file.write_text(
         f'1 ICON "{ico_esc}"\n'
         "1 VERSIONINFO\n"
-        "FILEVERSION 0,1,5,0\n"
-        "PRODUCTVERSION 0,1,5,0\n"
+        "FILEVERSION 0,2,0,0\n"
+        "PRODUCTVERSION 0,2,0,0\n"
         "FILEFLAGSMASK 0x3fL\n"
         "FILEFLAGS 0x0L\n"
         "FILEOS 0x40004L\n"
@@ -325,9 +325,9 @@ def compile_windows_resource(stage: Path, target: str) -> Path | None:
         '    BLOCK "040904B0"\n'
         "    BEGIN\n"
         '      VALUE "FileDescription", "Tanita Continued"\n'
-        '      VALUE "FileVersion", "0.1.5"\n'
+        '      VALUE "FileVersion", "0.2.0"\n'
         '      VALUE "ProductName", "Tanita Continued"\n'
-        '      VALUE "ProductVersion", "0.1.5"\n'
+        '      VALUE "ProductVersion", "0.2.0"\n'
         '      VALUE "InternalName", "TanitaContinued"\n'
         '      VALUE "OriginalFilename", "TanitaContinued.exe"\n'
         "    END\n"

@@ -4,7 +4,9 @@ mod sound;
 use game::{Game, Region, vec2};
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyModule};
 pub use sound::mix_audio_from_iter;
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, path::PathBuf, sync::Arc, sync::OnceLock, time::Duration};
+
+pub const UI_FONT_BYTES: &[u8] = include_bytes!("../assets/NotoMono-Regular.ttf");
 #[pyclass(name = "vec2", module = "Tanita2", get_all, set_all, from_py_object)]
 #[derive(Clone, Copy, PartialEq)]
 struct Vector {
@@ -140,7 +142,8 @@ pub struct Session {
     effect_stack: Vec<ScriptEffectSpan>,
     pub(crate) archive: Option<Arc<resources::Archive>>,
     shader_cache: HashMap<(String, String, Vec<String>), Option<String>>,
-    game_root: Option<std::path::PathBuf>,
+    game_root: Option<PathBuf>,
+    mod_dirs: Vec<PathBuf>,
     cursor_visible: bool,
     cursor_accel: [f32; 2],
     screenshot: Option<(String, u32, u32)>,
@@ -158,6 +161,7 @@ impl Default for Session {
             archive: None,
             shader_cache: HashMap::new(),
             game_root: None,
+            mod_dirs: Vec::new(),
             cursor_visible: true,
             cursor_accel: [1.0, 1.0],
             screenshot: None,
@@ -172,6 +176,41 @@ impl Session {
     }
     pub fn quit_requested(&self) -> bool {
         self.quit
+    }
+    pub fn mod_count(&self) -> usize {
+        self.mod_dirs.len()
+    }
+    pub(crate) fn find_mod_asset(
+        &self,
+        subdir: &str,
+        directory: u32,
+        frame: Option<u32>,
+        exts: &[&str],
+    ) -> Option<PathBuf> {
+        let hex = format!("{directory:08x}");
+        let dec = format!("{directory}");
+        let stem = match frame {
+            Some(f) => format!("{f}"),
+            None => "single".into(),
+        };
+        for m in self.mod_dirs.iter().rev() {
+            for folder in [&hex, &dec] {
+                let base = m.join(subdir).join(folder);
+                for ext in exts {
+                    let p = base.join(format!("{stem}.{ext}"));
+                    if p.is_file() {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+        None
+    }
+    pub(crate) fn find_mod_texture(&self, directory: u32, frame: Option<u32>) -> Option<PathBuf> {
+        self.find_mod_asset("Textures", directory, frame, &["png", "dds"])
+    }
+    pub(crate) fn find_mod_sound(&self, directory: u32, frame: Option<u32>) -> Option<PathBuf> {
+        self.find_mod_asset("Sounds", directory, frame, &["ogg", "wav"])
     }
     pub(crate) fn load_archive(
         &self,
@@ -216,7 +255,17 @@ impl Session {
         self.shader_cache.clear();
     }
     fn set_game_root(&mut self, dir: &str) {
-        self.game_root = Some(std::path::PathBuf::from(dir));
+        self.game_root = Some(PathBuf::from(dir));
+    }
+    fn set_mod_dirs(&mut self, dirs: Vec<String>) {
+        self.mod_dirs = dirs.into_iter().map(PathBuf::from).collect();
+    }
+    #[getter]
+    fn mod_dirs(&self) -> Vec<String> {
+        self.mod_dirs
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect()
     }
     #[getter]
     fn game_root(&self) -> Option<String> {
@@ -326,13 +375,15 @@ impl Session {
             if img.is_none() {
                 return Ok(());
             }
-            let (w, h, bytes, tex_id, fmt_code): (
+            type SeqTex<'a> = (
                 u16,
                 u16,
-                Bound<'_, pyo3::types::PyBytes>,
+                Bound<'a, pyo3::types::PyBytes>,
                 u64,
                 u8,
-            ) = img.extract()?;
+                Option<(f32, f32)>,
+            );
+            let (w, h, bytes, tex_id, fmt_code, _draw_size): SeqTex<'_> = img.extract()?;
             let format = PixelFormat::from_code(fmt_code)?;
             if format.expected_len(w, h) != Some(bytes.as_bytes().len()) {
                 return Err(PyValueError::new_err("invalid effect texture"));
@@ -663,6 +714,140 @@ fn _archive_texture_raw<'py>(
         pyo3::types::PyBytes::new(py, &tex.pixels),
     ))
 }
+type HdTexResult<'py> = PyResult<(
+    u32,
+    u32,
+    u32,
+    u32,
+    u8,
+    Bound<'py, pyo3::types::PyBytes>,
+    bool,
+)>;
+#[pyfunction]
+#[pyo3(signature=(session, directory, frame, kind))]
+fn _archive_texture_hd<'py>(
+    py: Python<'py>,
+    session: &Session,
+    directory: u32,
+    frame: Option<u32>,
+    kind: u32,
+) -> HdTexResult<'py> {
+    if let Some(mod_path) = session.find_mod_texture(directory, frame) {
+        let orig_bounds = session
+            .load_archive(directory, frame, kind)
+            .ok()
+            .and_then(|b| resources::texture_bounds(&b).ok())
+            .map(|[_, _, bw, bh]| (bw, bh));
+        let bytes = resources::direct(mod_path.to_string_lossy().as_ref())?;
+        if let Some(c) = resources::compressed_dds(&bytes)? {
+            let (bw, bh) = orig_bounds.unwrap_or((c.bounds[0], c.bounds[1]));
+            return Ok((
+                c.width,
+                c.height,
+                bw,
+                bh,
+                c.format as u8,
+                pyo3::types::PyBytes::new(py, &c.data),
+                true,
+            ));
+        }
+        let tex = resources::texture(&bytes)?;
+        let (bw, bh) = orig_bounds.unwrap_or((tex.bounds[0], tex.bounds[1]));
+        return Ok((
+            tex.pixels.width(),
+            tex.pixels.height(),
+            bw,
+            bh,
+            0u8,
+            pyo3::types::PyBytes::new(py, &tex.pixels),
+            true,
+        ));
+    }
+    let (w, h, bw, bh, fmt, data) = _archive_texture_raw(py, session, directory, frame, kind)?;
+    Ok((w, h, bw, bh, fmt, data, false))
+}
+#[pyfunction]
+fn _rasterize_hd_text<'py>(
+    py: Python<'py>,
+    text: &str,
+    rgba: [u8; 4],
+    px_size: f32,
+) -> PyResult<(u32, u32, Bound<'py, pyo3::types::PyBytes>)> {
+    static FONT: OnceLock<fontdue::Font> = OnceLock::new();
+    let font = FONT.get_or_init(|| {
+        fontdue::Font::from_bytes(UI_FONT_BYTES, fontdue::FontSettings::default())
+            .expect("embedded NotoMono font")
+    });
+    let size = px_size.clamp(8.0, 96.0);
+    let lm = font
+        .horizontal_line_metrics(size)
+        .unwrap_or(fontdue::LineMetrics {
+            ascent: size * 0.8,
+            descent: -size * 0.2,
+            line_gap: 0.0,
+            new_line_size: size,
+        });
+    let mut glyphs = Vec::new();
+    let mut pen_x = 0.0f32;
+    let mut min_x = 0i32;
+    let mut max_x = 1i32;
+    for ch in text.chars().take(512) {
+        let (m, bmp) = font.rasterize(ch, size);
+        let gx = (pen_x + m.xmin as f32).round() as i32;
+        min_x = min_x.min(gx);
+        max_x = max_x.max(gx + m.width as i32);
+        glyphs.push((gx, m, bmp));
+        pen_x += m.advance_width;
+    }
+    max_x = max_x.max(pen_x.ceil() as i32);
+    let pad = 3i32;
+    let w = ((max_x - min_x) + pad * 2).clamp(1, 4096) as usize;
+    let baseline = lm.ascent.ceil() as i32 + pad;
+    let h = (baseline + (-lm.descent).ceil() as i32 + pad + 1).clamp(1, 256) as usize;
+    let mut buf = vec![0u8; w * h * 4];
+    let blend = |buf: &mut [u8], x: i32, y: i32, col: [u8; 4], cov: u8| {
+        if x < 0 || y < 0 || x as usize >= w || y as usize >= h || cov == 0 {
+            return;
+        }
+        let a = (u16::from(cov) * u16::from(col[3]) + 127) / 255;
+        let idx = (y as usize * w + x as usize) * 4;
+        let da = buf[idx + 3] as u16;
+        let inv_a = 255 - a;
+        for c in 0..3 {
+            let out_p = (u16::from(col[c]) * a + u16::from(buf[idx + c]) * inv_a) / 255;
+            buf[idx + c] = out_p as u8;
+        }
+        buf[idx + 3] = (a + da * inv_a / 255).min(255) as u8;
+    };
+    for (gx, m, bmp) in glyphs {
+        let ox = gx - min_x + pad;
+        let oy = baseline - m.height as i32 - m.ymin;
+        // Subtle 1px dark drop shadow behind each glyph for readability.
+        for row in 0..m.height {
+            for col in 0..m.width {
+                let cov = bmp[row * m.width + col];
+                if cov > 0 {
+                    blend(
+                        &mut buf,
+                        ox + col as i32 + 1,
+                        oy + row as i32 + 1,
+                        [0, 0, 0, 120],
+                        cov,
+                    );
+                }
+            }
+        }
+        for row in 0..m.height {
+            for col in 0..m.width {
+                let cov = bmp[row * m.width + col];
+                if cov > 0 {
+                    blend(&mut buf, ox + col as i32, oy + row as i32, rgba, cov);
+                }
+            }
+        }
+    }
+    Ok((w as u32, h as u32, pyo3::types::PyBytes::new(py, &buf)))
+}
 #[pyclass(module = "Tanita2")]
 struct VideoStream {
     stream: media::StreamVideo,
@@ -731,6 +916,8 @@ pub fn tanita2(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_archive_texture_bounds, m)?)?;
     m.add_function(wrap_pyfunction!(_texture_raw, m)?)?;
     m.add_function(wrap_pyfunction!(_archive_texture_raw, m)?)?;
+    m.add_function(wrap_pyfunction!(_archive_texture_hd, m)?)?;
+    m.add_function(wrap_pyfunction!(_rasterize_hd_text, m)?)?;
     m.add_class::<VideoStream>()?;
     let code = std::ffi::CString::new(include_str!("../../../python/api.py")).unwrap();
     m.py().run(&code, Some(&m.dict()), None)

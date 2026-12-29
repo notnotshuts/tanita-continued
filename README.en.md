@@ -18,8 +18,9 @@
 
 1. Download `TanitaContinued.exe` from the [latest release](https://github.com/notnotshuts/tanita-continued/releases/latest).
 2. Place it in your installed game folder next to `anotherworld.exe` and launch it (or pick the game folder on first launch; the path is remembered).
-3. Hotkeys: `F1` engine menu, `Tab` (hold) hotspot highlight, `F2` debug HUD (FPS/ms/RAM/location), `F3`/`F4` pause & step, `F5`/`Shift+F5` quick-save/restore (3 slots + auto `.bak`), `F6`/`F7` speed (`0.5x–4x`), `F8` mute, `-`/`+` volume, `F9` regions/path overlay, `F10` filter (Smooth/Crisp), `F11`/`Alt+Enter` fullscreen (`windowed` from `config.info`), `F12` PNG screenshot.
-4. Flags: `--location LocationXX`, `--fps-cap N`, `--crisp`, `--integer-scale`, `--no-auto-pause`, `--no-disclaimer`, `--fullscreen`/`--windowed`. Warm launches reuse `%LOCALAPPDATA%\Tanita Continued\runtime`; saves, `player.ini`, and logs live in `%APPDATA%\Tanita Continued`.
+3. Hotkeys: `F1` engine/remaster menu, `Tab` (hold) hotspot highlight, `F2` debug HUD (FPS/ms/RAM/location/mods/co-op), `F3`/`F4` pause & step, `F5`/`Shift+F5` quick-save/restore (3 slots + `.bak`), `F6`/`F7` speed (`0.5x–4x`), `F8` mute, `-`/`+` volume, `F9` regions/path overlay, `F10` filter (Smooth/Crisp), `F11`/`Alt+Enter` fullscreen, `F12` PNG screenshot.
+4. **Remaster & Mods (`Mods/`):** place mods in `<game>/Mods/<name>/` or `%APPDATA%\Tanita Continued\Mods/<name>/` (`Textures/<hash_hex>/<frame>.png|.dds`, `Sounds/<hash_hex>/<frame>.ogg|.wav`, `Music/`, `Video/`, `Scripts/`). Export base textures for upscaling: `tanita-inspect export-textures "<Data>" "<out>"`.
+5. **Co-op, gamepad & flags:** `--coop-host 17777` / `--coop-join IP:17777` (UDP peer cursor & shared clicks), `--hd`, `--hd-fonts`, `--ambilight`, `--shader off|cas|warm`, `--location LocationXX`, `--fps-cap N`, `--crisp`, `--integer-scale`, `--no-auto-pause`, `--no-disclaimer`. Gamepad (XInput / Linux `js0`): left stick cursor, D-pad snap hotspots, `A` click, `B` right-click/`Esc`, `Y` hotspots, `Start` menu, `LB/RB` speed.
 
 ## Linux
 

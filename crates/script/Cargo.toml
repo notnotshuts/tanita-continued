@@ -1,11 +1,12 @@
 [package]
 name = "script"
-version = "0.1.5"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 publish = false
 
 [dependencies]
+fontdue = "0.9"
 game={path="../game"}
 resources={path="../resources"}
 media={path="../media"}
