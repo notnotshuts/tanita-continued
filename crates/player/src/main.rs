@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 const GAME_W: f32 = 1024.0;
 const GAME_H: f32 = 768.0;
 
+const SPEED_STEPS: [f64; 4] = [0.5, 1.0, 2.0, 4.0];
+
 #[derive(Default)]
 struct Args {
     game_dir: Option<PathBuf>,
@@ -14,6 +16,7 @@ struct Args {
     capture: Option<PathBuf>,
     bench: bool,
     fullscreen: Option<bool>,
+    no_disclaimer: bool,
 }
 
 fn map_format(fmt: script::PixelFormat) -> PixelFormat {
@@ -44,6 +47,7 @@ fn parse_args() -> Result<Args, String> {
             }
             "--fullscreen" => args.fullscreen = Some(true),
             "--windowed" => args.fullscreen = Some(false),
+            "--no-disclaimer" => args.no_disclaimer = true,
             "--bench" => args.bench = true,
             _ if a.starts_with('-') => return Err(format!("unknown flag: {a}")),
             _ if args.game_dir.is_none() => args.game_dir = Some(PathBuf::from(a)),
@@ -263,6 +267,114 @@ fn process_rss_mib() -> Option<f64> {
     }
 }
 
+fn step_speed(current: usize, delta: i32) -> usize {
+    let next = (current as i32 + delta).clamp(0, SPEED_STEPS.len() as i32 - 1);
+    next as usize
+}
+
+fn screenshot_dir() -> PathBuf {
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("screenshots")
+}
+
+async fn show_disclaimer() {
+    const DURATION: f32 = 3.5;
+    const LINES: &[&str] = &[
+        "\"Smeshariki: Parallel Worlds\" and all characters, art, music, and voices",
+        "are copyright (c) Riki Group / Petersburg Animation Studio.",
+        "",
+        "Original T2 Game Engine copyright (c) Trickster Games (2007).",
+        "Based on open interfaces of tanita2_engine & tanita2_editor_python.",
+        "",
+        "This non-commercial project includes no game assets.",
+        "All rights belong to their respective owners.",
+    ];
+    let title = concat!("TANITA CONTINUED v", env!("CARGO_PKG_VERSION"));
+    let subtitle = "Unofficial Open-Source Engine Reimplementation (Vibe-Coded / Experimental)";
+    let prompt = "Press any key or click to continue...";
+    let mut elapsed = 0.0f32;
+    loop {
+        let dt = get_frame_time().clamp(0.0, 0.1);
+        elapsed += dt;
+        if elapsed > 0.25
+            && (!get_keys_pressed().is_empty()
+                || is_mouse_button_pressed(MouseButton::Left)
+                || is_mouse_button_pressed(MouseButton::Right))
+        {
+            break;
+        }
+        if elapsed >= DURATION {
+            break;
+        }
+        let alpha = (elapsed / 0.2).clamp(0.0, 1.0);
+        let sw = screen_width();
+        let sh = screen_height();
+        let dest = letterbox(sw, sh);
+        let card_w = (dest.w * 0.78).clamp(520.0, 800.0);
+        let card_h = 330.0f32;
+        let cx = dest.x + (dest.w - card_w) * 0.5;
+        let cy = dest.y + (dest.h - card_h) * 0.5;
+
+        clear_background(Color::new(0.07, 0.08, 0.10, 1.0));
+        draw_rectangle(cx, cy, card_w, card_h, Color::new(0.11, 0.12, 0.16, alpha));
+        draw_rectangle_lines(
+            cx,
+            cy,
+            card_w,
+            card_h,
+            1.5,
+            Color::new(0.45, 0.52, 0.65, 0.45 * alpha),
+        );
+
+        let center_text = |text: &str, y: f32, size: u16, color: Color| {
+            let dims = measure_text(text, None, size, 1.0);
+            draw_text(
+                text,
+                cx + (card_w - dims.width) * 0.5,
+                y,
+                size as f32,
+                color,
+            );
+        };
+        center_text(title, cy + 46.0, 30, Color::new(0.96, 0.97, 0.99, alpha));
+        center_text(subtitle, cy + 74.0, 16, Color::new(0.68, 0.74, 0.84, alpha));
+        draw_line(
+            cx + 40.0,
+            cy + 92.0,
+            cx + card_w - 40.0,
+            cy + 92.0,
+            1.0,
+            Color::new(0.45, 0.52, 0.65, 0.35 * alpha),
+        );
+        let mut y = cy + 122.0;
+        for line in LINES {
+            if !line.is_empty() {
+                center_text(line, y, 18, Color::new(0.84, 0.87, 0.91, alpha));
+                y += 22.0;
+            } else {
+                y += 12.0;
+            }
+        }
+        center_text(
+            prompt,
+            cy + card_h - 24.0,
+            16,
+            Color::new(0.58, 0.64, 0.74, alpha),
+        );
+        let prog = (elapsed / DURATION).clamp(0.0, 1.0);
+        draw_rectangle(
+            cx + 1.0,
+            cy + card_h - 4.0,
+            (card_w - 2.0) * prog,
+            3.0,
+            Color::new(0.45, 0.65, 0.95, 0.85 * alpha),
+        );
+        next_frame().await;
+    }
+}
+
 #[derive(Default)]
 struct DebugHud {
     visible: bool,
@@ -273,6 +385,12 @@ struct DebugHud {
     frame_ms: f64,
     cpu_ms: f64,
     ram_mib: Option<f64>,
+    sprites: usize,
+    voices: usize,
+    loc: String,
+    speed: f64,
+    paused: bool,
+    muted: bool,
 }
 
 impl DebugHud {
@@ -286,7 +404,18 @@ impl DebugHud {
         }
     }
 
-    fn record(&mut self, dt: f64, cpu_ms: f64) {
+    fn record(
+        &mut self,
+        dt: f64,
+        cpu_ms: f64,
+        speed: f64,
+        paused: bool,
+        muted: bool,
+        refresh: impl FnOnce() -> (usize, usize, String),
+    ) {
+        self.speed = speed;
+        self.paused = paused;
+        self.muted = muted;
         if !self.visible {
             return;
         }
@@ -299,6 +428,10 @@ impl DebugHud {
             self.frame_ms = self.accum_dt * 1000.0 / frames;
             self.cpu_ms = self.accum_cpu_ms / frames;
             self.ram_mib = process_rss_mib();
+            let (sprites, voices, loc) = refresh();
+            self.sprites = sprites;
+            self.voices = voices;
+            self.loc = loc;
             self.accum_dt = 0.0;
             self.accum_cpu_ms = 0.0;
             self.accum_frames = 0;
@@ -318,27 +451,100 @@ impl DebugHud {
         }
     }
 
+    fn format_detail(&self) -> String {
+        let loc = if self.loc.is_empty() { "-" } else { &self.loc };
+        let mut s = format!(
+            "Loc: {} | Sprites: {} | Voices: {}",
+            loc, self.sprites, self.voices
+        );
+        if self.speed != 0.0 && (self.speed - 1.0).abs() > 1e-3 {
+            s.push_str(&format!(" | {:.1}x", self.speed));
+        }
+        if self.paused {
+            s.push_str(" | PAUSED");
+        }
+        if self.muted {
+            s.push_str(" | MUTED");
+        }
+        s
+    }
+
     fn draw(&self, dest: Rect) {
         if !self.visible {
             return;
         }
-        let line = self.format_line();
-        let font_size = 20.0;
+        let line1 = self.format_line();
+        let line2 = self.format_detail();
+        let font_size = 18.0;
         let pad_x = 8.0;
         let pad_y = 6.0;
-        let dims = measure_text(&line, None, font_size as u16, 1.0);
+        let d1 = measure_text(&line1, None, font_size as u16, 1.0);
+        let d2 = measure_text(&line2, None, font_size as u16, 1.0);
         let x = dest.x + 10.0;
         let y = dest.y + 10.0;
-        let w = dims.width + pad_x * 2.0;
-        let h = dims.height + pad_y * 2.0;
+        let w = d1.width.max(d2.width) + pad_x * 2.0;
+        let h = d1.height + d2.height + 6.0 + pad_y * 2.0;
         draw_rectangle(x, y, w, h, Color::new(0.0, 0.0, 0.0, 0.72));
         draw_rectangle_lines(x, y, w, h, 1.0, Color::new(1.0, 1.0, 1.0, 0.3));
+        draw_text(&line1, x + pad_x, y + pad_y + d1.offset_y, font_size, WHITE);
         draw_text(
-            &line,
+            &line2,
             x + pad_x,
-            y + pad_y + dims.offset_y,
+            y + pad_y + d1.height + 6.0 + d2.offset_y,
             font_size,
-            WHITE,
+            Color::new(0.82, 0.87, 0.94, 1.0),
+        );
+    }
+}
+
+fn draw_badges(dest: Rect, paused: bool, muted: bool, speed: f64, toast: Option<&str>) {
+    let mut tags = Vec::new();
+    if paused {
+        tags.push("PAUSED (F3: resume, F4: step)".to_string());
+    }
+    if (speed - 1.0).abs() > 1e-3 {
+        tags.push(format!("{speed:.1}x"));
+    }
+    if muted {
+        tags.push("MUTED".to_string());
+    }
+    if !tags.is_empty() {
+        let label = tags.join(" | ");
+        let size = 18u16;
+        let d = measure_text(&label, None, size, 1.0);
+        let pad_x = 8.0;
+        let pad_y = 5.0;
+        let w = d.width + pad_x * 2.0;
+        let h = d.height + pad_y * 2.0;
+        let x = dest.x + dest.w - w - 10.0;
+        let y = dest.y + 10.0;
+        draw_rectangle(x, y, w, h, Color::new(0.0, 0.0, 0.0, 0.72));
+        draw_rectangle_lines(x, y, w, h, 1.0, Color::new(1.0, 0.85, 0.45, 0.55));
+        draw_text(
+            &label,
+            x + pad_x,
+            y + pad_y + d.offset_y,
+            size as f32,
+            Color::new(1.0, 0.92, 0.65, 1.0),
+        );
+    }
+    if let Some(msg) = toast {
+        let size = 18u16;
+        let d = measure_text(msg, None, size, 1.0);
+        let pad_x = 8.0;
+        let pad_y = 5.0;
+        let w = d.width + pad_x * 2.0;
+        let h = d.height + pad_y * 2.0;
+        let x = dest.x + 10.0;
+        let y = dest.y + dest.h - h - 10.0;
+        draw_rectangle(x, y, w, h, Color::new(0.0, 0.0, 0.0, 0.78));
+        draw_rectangle_lines(x, y, w, h, 1.0, Color::new(0.45, 0.85, 0.55, 0.55));
+        draw_text(
+            msg,
+            x + pad_x,
+            y + pad_y + d.offset_y,
+            size as f32,
+            Color::new(0.85, 1.0, 0.88, 1.0),
         );
     }
 }
@@ -468,6 +674,22 @@ impl Runtime {
         })
     }
 
+    fn debug_stats(&self) -> (usize, String) {
+        Python::attach(|py| {
+            let voices = self.voices.bind(py).len().unwrap_or(0);
+            let loc = py
+                .import("sys")
+                .and_then(|sys| sys.getattr("modules"))
+                .and_then(|mods| mods.get_item("Lib.World.Core"))
+                .and_then(|core| core.getattr("engine"))
+                .and_then(|eng| eng.getattr("current_location"))
+                .and_then(|cl| cl.getattr("name"))
+                .and_then(|n| n.extract::<String>())
+                .unwrap_or_default();
+            (voices, loc)
+        })
+    }
+
     fn mix_audio(&self, frames: usize) -> PyResult<Vec<f32>> {
         Python::attach(|py| {
             let s = self.session.borrow(py);
@@ -534,6 +756,9 @@ async fn run_player() -> Result<(), Box<dyn std::error::Error>> {
     if fullscreen {
         set_fullscreen(true);
     }
+    if !args.no_disclaimer && !args.bench && args.frames.is_none() {
+        show_disclaimer().await;
+    }
     let rt = Runtime::boot(&game_dir)?;
     #[cfg(feature = "audio")]
     let audio = open_audio();
@@ -541,6 +766,10 @@ async fn run_player() -> Result<(), Box<dyn std::error::Error>> {
     target.texture.set_filter(FilterMode::Linear);
     let mut batch = SpriteBatch::default();
     let mut debug_hud = DebugHud::default();
+    let mut paused = false;
+    let mut muted = false;
+    let mut speed_idx: usize = 1;
+    let mut toast: Option<(String, f32)> = None;
     let mut frame: u64 = 0;
     let mut elapsed_time: f32 = 0.0;
     let mut step_ms = Vec::new();
@@ -568,9 +797,37 @@ async fn run_player() -> Result<(), Box<dyn std::error::Error>> {
         if pressed(MouseButton::Middle) {
             buttons |= 4;
         }
+        let mut step_once = false;
+        let mut take_shot = false;
         for k in get_keys_pressed() {
             if k == KeyCode::F2 {
                 debug_hud.toggle();
+                continue;
+            }
+            if k == KeyCode::F3 {
+                paused = !paused;
+                continue;
+            }
+            if k == KeyCode::F4 {
+                if paused {
+                    step_once = true;
+                }
+                continue;
+            }
+            if k == KeyCode::F6 {
+                speed_idx = step_speed(speed_idx, -1);
+                continue;
+            }
+            if k == KeyCode::F7 {
+                speed_idx = step_speed(speed_idx, 1);
+                continue;
+            }
+            if k == KeyCode::F8 {
+                muted = !muted;
+                continue;
+            }
+            if k == KeyCode::F12 {
+                take_shot = true;
                 continue;
             }
             if k == KeyCode::F11
@@ -585,46 +842,96 @@ async fn run_player() -> Result<(), Box<dyn std::error::Error>> {
                 rt.key(vk)?;
             }
         }
-        let dt = (get_frame_time() as f64).clamp(1e-4, 0.1);
-        let step_start = std::time::Instant::now();
-        let quit = rt.step(dt, mx, my, buttons, &mut batch)?;
-        let step_elapsed_ms = step_start.elapsed().as_secs_f64() * 1000.0;
-        debug_hud.record(dt, step_elapsed_ms);
-        if args.bench {
-            step_ms.push(step_elapsed_ms);
-        }
-        let audio_frames = ((dt * 48_000.0).round() as usize).clamp(1, 48_000);
-        #[cfg(feature = "audio")]
-        if let Some(q) = &audio {
-            // Stereo f32 = 8 bytes/frame. Mix every frame so Sound.is_over pulses once.
-            let mix_n = if q.size() == 0 {
-                audio_frames.max(1024)
-            } else {
-                audio_frames
-            };
-            let pcm = rt.mix_audio(mix_n)?;
-            if q.size() < 9600 * 8 {
-                q.queue_audio(&pcm)?;
-            }
+        let raw_dt = (get_frame_time() as f64).clamp(1e-4, 0.1);
+        let speed = SPEED_STEPS[speed_idx];
+        let mut quit = false;
+        let mut step_elapsed_ms = 0.0;
+        let sim_dt = if step_once {
+            1.0 / 30.0
         } else {
+            raw_dt * speed
+        };
+        if !paused || step_once {
+            let substeps = if step_once {
+                1
+            } else {
+                (speed.ceil() as usize).clamp(1, 4)
+            };
+            let sub_dt = (sim_dt / substeps as f64).clamp(1e-4, 0.1);
+            let step_start = std::time::Instant::now();
+            for _ in 0..substeps {
+                quit = rt.step(sub_dt, mx, my, buttons, &mut batch)?;
+                if quit {
+                    break;
+                }
+            }
+            step_elapsed_ms = step_start.elapsed().as_secs_f64() * 1000.0;
+            if args.bench {
+                step_ms.push(step_elapsed_ms);
+            }
+            let audio_frames = ((raw_dt * 48_000.0).round() as usize).clamp(1, 48_000);
+            #[cfg(feature = "audio")]
+            if let Some(q) = &audio {
+                let mix_n = if q.size() == 0 {
+                    audio_frames.max(1024)
+                } else {
+                    audio_frames
+                };
+                let pcm = rt.mix_audio(mix_n)?;
+                if !muted && q.size() < 9600 * 8 {
+                    q.queue_audio(&pcm)?;
+                }
+            } else {
+                let _ = rt.mix_audio(audio_frames)?;
+            }
+            #[cfg(not(feature = "audio"))]
             let _ = rt.mix_audio(audio_frames)?;
+            elapsed_time += sim_dt as f32;
         }
-        #[cfg(not(feature = "audio"))]
-        let _ = rt.mix_audio(audio_frames)?;
+        let sprite_count = batch.sprite_count();
+        debug_hud.record(raw_dt, step_elapsed_ms, speed, paused, muted, || {
+            let (voices, loc) = rt.debug_stats();
+            (sprite_count, voices, loc)
+        });
 
         let mut cam = Camera2D::from_display_rect(Rect::new(0.0, 0.0, GAME_W, GAME_H));
         cam.render_target = Some(target.clone());
         set_camera(&cam);
         clear_background(BLACK);
-        elapsed_time += dt as f32;
         batch.draw_with_effects(
             GAME_W as u32,
             GAME_H as u32,
             &target,
             elapsed_time,
-            dt as f32,
+            sim_dt as f32,
         );
         set_default_camera();
+        if take_shot {
+            let dir = screenshot_dir();
+            let ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis();
+            let fname = format!("shot_{ms}.png");
+            match std::fs::create_dir_all(&dir)
+                .map_err(|e| e.to_string())
+                .and_then(|()| {
+                    save_capture(target.texture.get_texture_data(), &dir.join(&fname), 0, 0)
+                        .map_err(|e| e.to_string())
+                }) {
+                Ok(()) => toast = Some((format!("Screenshot saved: {fname}"), 2.5)),
+                Err(err) => {
+                    eprintln!("failed to save screenshot {fname}: {err}");
+                    toast = Some((format!("Screenshot error: {err}"), 2.5));
+                }
+            }
+        }
+        if let Some((_, rem)) = &mut toast {
+            *rem -= raw_dt as f32;
+            if *rem <= 0.0 {
+                toast = None;
+            }
+        }
         let request = Python::attach(|py| rt.session.borrow_mut(py).take_screenshot());
         if let Some((path, width, height)) = request
             && let Err(err) = save_capture(
@@ -649,6 +956,13 @@ async fn run_player() -> Result<(), Box<dyn std::error::Error>> {
             },
         );
         debug_hud.draw(dest);
+        draw_badges(
+            dest,
+            paused,
+            muted,
+            speed,
+            toast.as_ref().map(|(s, _)| s.as_str()),
+        );
         frame += 1;
         if args.bench {
             total_ms.push(frame_start.elapsed().as_secs_f64() * 1000.0);
@@ -707,9 +1021,22 @@ fn debug_hud_formats_and_reads_rss() {
     assert!(!hud.visible);
     hud.toggle();
     assert!(hud.visible);
-    hud.record(1.0 / 60.0, 2.5);
+    hud.record(1.0 / 60.0, 2.5, 2.0, false, true, || {
+        (48, 12, "Location00".into())
+    });
     let line = hud.format_line();
+    let detail = hud.format_detail();
     assert!(line.contains("FPS: 60.0") && line.contains("CPU 2.5 ms"));
+    assert!(
+        detail.contains("Loc: Location00")
+            && detail.contains("Sprites: 48")
+            && detail.contains("Voices: 12")
+            && detail.contains("2.0x")
+            && detail.contains("MUTED")
+    );
+    assert_eq!(SPEED_STEPS[step_speed(1, 1)], 2.0);
+    assert_eq!(SPEED_STEPS[step_speed(0, -1)], 0.5);
+    assert_eq!(SPEED_STEPS[step_speed(3, 1)], 4.0);
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     {
         assert!(process_rss_mib().is_some_and(|v| v > 0.0));

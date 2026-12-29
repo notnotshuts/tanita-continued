@@ -18,7 +18,7 @@
 
 1. Download `TanitaContinued.exe` from the [latest release](https://github.com/notnotshuts/tanita-continued/releases/latest).
 2. Place it in your installed game folder next to `anotherworld.exe` and launch it (the original executable can stay in place).
-3. Press `F11` or `Alt+Enter` to toggle fullscreen (`windowed` is read from `config.info`), and `F2` to toggle the FPS, frame time (ms), and RAM overlay. Saves and logs live in `%APPDATA%\Tanita Continued` (any existing `settings.sav` is copied automatically on first launch).
+3. Hotkeys: `F11`/`Alt+Enter` fullscreen (`windowed` from `config.info`), `F2` debug overlay (FPS/ms/RAM/location), `F3`/`F4` pause & step, `F6`/`F7` speed (`0.5x–4x`), `F8` mute, `F12` PNG screenshot (`--no-disclaimer` skips the startup disclaimer). Saves and logs live in `%APPDATA%\Tanita Continued` (any existing `settings.sav` is copied automatically on first launch).
 
 ## Linux
 

@@ -7,8 +7,322 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const FILES: &[(&str, &[u8])] = include!(env!("TANITA_PAYLOAD"));
+include!(env!("TANITA_PAYLOAD"));
 const GAME: &str = "Смешарики - Параллельные миры";
+const MAX_PAYLOAD: usize = 128 << 20;
+
+struct BitReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    bits: u64,
+    nbits: u32,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self {
+            data,
+            pos: 0,
+            bits: 0,
+            nbits: 0,
+        }
+    }
+
+    fn fill(&mut self, n: u32) {
+        while self.nbits < n && self.pos < self.data.len() {
+            self.bits |= u64::from(self.data[self.pos]) << self.nbits;
+            self.pos += 1;
+            self.nbits += 8;
+        }
+    }
+
+    fn read_bits(&mut self, n: u32) -> io::Result<u32> {
+        self.fill(n);
+        if self.nbits < n {
+            return Err(io::Error::other("truncated DEFLATE stream"));
+        }
+        let mask = (1u64 << n) - 1;
+        let v = (self.bits & mask) as u32;
+        self.bits >>= n;
+        self.nbits -= n;
+        Ok(v)
+    }
+
+    fn align_byte(&mut self) {
+        let drop = self.nbits & 7;
+        self.bits >>= drop;
+        self.nbits -= drop;
+    }
+
+    fn read_bytes(&mut self, out: &mut [u8]) -> io::Result<()> {
+        self.align_byte();
+        for dst in out.iter_mut() {
+            if self.nbits >= 8 {
+                *dst = (self.bits & 0xFF) as u8;
+                self.bits >>= 8;
+                self.nbits -= 8;
+            } else if self.pos < self.data.len() {
+                *dst = self.data[self.pos];
+                self.pos += 1;
+            } else {
+                return Err(io::Error::other("truncated stored DEFLATE block"));
+            }
+        }
+        Ok(())
+    }
+}
+
+struct Huff {
+    counts: [u16; 16],
+    symbols: Vec<u16>,
+    max_bits: u32,
+}
+
+impl Huff {
+    fn from_lengths(lengths: &[u8]) -> io::Result<Self> {
+        let mut counts = [0u16; 16];
+        let mut max_bits = 0u32;
+        for &len in lengths {
+            if len > 15 {
+                return Err(io::Error::other("invalid Huffman code length"));
+            }
+            if len > 0 {
+                counts[len as usize] += 1;
+                max_bits = max_bits.max(u32::from(len));
+            }
+        }
+        if max_bits == 0 {
+            return Ok(Self {
+                counts,
+                symbols: Vec::new(),
+                max_bits: 0,
+            });
+        }
+        let mut left = 1i32;
+        for len in 1..=15 {
+            left <<= 1;
+            left -= i32::from(counts[len]);
+            if left < 0 {
+                return Err(io::Error::other("oversubscribed Huffman table"));
+            }
+        }
+        let mut offsets = [0usize; 16];
+        for len in 1..15 {
+            offsets[len + 1] = offsets[len] + usize::from(counts[len]);
+        }
+        let mut symbols = vec![0u16; lengths.len()];
+        for (sym, &len) in lengths.iter().enumerate() {
+            if len > 0 {
+                let off = offsets[len as usize];
+                symbols[off] = sym as u16;
+                offsets[len as usize] = off + 1;
+            }
+        }
+        Ok(Self {
+            counts,
+            symbols,
+            max_bits,
+        })
+    }
+
+    fn decode(&self, br: &mut BitReader<'_>) -> io::Result<u16> {
+        if self.max_bits == 0 {
+            return Err(io::Error::other("empty Huffman table"));
+        }
+        let mut code = 0i32;
+        let mut first = 0i32;
+        let mut index = 0usize;
+        for len in 1..=self.max_bits as usize {
+            code |= br.read_bits(1)? as i32;
+            let count = i32::from(self.counts[len]);
+            if code - count < first {
+                return Ok(self.symbols[index + (code - first) as usize]);
+            }
+            index += count as usize;
+            first += count;
+            first <<= 1;
+            code <<= 1;
+        }
+        Err(io::Error::other("invalid Huffman code"))
+    }
+}
+
+fn inflate_raw(input: &[u8], expected_len: usize) -> io::Result<Vec<u8>> {
+    if expected_len > MAX_PAYLOAD {
+        return Err(io::Error::other("payload exceeds limit"));
+    }
+    const LEN_BASE: [u16; 29] = [
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+        131, 163, 195, 227, 258,
+    ];
+    const LEN_EXTRA: [u32; 29] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+    ];
+    const DIST_BASE: [u16; 30] = [
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+        2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+    ];
+    const DIST_EXTRA: [u32; 30] = [
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
+        13, 13,
+    ];
+    const CL_ORDER: [usize; 19] = [
+        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+    ];
+
+    let mut br = BitReader::new(input);
+    let mut out = Vec::with_capacity(expected_len);
+    loop {
+        let bfinal = br.read_bits(1)?;
+        let btype = br.read_bits(2)?;
+        if btype == 0 {
+            let mut hdr = [0u8; 4];
+            br.read_bytes(&mut hdr)?;
+            let len = u16::from_le_bytes([hdr[0], hdr[1]]);
+            let nlen = u16::from_le_bytes([hdr[2], hdr[3]]);
+            if len != !nlen {
+                return Err(io::Error::other("corrupt stored block length"));
+            }
+            let len = usize::from(len);
+            if out.len().saturating_add(len) > expected_len {
+                return Err(io::Error::other("payload overflow"));
+            }
+            let start = out.len();
+            out.resize(start + len, 0);
+            br.read_bytes(&mut out[start..start + len])?;
+        } else if btype == 1 || btype == 2 {
+            let (litlen, dist) = if btype == 1 {
+                let mut ll = [0u8; 288];
+                ll[0..=143].fill(8);
+                ll[144..=255].fill(9);
+                ll[256..=279].fill(7);
+                ll[280..=287].fill(8);
+                let dd = [5u8; 32];
+                (Huff::from_lengths(&ll)?, Huff::from_lengths(&dd)?)
+            } else {
+                let hlit = br.read_bits(5)? as usize + 257;
+                let hdist = br.read_bits(5)? as usize + 1;
+                let hclen = br.read_bits(4)? as usize + 4;
+                if hlit > 286 || hdist > 30 {
+                    return Err(io::Error::other("invalid dynamic Huffman counts"));
+                }
+                let mut cl_lens = [0u8; 19];
+                for &idx in &CL_ORDER[..hclen] {
+                    cl_lens[idx] = br.read_bits(3)? as u8;
+                }
+                let cl_huff = Huff::from_lengths(&cl_lens)?;
+                let mut lengths = Vec::with_capacity(hlit + hdist);
+                while lengths.len() < hlit + hdist {
+                    let sym = cl_huff.decode(&mut br)?;
+                    match sym {
+                        0..=15 => lengths.push(sym as u8),
+                        16 => {
+                            let prev = *lengths
+                                .last()
+                                .ok_or_else(|| io::Error::other("bad repeat length"))?;
+                            let rep = br.read_bits(2)? as usize + 3;
+                            if lengths.len() + rep > hlit + hdist {
+                                return Err(io::Error::other("code length overflow"));
+                            }
+                            lengths.resize(lengths.len() + rep, prev);
+                        }
+                        17 => {
+                            let rep = br.read_bits(3)? as usize + 3;
+                            if lengths.len() + rep > hlit + hdist {
+                                return Err(io::Error::other("code length overflow"));
+                            }
+                            lengths.resize(lengths.len() + rep, 0);
+                        }
+                        18 => {
+                            let rep = br.read_bits(7)? as usize + 11;
+                            if lengths.len() + rep > hlit + hdist {
+                                return Err(io::Error::other("code length overflow"));
+                            }
+                            lengths.resize(lengths.len() + rep, 0);
+                        }
+                        _ => return Err(io::Error::other("invalid code length symbol")),
+                    }
+                }
+                (
+                    Huff::from_lengths(&lengths[..hlit])?,
+                    Huff::from_lengths(&lengths[hlit..])?,
+                )
+            };
+            loop {
+                let sym = litlen.decode(&mut br)?;
+                if sym < 256 {
+                    if out.len() >= expected_len {
+                        return Err(io::Error::other("payload overflow"));
+                    }
+                    out.push(sym as u8);
+                } else if sym == 256 {
+                    break;
+                } else {
+                    let li = usize::from(sym - 257);
+                    if li >= 29 {
+                        return Err(io::Error::other("invalid length symbol"));
+                    }
+                    let len = usize::from(LEN_BASE[li]) + br.read_bits(LEN_EXTRA[li])? as usize;
+                    let di = usize::from(dist.decode(&mut br)?);
+                    if di >= 30 {
+                        return Err(io::Error::other("invalid distance symbol"));
+                    }
+                    let d = usize::from(DIST_BASE[di]) + br.read_bits(DIST_EXTRA[di])? as usize;
+                    if d == 0 || d > out.len() || out.len().saturating_add(len) > expected_len {
+                        return Err(io::Error::other("invalid DEFLATE back-reference"));
+                    }
+                    for _ in 0..len {
+                        let b = out[out.len() - d];
+                        out.push(b);
+                    }
+                }
+            }
+        } else {
+            return Err(io::Error::other("invalid DEFLATE block type"));
+        }
+        if bfinal != 0 {
+            break;
+        }
+    }
+    if out.len() != expected_len {
+        return Err(io::Error::other("payload size mismatch"));
+    }
+    Ok(out)
+}
+
+fn extract_payload(dir: &Path) -> io::Result<()> {
+    let raw = inflate_raw(PAYLOAD_DEFLATE, PAYLOAD_RAW_LEN)?;
+    let mut off = 0usize;
+    while off < raw.len() {
+        if off + 2 > raw.len() {
+            return Err(io::Error::other("corrupt payload name length"));
+        }
+        let name_len = u16::from_le_bytes([raw[off], raw[off + 1]]) as usize;
+        off += 2;
+        if off + name_len + 4 > raw.len() {
+            return Err(io::Error::other("corrupt payload entry header"));
+        }
+        let name = std::str::from_utf8(&raw[off..off + name_len])
+            .map_err(|_| io::Error::other("invalid payload filename"))?;
+        off += name_len;
+        if name.is_empty()
+            || name.contains('/')
+            || name.contains('\\')
+            || name.contains("..")
+            || name.contains('\0')
+        {
+            return Err(io::Error::other("unsafe payload filename"));
+        }
+        let data_len = u32::from_le_bytes(raw[off..off + 4].try_into().unwrap()) as usize;
+        off += 4;
+        if off + data_len > raw.len() {
+            return Err(io::Error::other("corrupt payload entry data"));
+        }
+        File::create_new(dir.join(name))?.write_all(&raw[off..off + data_len])?;
+        off += data_len;
+    }
+    Ok(())
+}
 #[link(name = "user32")]
 unsafe extern "system" {
     fn MessageBoxW(hwnd: usize, text: *const u16, title: *const u16, style: u32) -> i32;
@@ -87,9 +401,7 @@ fn run(profile: &Path, log: &mut File) -> io::Result<()> {
     writeln!(log, "Подготовка временной папки {}", dir.display())?;
     fs::create_dir(&dir)?;
     let rt = Runtime(dir);
-    for &(name, content) in FILES {
-        File::create_new(rt.0.join(name))?.write_all(content)?;
-    }
+    extract_payload(&rt.0)?;
     if !args
         .iter()
         .any(|a| a == "--fullscreen" || a == "--windowed")

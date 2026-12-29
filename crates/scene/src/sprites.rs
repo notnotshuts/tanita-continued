@@ -200,6 +200,9 @@ fn to_resource_fmt(fmt: PixelFormat) -> Option<resources::CompressedFormat> {
 }
 
 impl SpriteBatch {
+    pub fn sprite_count(&self) -> usize {
+        self.meshes.len()
+    }
     pub fn clear(&mut self) {
         self.meshes.clear();
         self.spans.clear();

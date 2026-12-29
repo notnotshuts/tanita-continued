@@ -110,7 +110,10 @@ def test_voice():
         assert not st.is_playing
         st.looped = False
         st.play()
-        t.mix_audio(6000)
+        for _ in range(12):
+            t.mix_audio(1000)
+            if st.is_over:
+                break
         assert st.is_over and not st.is_playing
         # Game scripts (e.g. Location01_1 Plane) override instance attributes like rewind.
         called = []

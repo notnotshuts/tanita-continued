@@ -5,6 +5,7 @@ import os
 import struct
 import subprocess
 import sys
+import zlib
 
 
 def verify_pe(path: Path, check_no_vcruntime: bool = False) -> None:
@@ -150,14 +151,22 @@ with notice.open("w", encoding="utf8") as f:
     f.write(crate_text)
 files.append(notice)
 
+bundle = bytearray()
+for p in files:
+    name_bytes = p.name.encode("utf8")
+    raw = p.read_bytes()
+    bundle += struct.pack("<H", len(name_bytes))
+    bundle += name_bytes
+    bundle += struct.pack("<I", len(raw))
+    bundle += raw
+comp = zlib.compressobj(level=9, wbits=-15)
+packed = comp.compress(bytes(bundle)) + comp.flush()
+payload_bin = stage / "payload.bin"
+payload_bin.write_bytes(packed)
 payload = stage / "payload.rs"
 payload.write_text(
-    "&[\n"
-    + "".join(
-        f"({json.dumps(p.name)},include_bytes!({json.dumps(str(p.resolve()))})),\n"
-        for p in files
-    )
-    + "]"
+    f"const PAYLOAD_RAW_LEN: usize = {len(bundle)};\n"
+    f"const PAYLOAD_DEFLATE: &[u8] = include_bytes!({json.dumps(str(payload_bin.resolve()))});\n"
 )
 cmd = [
     "rustc",
@@ -165,7 +174,7 @@ cmd = [
     "--target",
     target,
     "-C",
-    "opt-level=s",
+    "opt-level=2",
     "-C",
     "strip=symbols",
     "-C",

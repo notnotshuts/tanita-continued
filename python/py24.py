@@ -999,7 +999,7 @@ def _is_direct_attr(aname):
     )
 
 
-def _compile_hot_regs(code):
+def _compile_hot_regs(code, globals_ns, closure):
     """Register-based Py2.4 compiler using CPython locals and direct .attr caches."""
     bc = code.co_code
     if not 0 < len(bc) <= 4096 or code.co_cellvars:
@@ -1460,14 +1460,15 @@ def _compile_hot_regs(code):
     params = [f"v{i}" for i in range(n_pos)]
     extra_locals = [f"v{i}" for i in range(n_pos, n_locals)]
     helper_sig = (
-        "ns, consts, names, names_local, freevars, "
+        "ns=_c_ns, ns_get=_c_ns_get, consts=_c_consts, names=_c_names, "
+        "names_local=_c_names_local, freevars=_c_freevars, "
         "_lg=_load_global, _la=_load_attr, _ga=getattr, _sa=setattr, _rv=_raise_varargs, "
         "_cmp=_py2_compare, _UNARY=_UNARY, _BINARY=_BINARY, _INPLACE=_INPLACE, "
         "_UNSET=_UNSET, _unpack_fwd=_unpack_fwd, _sl=_py2_slice, _ub=_unbound, "
         "_imp=_py2_import, _imp_from=_py2_import_from, _Py24Fn=Py24Function"
     )
     sig = f"({', '.join(params + [helper_sig])})" if params else f"({helper_sig})"
-    lines = [f"def run{sig}:", "    ns_get = ns.get"]
+    lines = [f"def run{sig}:"]
     for i in range(0, len(extra_locals), 8):
         chunk = extra_locals[i:i + 8]
         lines.append(f"    {', '.join(chunk)} = {', '.join(['_UNSET'] * len(chunk))}")
@@ -1487,7 +1488,14 @@ def _compile_hot_regs(code):
                 lines.append(f"            {bl}")
         lines.append("        else:")
         lines.append("            return None")
-    scope = {}
+    scope = {
+        "_c_ns": globals_ns,
+        "_c_ns_get": globals_ns.get,
+        "_c_consts": code.co_consts,
+        "_c_names": code.co_names,
+        "_c_names_local": code.co_varnames,
+        "_c_freevars": closure,
+    }
     exec(compile("\n".join(lines), "<py24-hot>", "exec"), globals(), scope)
     return scope["run"]
 
@@ -1499,7 +1507,7 @@ def _unpack_fwd(items, count):
     return values
 
 
-def _compile_hot(code):
+def _compile_hot(code, globals_ns, closure):
     """Lower bounded Python 2.4 functions to CPython. No game strings in source.
 
     Uses register-based CPython locals and direct .attr caches when possible;
@@ -1512,7 +1520,7 @@ def _compile_hot(code):
         return None
     if not code.co_cellvars:
         try:
-            reg_fn = _compile_hot_regs(code)
+            reg_fn = _compile_hot_regs(code, globals_ns, closure)
             if reg_fn is not None:
                 return reg_fn
         except Exception:
@@ -1733,14 +1741,15 @@ def _compile_hot(code):
     params = [f"v{i}" for i in range(n_pos)]
     extra_locals = [f"v{i}" for i in range(n_pos, n_locals)]
     helper_sig = (
-        "ns, consts, names, names_local, freevars, "
+        "ns=_c_ns, ns_get=_c_ns_get, consts=_c_consts, names=_c_names, "
+        "names_local=_c_names_local, freevars=_c_freevars, "
         "_lg=_load_global, _la=_load_attr, _ga=getattr, _sa=setattr, _rv=_raise_varargs, "
         "_cmp=_py2_compare, _UNARY=_UNARY, _BINARY=_BINARY, _INPLACE=_INPLACE, "
         "_UNSET=_UNSET, _unpack=_unpack, _sl=_py2_slice, _ub=_unbound, "
         "_imp=_py2_import, _imp_from=_py2_import_from, _Py24Fn=Py24Function, _Cell=_Cell"
     )
     sig = f"({', '.join(params + [helper_sig])})" if params else f"({helper_sig})"
-    lines = [f"def run{sig}:", "    s = []", "    push, pop = s.append, s.pop", "    ns_get = ns.get"]
+    lines = [f"def run{sig}:", "    s = []", "    push, pop = s.append, s.pop"]
     for i in range(0, len(extra_locals), 8):
         chunk = extra_locals[i:i + 8]
         lines.append(f"    {', '.join(chunk)} = {', '.join(['_UNSET'] * len(chunk))}")
@@ -1798,7 +1807,14 @@ def _compile_hot(code):
                 lines.append(f"            {bl}")
         lines.append("        else:")
         lines.append("            return None")
-    scope = {}
+    scope = {
+        "_c_ns": globals_ns,
+        "_c_ns_get": globals_ns.get,
+        "_c_consts": code.co_consts,
+        "_c_names": code.co_names,
+        "_c_names_local": code.co_varnames,
+        "_c_freevars": closure,
+    }
     exec(compile("\n".join(lines), "<py24-hot>", "exec"), globals(), scope)
     return scope["run"]
 
@@ -1831,6 +1847,9 @@ class Py24Function:
         return f"<py24 function {self.__name__} at {id(self):#x}>"
 
     def __call__(self, *args, **kwargs):
+        compiled = self._compiled
+        if compiled is not None and not kwargs and len(args) == self._n_pos:
+            return compiled(*args)
         code = self.__code__
         n_pos = self._n_pos
         if not kwargs and self._simple and self._min_pos <= len(args) <= n_pos:
@@ -1839,9 +1858,10 @@ class Py24Function:
             if self._warmup:
                 self._warmup -= 1
                 if not self._warmup and not self._needs_frame:
-                    self._compiled = _compile_hot(code)
-            if self._compiled is not None:
-                return self._compiled(*args, self.__globals__, code.co_consts, code.co_names, code.co_varnames, self.__closure__)
+                    compiled = _compile_hot(code, self.__globals__, self.__closure__)
+                    self._compiled = compiled
+            if compiled is not None:
+                return compiled(*args)
             varnames = code.co_varnames
             fast = list(args) + [_UNSET] * (len(varnames) - n_pos)
             if code.co_cellvars:

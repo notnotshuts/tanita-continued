@@ -442,18 +442,35 @@ class GameObject:
         result = _math.degrees(_math.atan2(b.y - a.y, b.x - a.x))
         return result + 360.0 if result < 0 else result
 
+    def _world_xy(self, x, y):
+        node = self
+        gw = GameObject._world
+        no_dyn = _NO_DYN
+        rad_fn = _math.radians
+        cos_fn = _math.cos
+        sin_fn = _math.sin
+        q = vec2(x, y)
+        while node is not None:
+            if type(node)._world is not gw:
+                return node._world(q)
+            pos = node.position
+            scale = node.scale
+            sx, sy = scale.x, scale.y
+            angle = node.rotation
+            if angle == 0 and sx == 1 and sy == 1:
+                q = pos + q
+            else:
+                rad = rad_fn(angle)
+                c, s = cos_fn(rad), sin_fn(rad)
+                xs, ys = q.x * sx, q.y * sy
+                q = pos + vec2(c * xs - s * ys, s * xs + c * ys)
+            dyn = node._dyn_parent
+            parent_ref = node._parent if dyn is no_dyn else dyn
+            node = parent_ref() if parent_ref is not None else None
+        return q
+
     def _world(self, p):
-        rotation, scale, pos = self.rotation, self.scale, self.position
-        if rotation == 0 and scale.x == scale.y == 1:
-            q = pos + p
-        else:
-            rad = _math.radians(rotation)
-            c, s = _math.cos(rad), _math.sin(rad)
-            x, y = p.x * scale.x, p.y * scale.y
-            q = pos + vec2(c*x-s*y, s*x+c*y)
-        parent_ref = self._parent if self._dyn_parent is _NO_DYN else self._dyn_parent
-        parent = parent_ref() if parent_ref is not None else None
-        return parent._world(q) if parent is not None else q
+        return self._world_xy(p.x, p.y)
 
     def _world_points(self, points):
         # Share lookups across vertices, retaining vec2 rounding at every parent.
@@ -536,7 +553,7 @@ class GameObject:
 
     @property
     def absolute_position(self):
-        return self._world(vec2(0, 0))
+        return self._world_xy(0.0, 0.0)
 
     def update_children(self, dt):
         objs = self.objects

@@ -537,7 +537,7 @@ dependencies = [
 
 [[package]]
 name = "game"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "glam",
  "macroquad",
@@ -952,7 +952,7 @@ dependencies = [
 
 [[package]]
 name = "media"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "sdl2",
 ]
@@ -1255,7 +1255,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "player"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "image 0.25.10",
  "macroquad",
@@ -1489,7 +1489,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "resources"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "image 0.25.10",
  "lzma-rust2",
@@ -1497,7 +1497,7 @@ dependencies = [
 
 [[package]]
 name = "runtime"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "log",
  "serde",
@@ -1541,7 +1541,7 @@ checksum = "c6673c9c245fda02a1e826e199133d1c3d1b8e4a392c9dfe55e4f90a2489b149"
 
 [[package]]
 name = "scene"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "macroquad",
  "resources",
@@ -1561,7 +1561,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "script"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "game",
  "media",
@@ -1735,7 +1735,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "studio"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "egui-macroquad",
  "macroquad",
@@ -1780,7 +1780,7 @@ dependencies = [
 
 [[package]]
 name = "tanita"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "env_logger",
  "runtime",
