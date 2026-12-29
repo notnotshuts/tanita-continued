@@ -1,9 +1,11 @@
 use super::*;
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
+use std::{collections::HashMap, fs::File, path::PathBuf, sync::OnceLock};
+#[cfg(not(unix))]
 use std::{
-    collections::HashMap,
-    fs::File,
     io::{Seek, SeekFrom},
-    path::PathBuf,
+    sync::Mutex,
 };
 #[derive(Clone, Debug)]
 pub struct Entry {
@@ -160,16 +162,23 @@ impl Entry {
         rle_decode(input, size)
     }
 }
+#[cfg(unix)]
+type PackHandle = OnceLock<(File, u64)>;
+#[cfg(not(unix))]
+type PackHandle = OnceLock<Mutex<(File, u64)>>;
+
 pub struct Archive {
     index: Index,
     dir: PathBuf,
+    packs: Vec<PackHandle>,
 }
 impl Archive {
     /// Directory containing Resource.toc and ResourceN.pak.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
         let dir = dir.as_ref().to_owned();
         let index = Index::parse(&direct(dir.join("Resource.toc"))?)?;
-        Ok(Self { index, dir })
+        let packs = (0..index.packs).map(|_| OnceLock::new()).collect();
+        Ok(Self { index, dir, packs })
     }
     pub fn index(&self) -> &Index {
         &self.index
@@ -179,11 +188,38 @@ impl Archive {
             .index
             .entry(id)
             .ok_or_else(|| Error::from(ErrorKind::NotFound))?;
-        let mut file = File::open(self.dir.join(format!("Resource{}.pak", e.pack)))?;
-        require(u64::from(e.offset) + u64::from(e.packed) <= file.metadata()?.len())?;
-        file.seek(SeekFrom::Start(u64::from(e.offset)))?;
+        let slot = &self.packs[e.pack as usize - 1];
         let mut data = vec![0; e.packed as usize];
-        file.read_exact(&mut data)?;
+        #[cfg(unix)]
+        {
+            let (file, file_len) = match slot.get() {
+                Some(pair) => pair,
+                None => {
+                    let file = File::open(self.dir.join(format!("Resource{}.pak", e.pack)))?;
+                    let len = file.metadata()?.len();
+                    let _ = slot.set((file, len));
+                    slot.get().unwrap()
+                }
+            };
+            require(u64::from(e.offset) + u64::from(e.packed) <= *file_len)?;
+            file.read_exact_at(&mut data, u64::from(e.offset))?;
+        }
+        #[cfg(not(unix))]
+        {
+            let mutex = match slot.get() {
+                Some(m) => m,
+                None => {
+                    let file = File::open(self.dir.join(format!("Resource{}.pak", e.pack)))?;
+                    let len = file.metadata()?.len();
+                    let _ = slot.set(Mutex::new((file, len)));
+                    slot.get().unwrap()
+                }
+            };
+            let mut guard = mutex.lock().unwrap_or_else(|p| p.into_inner());
+            require(u64::from(e.offset) + u64::from(e.packed) <= guard.1)?;
+            guard.0.seek(SeekFrom::Start(u64::from(e.offset)))?;
+            guard.0.read_exact(&mut data)?;
+        }
         if e.unpacked == e.packed {
             Ok(data)
         } else {

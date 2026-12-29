@@ -34,6 +34,7 @@ mount_archive = session.mount_archive
 
 def unmount_archive():
     _ARCHIVE_CACHE.clear()
+    _FONT_CACHE.clear()
     session.unmount_archive()
 show_cursor = session.show_cursor
 setCursorAcceleration = session.set_cursor_acceleration
@@ -127,29 +128,13 @@ def _resolve_path(path):
     return p
 
 
-class _SlotField:
-    """Expose a writable native-style attribute backed by a slot outside __dict__."""
-    __slots__ = ("slot", "name")
-
-    def __init__(self, slot):
-        self.slot = slot
-
-    def __set_name__(self, owner, name):
-        self.name = name
-
-    def __get__(self, obj, owner=None):
-        if obj is None:
-            return self
-        try:
-            return getattr(obj, self.slot)
-        except AttributeError:
-            raise AttributeError(self.name) from None
-
-    def __set__(self, obj, value):
-        setattr(obj, self.slot, value)
-
-    def __delete__(self, obj):
-        raise AttributeError(self.name)
+_PROTECTED_ATTRS = frozenset((
+    "objects", "sounds", "position", "scale", "rotation", "name",
+    "states", "sequences", "is_inside_zregion", "sequence",
+    "width", "height", "block_regions",
+    "enable_hack", "affect_position", "affect_rotation",
+    "relative_movement", "relative_rotation",
+))
 
 
 class _WeakCallback:
@@ -178,9 +163,7 @@ def _wrap_callback(value):
 
 
 class State:
-    __slots__ = ("__dict__", "_c_sequence", "_c_on_enter", "_c_on_update", "_c_on_exit", "_c_link", "_c_parent")
-    sequence = _SlotField("_c_sequence")
-    parent = _SlotField("_c_parent")
+    __slots__ = ("__dict__", "sequence", "_c_on_enter", "_c_on_update", "_c_on_exit", "_c_link", "parent")
 
     @property
     def on_enter(self):
@@ -215,7 +198,7 @@ class State:
         self._c_link = _wrap_callback(value)
 
     def __init__(self, sequence, on_enter=None, on_update=None, on_exit=None, link=None):
-        self._c_parent = None
+        self.parent = None
         self.sequence = sequence
         self.on_enter = on_enter
         self.on_update = on_update
@@ -261,6 +244,11 @@ class objects_dict(tanita2_dict):
     def __init__(self, owner):
         super().__init__()
         self.owner = _weakref.ref(owner)
+        self._items_cache = None
+
+    def _reorder(self, keys):
+        self._items_cache = None
+        super()._reorder(keys)
 
     def __setitem__(self, key, obj):
         ancestor = self.owner()
@@ -274,7 +262,7 @@ class objects_dict(tanita2_dict):
             return
         obj._parent = self.owner
         obj._dyn_parent = _NO_DYN
-        obj._c_name = key
+        obj.name = key
         try:
             construct = getattr(obj, "construct", None)
             if previous is None and callable(construct):
@@ -284,6 +272,7 @@ class objects_dict(tanita2_dict):
             raise
         if key in self:
             self._detach(key)
+        self._items_cache = None
         super().__setitem__(key, obj)
 
     def _detach(self, key):
@@ -294,9 +283,29 @@ class objects_dict(tanita2_dict):
 
     def __delitem__(self, key):
         self._detach(key)
+        self._items_cache = None
         super().__delitem__(key)
 
+    def pop(self, key, *args):
+        if key in self:
+            self._items_cache = None
+        return super().pop(key, *args)
+
+    def popitem(self):
+        self._items_cache = None
+        return super().popitem()
+
+    def update(self, *args, **kwargs):
+        self._items_cache = None
+        return super().update(*args, **kwargs)
+
+    def setdefault(self, key, default=None):
+        if key not in self:
+            self._items_cache = None
+        return super().setdefault(key, default)
+
     def clear(self):
+        self._items_cache = None
         for key in list(self):
             del self[key]
 
@@ -310,12 +319,12 @@ class GameObject:
     __slots__ = (
         "__dict__",
         "__weakref__",
-        "_c_objects",
-        "_c_sounds",
-        "_c_position",
-        "_c_scale",
-        "_c_rotation",
-        "_c_name",
+        "objects",
+        "sounds",
+        "position",
+        "scale",
+        "rotation",
+        "name",
         "_parent",
         "_dyn_parent",
         "_updating",
@@ -325,23 +334,22 @@ class GameObject:
         "_effect_technique",
         "_effect_params",
     )
-    objects = _SlotField("_c_objects")
-    sounds = _SlotField("_c_sounds")
-    position = _SlotField("_c_position")
-    scale = _SlotField("_c_scale")
-    rotation = _SlotField("_c_rotation")
-    name = _SlotField("_c_name")
+
+    def __delattr__(self, name):
+        if name in _PROTECTED_ATTRS and name not in self.__dict__:
+            raise AttributeError(name)
+        object.__delattr__(self, name)
 
     def __init__(self):
         self._parent = None
         self._dyn_parent = _NO_DYN
         self._updating = False
-        self._c_name = ""
-        self._c_objects = objects_dict(self)
-        self._c_sounds = tanita2_dict()
-        self._c_position = vec2(0, 0)
-        self._c_scale = vec2(1, 1)
-        self._c_rotation = 0
+        self.name = ""
+        self.objects = objects_dict(self)
+        self.sounds = tanita2_dict()
+        self.position = vec2(0, 0)
+        self.scale = vec2(1, 1)
+        self.rotation = 0
         self._effect = None
         self._effect_enabled = False
         self._effect_active = False
@@ -435,7 +443,7 @@ class GameObject:
         return result + 360.0 if result < 0 else result
 
     def _world(self, p):
-        rotation, scale, pos = self._c_rotation, self._c_scale, self._c_position
+        rotation, scale, pos = self.rotation, self.scale, self.position
         if rotation == 0 and scale.x == scale.y == 1:
             q = pos + p
         else:
@@ -455,7 +463,7 @@ class GameObject:
         while node is not None:
             if type(node)._world is not gw:
                 return [node._world(p) for p in points]
-            pos, scale, angle = node._c_position, node._c_scale, node._c_rotation
+            pos, scale, angle = node.position, node.scale, node.rotation
             sx, sy = scale.x, scale.y
             if angle == 0 and sx == sy == 1:
                 points = [pos + p for p in points]
@@ -475,58 +483,72 @@ class GameObject:
         rad_fn = _math.radians
         cos_fn = _math.cos
         sin_fn = _math.sin
+        no_dyn = _NO_DYN
         ox = oy = 0.0
         while node is not None:
             if type(node)._world is not gw:
                 if ox != 0.0 or oy != 0.0:
                     points = [(x + ox, y + oy) for x, y in points]
                 return [(q.x, q.y) for q in (node._world(vec2(x, y)) for x, y in points)]
-            pos = node._c_position
-            px, py = pos.x, pos.y
-            scale = node._c_scale
+            pos = node.position
+            scale = node.scale
             sx, sy = scale.x, scale.y
-            angle = node._c_rotation
+            angle = node.rotation
             if angle == 0 and sx == 1 and sy == 1:
-                ox += px
-                oy += py
+                ox += pos.x
+                oy += pos.y
             else:
                 if ox != 0.0 or oy != 0.0:
                     points = [(x + ox, y + oy) for x, y in points]
                     ox = oy = 0.0
+                px, py = pos.x, pos.y
                 rad = rad_fn(angle)
                 c, s = cos_fn(rad), sin_fn(rad)
                 points = [(px + c * (x * sx) - s * (y * sy), py + s * (x * sx) + c * (y * sy))
                           for x, y in points]
-            parent_ref = node._parent if node._dyn_parent is _NO_DYN else node._dyn_parent
+            dyn = node._dyn_parent
+            parent_ref = node._parent if dyn is no_dyn else dyn
             node = parent_ref() if parent_ref is not None else None
         if ox != 0.0 or oy != 0.0:
             return [(x + ox, y + oy) for x, y in points]
         return points
+
+    def _world_rect_xy(self, left, top, right, bottom):
+        node = self
+        gw = GameObject._world
+        no_dyn = _NO_DYN
+        ox = oy = 0.0
+        while node is not None:
+            if type(node)._world is not gw:
+                return self._world_points_xy(((left, top), (right, top), (right, bottom), (left, bottom)))
+            scale = node.scale
+            if node.rotation != 0 or scale.x != 1 or scale.y != 1:
+                return self._world_points_xy(((left, top), (right, top), (right, bottom), (left, bottom)))
+            pos = node.position
+            ox += pos.x
+            oy += pos.y
+            dyn = node._dyn_parent
+            parent_ref = node._parent if dyn is no_dyn else dyn
+            node = parent_ref() if parent_ref is not None else None
+        l, r = left + ox, right + ox
+        t, b = top + oy, bottom + oy
+        return [(l, t), (r, t), (r, b), (l, b)]
 
     @property
     def absolute_position(self):
         return self._world(vec2(0, 0))
 
     def update_children(self, dt):
-        objs = self._c_objects
-        n = len(objs)
-        if not n:
+        objs = self.objects
+        if not objs:
             return
-        if n == 1:
-            key, child = next(iter(objs.items()))
-            fn = getattr(child, "update", None)
-            if callable(fn):
-                child._updating = True
-                try:
-                    fn(dt)
-                finally:
-                    child._updating = False
-                    if (objs.get(key) is not child and child.parent is self
-                            and not any(v is child for v in objs.values())):
-                        child._parent = None
-            return
+        items = getattr(objs, "_items_cache", None)
+        if items is None:
+            items = tuple(objs.items())
+            if isinstance(objs, objects_dict):
+                objs._items_cache = items
         objs_get = objs.get
-        for key, child in list(objs.items()):
+        for key, child in items:
             if objs_get(key) is not child:
                 continue
             fn = getattr(child, "update", None)
@@ -566,10 +588,12 @@ class GameObject:
         self._add_voice(name, path, False, streaming=True)
 
     def update_sounds(self, dt):
-        sounds = self._c_sounds
+        sounds = self.sounds
         if not sounds:
             return
         for sound in sounds.values():
+            if not sound.is_playing:
+                continue
             if not sound.nonpositionable:
                 wp = self._world(sound.position)
                 sound.render((wp.x, wp.y))
@@ -623,6 +647,9 @@ class PointContainer(GameObject):
     def __init__(self):
         GameObject.__init__(self)
         self._pts = []
+
+    def _xy_points(self):
+        return [(q.x, q.y) for q in self._pts]
 
     def __eq__(self, other):
         return self is other
@@ -701,9 +728,9 @@ class PointContainer(GameObject):
 class Region(PointContainer):
     __slots__ = ()
     def is_point_inside(self, p):
-        if not self:
+        if not self._pts:
             return False
-        pts = self._world_points_xy([(q.x, q.y) for q in self])
+        pts = self._world_points_xy(self._xy_points())
         px, py = p.x, p.y
         inside = False
         ax, ay = pts[-1]
@@ -729,19 +756,16 @@ class Region(PointContainer):
 
 
 class AnimatedObject(GameObject):
-    __slots__ = ("_c_states", "_c_sequences", "_state", "_c_is_inside_zregion")
-    sequences = _SlotField("_c_sequences")
-    states = _SlotField("_c_states")
-    is_inside_zregion = _SlotField("_c_is_inside_zregion")
+    __slots__ = ("states", "sequences", "_state", "is_inside_zregion")
 
     def __init__(self):
         # The native constructor always initializes GameObject, even when a
         # script inserts a non-cooperative mixin between the two bases.
         GameObject.__init__(self)
-        self._c_states = tanita2_dict()
-        self._c_sequences = tanita2_dict()
+        self.states = tanita2_dict()
+        self.sequences = tanita2_dict()
         self._state = None
-        self._c_is_inside_zregion = False
+        self.is_inside_zregion = False
 
     @property
     def state(self):
@@ -824,28 +848,28 @@ class AnimatedObject(GameObject):
     def update(self, dt):
         self.begin_update()
         try:
-            if self._c_is_inside_zregion:
-                self._c_is_inside_zregion = False
+            if self.is_inside_zregion:
+                self.is_inside_zregion = False
                 st = self._state
                 if st is not None:
-                    seq_name = self._c_states[st]._c_sequence
+                    seq_name = self.states[st].sequence
                     if seq_name:
-                        self._c_sequences[seq_name]._update_quad(self)
+                        self.sequences[seq_name]._update_quad(self)
                 self.update_children(dt)
                 return
-            if self._c_sounds:
+            if self.sounds:
                 self.update_sounds(dt)
             st = self._state
             if st is not None:
-                current = self._c_states[st]
+                current = self.states[st]
                 nxt = current._c_link()
                 if nxt and nxt != st:
                     self.state = nxt
                 # The native update retains the state captured before link().
                 current._c_on_update(dt)
-                seq_name = current._c_sequence
+                seq_name = current.sequence
                 if seq_name:
-                    self._c_sequences[seq_name].render(dt, self)
+                    self.sequences[seq_name].render(dt, self)
             self.update_children(dt)
         finally:
             self.end_update()
@@ -869,13 +893,15 @@ def _alloc_tex_id():
 
 _ARCHIVE_IMAGE_LIMIT = 64 << 20
 _ARCHIVE_EAGER_LIMIT = 64 << 10
-_ARCHIVE_GLOBAL_BUDGET = 32 << 20
+_ARCHIVE_GLOBAL_BUDGET = 16 << 20
+_FONT_CACHE = {}
 
 
 class _ArchiveCache:
     """Global bounded LRU cache of decoded archive RGBA frames."""
     def __init__(self):
         self._items = _OrderedDict()
+        self._bounds = {}
         self.used_bytes = 0
 
     def get(self, key):
@@ -892,13 +918,15 @@ class _ArchiveCache:
         if old is not None:
             self.used_bytes -= len(old[2])
         while self._items and self.used_bytes + size > budget:
-            _, evicted = self._items.popitem(last=False)
+            evicted_key, evicted = self._items.popitem(last=False)
+            self._bounds.pop(evicted_key, None)
             self.used_bytes -= len(evicted[2])
         self._items[key] = item
         self.used_bytes += size
 
     def clear(self):
         self._items.clear()
+        self._bounds.clear()
         self.used_bytes = 0
 
 
@@ -934,61 +962,47 @@ class Sequence:
     __slots__ = (
         "__dict__",
         "__weakref__",
-        "_c_path",
-        "_c_frames",
+        "path",
+        "frames",
         "_images",
         "_frame_sounds",
         "_video_sound",
-        "_c_position",
-        "_c_bounding_box",
-        "_c_visible",
-        "_c_opacity",
-        "_c_layer",
-        "_c_horizontal_flip",
-        "_c_vertical_flip",
+        "position",
+        "bounding_box",
+        "visible",
+        "opacity",
+        "layer",
+        "horizontal_flip",
+        "vertical_flip",
         "_quad",
         "_c_frame",
-        "_c_fps",
-        "_c_looped",
-        "_c_reversed",
-        "_c_is_playing",
-        "_c_is_over",
+        "fps",
+        "looped",
+        "reversed",
+        "is_playing",
+        "is_over",
         "_phase",
     )
-    path = _SlotField("_c_path")
-    frames = _SlotField("_c_frames")
-    position = _SlotField("_c_position")
-    bounding_box = _SlotField("_c_bounding_box")
-    visible = _SlotField("_c_visible")
-    opacity = _SlotField("_c_opacity")
-    layer = _SlotField("_c_layer")
-    fps = _SlotField("_c_fps")
-    looped = _SlotField("_c_looped")
-    reversed = _SlotField("_c_reversed")
-    vertical_flip = _SlotField("_c_vertical_flip")
-    horizontal_flip = _SlotField("_c_horizontal_flip")
-    is_playing = _SlotField("_c_is_playing")
-    is_over = _SlotField("_c_is_over")
 
     def __init__(self, path, frames):
-        self._c_path = path
-        self._c_frames = tuple(range(frames)) if isinstance(frames, int) else tuple(frames)
-        if not self._c_frames:
+        self.path = path
+        self.frames = tuple(range(frames)) if isinstance(frames, int) else tuple(frames)
+        if not self.frames:
             raise ValueError("empty sequence")
         self._images = ()
         self._frame_sounds = {}
         self._video_sound = None
-        self._c_position = vec2(0, 0)
-        self._c_bounding_box = vec2(0, 0)
-        self._c_visible = True
-        self._c_opacity = 1.0
-        self._c_layer = 0
-        self._c_horizontal_flip = self._c_vertical_flip = False
+        self.position = vec2(0, 0)
+        self.bounding_box = vec2(0, 0)
+        self.visible = True
+        self.opacity = 1.0
+        self.layer = 0
+        self.horizontal_flip = self.vertical_flip = False
         self._quad = None
         self._c_frame = 0
-        self._c_fps = 24
-        self._c_looped = self._c_reversed = False
-        self._c_is_playing = self._c_is_over = False
+        self.fps = 24
+        self.looped = self.reversed = False
+        self.is_playing = self.is_over = False
         self._phase = 0.0
 
     @property
@@ -997,27 +1011,27 @@ class Sequence:
 
     @frame.setter
     def frame(self, index):
-        fc = len(self._c_frames)
+        fc = len(self.frames)
         idx = int(index) % fc
-        if self._c_reversed:
+        if self.reversed:
             idx = fc - 1 - idx
         self._c_frame = idx
-        self._c_is_over = False
-        self._c_is_playing = False
+        self.is_over = False
+        self.is_playing = False
         self._phase = 0.0
 
     @property
     def frame_count(self):
-        return len(self._c_frames)
+        return len(self.frames)
 
     def play(self):
-        self._c_is_playing = True
-        self._c_is_over = False
+        self.is_playing = True
+        self.is_over = False
         if self._video_sound is not None:
             self._video_sound.play()
 
     def stop(self):
-        self._c_is_playing = False
+        self.is_playing = False
         self._phase = 0.0
         if self._video_sound is not None:
             self._video_sound.stop()
@@ -1092,15 +1106,16 @@ class Sequence:
             self.bounding_box = vec2(*first_bounds)
 
     def _corners(self, width, height, owner, position=None):
-        base = self._c_position if position is None else position
+        base = self.position if position is None else position
         bx, by = base.x, base.y
-        left, right = (bx + width, bx) if self._c_horizontal_flip else (bx, bx + width)
-        top, bottom = (by + height, by) if self._c_vertical_flip else (by, by + height)
-        pts = ((left, top), (right, top), (right, bottom), (left, bottom))
-        return owner._world_points_xy(pts) if owner is not None else list(pts)
+        left, right = (bx + width, bx) if self.horizontal_flip else (bx, bx + width)
+        top, bottom = (by + height, by) if self.vertical_flip else (by, by + height)
+        if owner is not None:
+            return owner._world_rect_xy(left, top, right, bottom)
+        return [(left, top), (right, top), (right, bottom), (left, bottom)]
 
     def _update_quad(self, owner, position=None):
-        bb = self._c_bounding_box
+        bb = self.bounding_box
         self._quad = self._corners(bb.x, bb.y, owner, position)
 
     def _current_image(self, index=None):
@@ -1128,15 +1143,15 @@ class Sequence:
             w, h, rgba = image
             tex_id = 0
             fmt = 1 if yuv else 0
-        bb = self._c_bounding_box
+        bb = self.bounding_box
         # DDS padding belongs to the texture quad, not to the hit box.
         quad = self._corners(bb.x, bb.y, owner, position)
         self._quad = quad
-        opacity = self._c_opacity
-        if self._c_visible and opacity > 0:
+        opacity = self.opacity
+        if self.visible and opacity > 0:
             if (w, h) != (bb.x, bb.y):
                 quad = self._corners(w, h, owner, position)
-            session._draw(rgba, (w, h), quad, opacity, self._c_layer, yuv, tex_id, None, fmt)
+            session._draw(rgba, (w, h), quad, opacity, self.layer, yuv, tex_id, None, fmt)
 
     def is_inside(self, point):
         if not self.visible or not self._quad:
@@ -1151,29 +1166,29 @@ class Sequence:
         return 0 <= u < 1 and 0 <= v < 1
 
     def render(self, dt, owner=None):
-        self._c_is_over = False
-        if self._c_is_playing and self._c_fps > 0:
+        self.is_over = False
+        if self.is_playing and self.fps > 0:
             prev = self._c_frame
-            phase = self._phase + dt * self._c_fps
+            phase = self._phase + dt * self.fps
             steps = int(phase)
             self._phase = phase - steps
-            rev = self._c_reversed
-            fc = len(self._c_frames)
+            rev = self.reversed
+            fc = len(self.frames)
             frame = prev + (-steps if rev else steps)
             is_over = not 0 <= frame < fc
-            self._c_is_over = is_over
-            if self._c_looped:
+            self.is_over = is_over
+            if self.looped:
                 self._c_frame = frame % fc
             elif is_over:
                 self._c_frame = 0 if rev else fc - 1
-                self._c_is_playing = False
+                self.is_playing = False
                 self._phase = 0.0
             else:
                 self._c_frame = frame
-            if self._video_sound is not None and self._c_is_playing:
+            if self._video_sound is not None and self.is_playing:
                 self._video_sound.render()
             if steps > 0 and self._frame_sounds:
-                if self._c_looped:
+                if self.looped:
                     played = (
                         (prev - k if rev else prev + k) % fc
                         for k in range(min(steps, fc))
@@ -1191,7 +1206,7 @@ class Sequence:
         f = self._c_frame
         if imgs:
             self._submit(imgs[f], owner)
-        return self._c_frames[f]
+        return self.frames[f]
 
 
 class VideoSequence(Sequence):
@@ -1214,10 +1229,10 @@ class VideoSequence(Sequence):
         self._c_frame = 0
 
     def render(self, dt, owner=None):
-        self._c_is_over = False
-        if self._c_is_playing:
-            if self._c_fps > 0:
-                self._phase += dt * self._c_fps
+        self.is_over = False
+        if self.is_playing:
+            if self.fps > 0:
+                self._phase += dt * self.fps
                 steps = int(self._phase)
                 self._phase -= steps
             else:
@@ -1226,8 +1241,8 @@ class VideoSequence(Sequence):
                 pixels = self._stream.next_frame()
                 if pixels is None:
                     self.stop()
-                    self._c_is_over = True
-                    if self._c_looped:
+                    self.is_over = True
+                    if self.looped:
                         self.play()
                     return
                 if self._image is not None:
@@ -1241,15 +1256,13 @@ class VideoSequence(Sequence):
 
 
 class Location(GameObject):
-    __slots__ = ("_c_width", "_c_height")
-    width = _SlotField("_c_width")
-    height = _SlotField("_c_height")
+    __slots__ = ("width", "height")
 
     def __init__(self):
         super().__init__()
-        self._c_name = ""
-        self._c_width = 960
-        self._c_height = 540
+        self.name = ""
+        self.width = 960
+        self.height = 540
 
     def on_update(self, dt):
         self.update(dt)
@@ -1260,13 +1273,11 @@ class Location(GameObject):
 
 
 class KeyPoint:
-    __slots__ = ("__dict__", "_c_index", "_c_speed", "_reached")
-    index = _SlotField("_c_index")
-    speed = _SlotField("_c_speed")
+    __slots__ = ("__dict__", "index", "speed", "_reached")
 
     def __init__(self, index=0, speed=0.0):
-        self._c_index = index
-        self._c_speed = speed
+        self.index = index
+        self.speed = speed
         self._reached = False
 
     @property
@@ -1299,11 +1310,11 @@ class _PathIterator:
 
 class Path(PointContainer):
     __slots__ = (
-        "_c_enable_hack",
-        "_c_affect_position",
-        "_c_affect_rotation",
-        "_c_relative_movement",
-        "_c_relative_rotation",
+        "enable_hack",
+        "affect_position",
+        "affect_rotation",
+        "relative_movement",
+        "relative_rotation",
         "_keys",
         "_reversed",
         "_route",
@@ -1315,11 +1326,6 @@ class Path(PointContainer):
         "_playing",
         "_target",
     )
-    enable_hack = _SlotField("_c_enable_hack")
-    affect_position = _SlotField("_c_affect_position")
-    affect_rotation = _SlotField("_c_affect_rotation")
-    relative_movement = _SlotField("_c_relative_movement")
-    relative_rotation = _SlotField("_c_relative_rotation")
 
     def __iter__(self):
         return _PathIterator(self)
@@ -1327,9 +1333,9 @@ class Path(PointContainer):
     def __init__(self):
         super().__init__()
         self._keys = KeyPointList()
-        self._c_affect_position = self._c_affect_rotation = True
-        self._c_relative_movement = self._c_relative_rotation = True
-        self._c_enable_hack = False
+        self.affect_position = self.affect_rotation = True
+        self.relative_movement = self.relative_rotation = True
+        self.enable_hack = False
         self._reversed = False
         self._route = []
         self._seg_len = []
@@ -1772,12 +1778,11 @@ def _corner_route(a, b, outer, blocks, clear):
 
 
 class PathFindRegion(Region):
-    __slots__ = ("_c_block_regions",)
-    block_regions = _SlotField("_c_block_regions")
+    __slots__ = ("block_regions",)
 
     def __init__(self):
         super().__init__()
-        self._c_block_regions = tanita2_dict()
+        self.block_regions = tanita2_dict()
 
     def is_point_inside(self, p):
         return super().is_point_inside(p) and not any(
@@ -1805,124 +1810,30 @@ class PathFindRegion(Region):
         result = Path()
         if not (_math.isfinite(a.x) and _math.isfinite(a.y) and _math.isfinite(b.x) and _math.isfinite(b.y)):
             return result
-        outer = _poly_data(self)
-        if outer is None:
+        if len(self._pts) < 3:
             return result
-        blocks = []
-        trapped = []
+        outer_pts = self._world_points_xy(self._xy_points())
+        block_pts = []
+        trapped_mask = []
+        ax, ay = a.x, a.y
         for region in _iter_regions(self.block_regions):
-            block = _poly_data(region)
-            if block is None:
+            if len(region._pts) < 3:
                 continue
-            if _point_in_poly(a.x, a.y, block):
-                # A character's own footprint moves with it. Do not ignore a
-                # stationary obstacle just because it covers the starting point.
+            pts = region._world_points_xy(region._xy_points())
+            inside = False
+            px0, py0 = pts[-1]
+            for px1, py1 in pts:
+                if (py0 > ay) != (py1 > ay) and ax < (px1 - px0) * (ay - py0) / (py1 - py0) + px0:
+                    inside = not inside
+                px0, py0 = px1, py1
+            if inside:
                 owner = region.parent
                 if owner is not None and owner.absolute_position == a:
                     continue
-                trapped.append(block)
-            blocks.append(block)
-        start_a = a
-        if not _point_in_poly(a.x, a.y, outer):
-            exit_point = _escape_outside(a, outer, blocks)
-            if exit_point is None:
-                return result
-            start_a = exit_point
-        elif trapped:
-            exit_point = _escape_block(a, b, outer, blocks, trapped)
-            if exit_point is None:
-                return result
-            start_a = exit_point
-        if not _point_in_poly(b.x, b.y, outer) or any(_point_in_poly(b.x, b.y, blk) for blk in blocks):
-            b = _project_goal(start_a, b, outer, blocks)
-            if b is None:
-                if start_a != a:
-                    result.push(self._route_point(a))
-                    result.push(self._route_point(start_a))
-                return result
-
-        def clear(p, q):
-            return _segment_clear(p.x, p.y, q.x, q.y, outer, blocks)
-
-        def emit(points):
-            if start_a != a:
-                points = [a, *points]
-            filtered = [points[0]]
-            for p in points[1:-1]:
-                prev_p = filtered[-1]
-                if int(p.x - prev_p.x) != 0 or int(p.y - prev_p.y) != 0:
-                    filtered.append(p)
-            if len(points) >= 2:
-                end_p = points[-1]
-                if len(filtered) >= 2 and int(end_p.x - filtered[-1].x) == 0 and int(end_p.y - filtered[-1].y) == 0:
-                    filtered[-1] = end_p
-                else:
-                    filtered.append(end_p)
-            for p in filtered:
-                result.push(self._route_point(p))
-
-        if clear(start_a, b):
-            emit([start_a, b])
-            return result
-        step = 4
-        gx, gy = round((b.x - start_a.x) / step), round((b.y - start_a.y) / step)
-        # 8-directional A* matching PathFindRegion_.cpp (MicroPather costs).
-        moves = (
-            (1, 0, 1.0), (-1, 0, 1.0),
-            (0, 1, 2.0), (0, -1, 2.0),
-            (1, 1, 1.4), (-1, 1, 1.4), (1, -1, 1.4), (-1, -1, 1.4),
-        )
-        start = (0, 0)
-        g_cost = {start: 0.0}
-        prev = {start: None}
-        pts = {start: start_a}
-        closed = set()
-        open_heap = [(max(abs(gx), abs(gy)), 0.0, start)]
-        while open_heap and len(prev) <= 65536:
-            _, cg, cell = _heapq.heappop(open_heap)
-            if cell in closed:
-                continue
-            closed.add(cell)
-            cp = pts[cell]
-            cx, cy = cell
-            if abs(cx - gx) <= 1 and abs(cy - gy) <= 1 and clear(cp, b):
-                chain = []
-                cur = cell
-                while cur is not None:
-                    chain.append(pts[cur])
-                    cur = prev[cur]
-                chain.reverse()
-                if chain[-1] != b:
-                    chain.append(b)
-                emit(_straighten(chain, clear))
-                break
-            for dx, dy, move_cost in moves:
-                nxt = (cx + dx, cy + dy)
-                if nxt in closed:
-                    continue
-                ng = cg + move_cost
-                old_g = g_cost.get(nxt)
-                if old_g is not None and ng >= old_g:
-                    continue
-                np = pts.get(nxt)
-                if np is None:
-                    np = start_a + vec2(nxt[0] * step, nxt[1] * step)
-                    if not _point_in_poly(np.x, np.y, outer) or any(_point_in_poly(np.x, np.y, blk) for blk in blocks):
-                        continue
-                    pts[nxt] = np
-                if not clear(cp, np):
-                    continue
-                g_cost[nxt] = ng
-                prev[nxt] = cell
-                h = max(abs(nxt[0] - gx), abs(nxt[1] - gy))
-                _heapq.heappush(open_heap, (ng + h, ng, nxt))
-        if not result:
-            corner = _corner_route(start_a, b, outer, blocks, clear)
-            if corner:
-                emit(corner)
-            elif start_a != a:
-                result.push(self._route_point(a))
-                result.push(self._route_point(start_a))
+            block_pts.append(pts)
+            trapped_mask.append(inside)
+        for rx, ry in _find_path_native(outer_pts, block_pts, trapped_mask, ax, ay, b.x, b.y):
+            result.push(self._route_point(vec2(rx, ry)))
         return result
 
 
@@ -1958,21 +1869,29 @@ class _PythonLogger:
 
 
 class LayerImage(GameObject):
-    __slots__ = ("_c_sequence",)
-    sequence = _SlotField("_c_sequence")
+    __slots__ = ("sequence",)
 
     def __init__(self):
         super().__init__()
-        self._c_sequence = None
+        self.sequence = None
 
     def load_image(self, path, compressed=True):
         if _is_archive_id(path):
-            w, h, bw, bh, fmt, data = _archive_texture_raw(
-                session, _resolve_dir_hash(path.path), None, int(path.kind)
-            )
-            self.sequence = Sequence(path, (data,))
+            dir_hash = _resolve_dir_hash(path.path)
+            kind = int(path.kind)
+            key = (dir_hash, None, kind)
+            cached = _ARCHIVE_CACHE.get(key)
+            if cached is None:
+                w, h, bw, bh, fmt, data = _archive_texture_raw(session, dir_hash, None, kind)
+                item = (w, h, data, _alloc_tex_id(), fmt)
+                _ARCHIVE_CACHE.put(key, item, min(_ARCHIVE_GLOBAL_BUDGET, _ARCHIVE_IMAGE_LIMIT))
+                _ARCHIVE_CACHE._bounds[key] = (bw, bh)
+            else:
+                item = cached
+                bw, bh = _ARCHIVE_CACHE._bounds.get(key, (item[0], item[1]))
+            self.sequence = Sequence(path, (item[2],))
             self.sequence.bounding_box = vec2(bw, bh)
-            self.sequence._images = ((w, h, data, _alloc_tex_id(), fmt),)
+            self.sequence._images = (item,)
             return
         if isinstance(path, ResourceId):
             path = path.path
@@ -2024,11 +1943,19 @@ class TextRenderObject(GameObject):
         if len(widths) > 256:
             raise ValueError("expected at most 256 glyph metrics")
         self._widths = widths + [0] * (256 - len(widths))
-        raw_glyphs = {}
-        first_bounds = (0, 0)
         if _is_archive_id(directory_path):
             dir_hash = _resolve_dir_hash(directory_path.path)
             kind = int(directory_path.kind)
+            font_key = ("archive", dir_hash, kind, tuple(widths))
+            cached = _FONT_CACHE.get(font_key)
+            if cached is not None:
+                self._atlas, self._glyphs, first_bounds, sorted_keys = cached
+                seq = Sequence(directory_path, sorted_keys)
+                seq.bounding_box = vec2(*first_bounds)
+                self._sequence = seq
+                return
+            raw_glyphs = {}
+            first_bounds = (0, 0)
             for i in range(len(widths)):
                 try:
                     w, h, bw, bh, rgba = _archive_texture(session, dir_hash, i, kind)
@@ -2039,6 +1966,16 @@ class TextRenderObject(GameObject):
                     first_bounds = (bw, bh)
         else:
             directory = _resolve_path(directory_path.path if isinstance(directory_path, ResourceId) else directory_path)
+            font_key = ("file", str(directory), tuple(widths))
+            cached = _FONT_CACHE.get(font_key)
+            if cached is not None:
+                self._atlas, self._glyphs, first_bounds, sorted_keys = cached
+                seq = Sequence(directory_path, sorted_keys)
+                seq.bounding_box = vec2(*first_bounds)
+                self._sequence = seq
+                return
+            raw_glyphs = {}
+            first_bounds = (0, 0)
             for i in range(len(widths)):
                 p = directory / f"{i}.dds"
                 if not p.is_file():
@@ -2082,9 +2019,14 @@ class TextRenderObject(GameObject):
                 dst_off = (py0 + row) * dst_stride + px0 * 4
                 buf[dst_off:dst_off + row_bytes] = rgba[src_off:src_off + row_bytes]
             glyphs[i] = (w, h, px0 * inv_w, py0 * inv_h, (px0 + w) * inv_w, (py0 + h) * inv_h)
-        self._atlas = (atlas_w, atlas_h, bytes(buf), _alloc_tex_id())
+        atlas = (atlas_w, atlas_h, bytes(buf), _alloc_tex_id())
+        sorted_keys = tuple(sorted(glyphs))
+        if len(_FONT_CACHE) >= 32:
+            _FONT_CACHE.clear()
+        _FONT_CACHE[font_key] = (atlas, glyphs, first_bounds, sorted_keys)
+        self._atlas = atlas
         self._glyphs = glyphs
-        seq = Sequence(directory_path, tuple(sorted(glyphs)))
+        seq = Sequence(directory_path, sorted_keys)
         seq.bounding_box = vec2(*first_bounds)
         self._sequence = seq
 
@@ -2123,13 +2065,13 @@ class TextRenderObject(GameObject):
         align = 0.0
         if self._center_align and self._width * 0.75 < total < self._width:
             align = (self._width - total) / len(codes)
-        pos = seq._c_position
+        pos = seq.position
         px, py = pos.x, pos.y
-        bb = seq._c_bounding_box
+        bb = seq.bounding_box
         bw, bh = bb.x, bb.y
         seq._quad = self._world_points_xy(((px, py), (px + bw, py), (px + bw, py + bh), (px, py + bh)))
-        hflip, vflip = seq._c_horizontal_flip, seq._c_vertical_flip
-        opacity, layer = seq._c_opacity, seq._c_layer
+        hflip, vflip = seq.horizontal_flip, seq.vertical_flip
+        opacity, layer = seq.opacity, seq.layer
         aw, ah, atlas_rgba, atlas_id = self._atlas
         glyphs = self._glyphs
         viewport = _text_viewport

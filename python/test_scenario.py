@@ -536,6 +536,25 @@ _c_jif = _m_code(
 )
 _fn_jif = py24.Py24Function(py24.loads_marshal_24(_c_jif), {})
 assert _fn_jif(0) == 0 and _fn_jif(1) == 99
+_c_for_ret = _m_code(
+    _op(120, 30) + _op(124, 0) + _op(68) + _op(93, 18) + _op(125, 1)
+    + _op(124, 1) + _op(111, 5) + _op(1) + _op(124, 1) + _op(83)
+    + _op(1) + _op(113, 7) + _op(87) + _op(100, 0) + _op(83),
+    consts=(b"N",), varnames=("items", "x"), argcount=1, name="for_ret",
+)
+_fn_for_ret = py24.Py24Function(py24.loads_marshal_24(_c_for_ret), {})
+_c_for_brk = _m_code(
+    _op(120, 27) + _op(124, 0) + _op(68) + _op(93, 15) + _op(125, 1)
+    + _op(124, 1) + _op(111, 2) + _op(1) + _op(80)
+    + _op(1) + _op(113, 7) + _op(87) + _op(100, 0) + _op(83)
+    + _op(124, 1) + _op(83),
+    consts=(b"N",), varnames=("items", "x"), argcount=1, name="for_brk",
+)
+_fn_for_brk = py24.Py24Function(py24.loads_marshal_24(_c_for_brk), {})
+for _i in range(10):
+    assert _fn_for_ret([0, 0, 7, 9]) == 7 and _fn_for_ret([0, 0]) is None
+    assert _fn_for_brk([0, 0, 5, 9]) == 5 and _fn_for_brk([0, 0]) is None
+assert _fn_for_ret._compiled is not None and _fn_for_brk._compiled is not None
 
 
 # Compare cold and compiled functions, including Python 2 stack and frame semantics.

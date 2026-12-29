@@ -197,6 +197,92 @@ fn decode_wav_pcm(bytes: &[u8]) -> Option<io::Result<Vec<f32>>> {
     }
     Some(Ok(out))
 }
+fn decode_wav_pcm_compact(bytes: &[u8]) -> Option<io::Result<(Vec<i16>, u8, u32)>> {
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut off = 12;
+    let mut fmt = None;
+    let mut pcm_data = None;
+    while off + 8 <= bytes.len() {
+        let id = &bytes[off..off + 4];
+        let size = u32::from_le_bytes(bytes[off + 4..off + 8].try_into().ok()?) as usize;
+        let start = off + 8;
+        let end = start.checked_add(size)?;
+        if end > bytes.len() {
+            return Some(Err(io::Error::other("truncated WAV chunk")));
+        }
+        if id == b"fmt " && size >= 16 {
+            let tag = u16::from_le_bytes([bytes[start], bytes[start + 1]]);
+            let ch = u16::from_le_bytes([bytes[start + 2], bytes[start + 3]]);
+            let sr = u32::from_le_bytes(bytes[start + 4..start + 8].try_into().ok()?);
+            let bps = u16::from_le_bytes([bytes[start + 14], bytes[start + 15]]);
+            if tag != 1 {
+                return None;
+            }
+            fmt = Some((ch, sr, bps));
+        } else if id == b"data" {
+            pcm_data = Some(&bytes[start..end]);
+        }
+        off = end.checked_add(size & 1)?;
+    }
+    let (ch, sr, bps) = fmt?;
+    let data = pcm_data?;
+    if !matches!(ch, 1 | 2) || !matches!(bps, 8 | 16) || !(1..=384_000).contains(&sr) {
+        return None;
+    }
+    let step = usize::from(ch) * usize::from(bps / 8);
+    if data.is_empty() || !data.len().is_multiple_of(step) {
+        return Some(Err(io::Error::other("invalid WAV PCM data length")));
+    }
+    let in_frames = data.len() / step;
+    let out_frames = ((in_frames as u64)
+        .checked_mul(RATE as u64)?
+        .checked_add(u64::from(sr) - 1)?
+        / u64::from(sr)) as usize;
+    if out_frames == 0 || out_frames.checked_mul(8).is_none_or(|b| b > (64 << 20)) {
+        return Some(Err(io::Error::other("decoded WAV too large or empty")));
+    }
+    let samples = if bps == 8 {
+        data.iter().map(|&b| (i16::from(b) - 128) << 8).collect()
+    } else {
+        data.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| i16::from_le_bytes(*b))
+            .collect()
+    };
+    Some(Ok((samples, ch as u8, sr)))
+}
+pub fn voice_from_bytes(bytes: &[u8], gain: f32) -> io::Result<Voice> {
+    if let Some(res) = decode_wav_pcm_compact(bytes) {
+        let (samples, ch, sr) = res?;
+        return Voice::new_i16(samples, ch, sr, gain);
+    }
+    Voice::new(audio_from_bytes(bytes)?, gain)
+}
+pub fn voice_from_path(path: &Path, gain: f32) -> io::Result<Voice> {
+    if let Ok(file) = std::fs::File::open(path)
+        && let Ok(meta) = file.metadata()
+        && meta.len() >= 12
+        && meta.len() <= (64 << 20)
+    {
+        let mut head = [0u8; 12];
+        let mut f = file;
+        if f.read_exact(&mut head).is_ok() && &head[0..4] == b"RIFF" && &head[8..12] == b"WAVE" {
+            let mut bytes = Vec::with_capacity(meta.len() as usize);
+            bytes.extend_from_slice(&head);
+            f.take((64 << 20) + 1).read_to_end(&mut bytes)?;
+            if bytes.len() <= (64 << 20)
+                && let Some(res) = decode_wav_pcm_compact(&bytes)
+            {
+                let (samples, ch, sr) = res?;
+                return Voice::new_i16(samples, ch, sr, gain);
+            }
+        }
+    }
+    Voice::new(audio(path)?, gain)
+}
 pub fn audio_from_bytes(bytes: &[u8]) -> io::Result<Vec<f32>> {
     if let Some(res) = decode_wav_pcm(bytes) {
         return res;

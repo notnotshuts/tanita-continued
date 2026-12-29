@@ -190,6 +190,7 @@ fn open_audio() -> Option<sdl2::audio::AudioQueue<f32>> {
 
 struct Runtime {
     t2: Py<PyModule>,
+    voices: Py<PyAny>,
     engine: Py<PyAny>,
     session: Py<script::Session>,
     vec2: Py<PyAny>,
@@ -203,10 +204,12 @@ impl Runtime {
             let result =
                 py24.call_method1("boot_game", (game_dir.to_string_lossy().into_owned(),))?;
             let engine = result.get_item(0)?;
+            let voices = t2.getattr("_voices")?;
             let session: Py<script::Session> = t2.getattr("session")?.extract()?;
             let vec2 = t2.getattr("vec2")?;
             Ok(Self {
                 t2: t2.unbind(),
+                voices: voices.unbind(),
                 engine: engine.unbind(),
                 session,
                 vec2: vec2.unbind(),
@@ -246,39 +249,39 @@ impl Runtime {
             // End events arrive child-first. The stable range sort needs the
             // parent first when nested effects cover exactly the same sprites.
             let spans = raw_effects
-                .into_iter()
+                .iter()
                 .rev()
                 .map(|ef| EffectSpan {
                     start: ef.start,
                     end: ef.end,
-                    key: ef.key,
-                    fragment: ef.fragment,
+                    key: ef.key.clone(),
+                    fragment: ef.fragment.clone(),
                     uniforms: ef
                         .uniforms
-                        .into_iter()
+                        .iter()
                         .map(|(k, v)| {
                             let u = match v {
-                                script::ScriptUniform::Float(x) => EffectUniform::Float(x),
-                                script::ScriptUniform::Int(x) => EffectUniform::Int(x),
-                                script::ScriptUniform::Vec2(x) => EffectUniform::Vec2(x),
-                                script::ScriptUniform::Vec3(x) => EffectUniform::Vec3(x),
-                                script::ScriptUniform::Vec4(x) => EffectUniform::Vec4(x),
-                                script::ScriptUniform::Mat4(x) => EffectUniform::Mat4(x),
+                                script::ScriptUniform::Float(x) => EffectUniform::Float(*x),
+                                script::ScriptUniform::Int(x) => EffectUniform::Int(*x),
+                                script::ScriptUniform::Vec2(x) => EffectUniform::Vec2(*x),
+                                script::ScriptUniform::Vec3(x) => EffectUniform::Vec3(*x),
+                                script::ScriptUniform::Vec4(x) => EffectUniform::Vec4(*x),
+                                script::ScriptUniform::Mat4(x) => EffectUniform::Mat4(*x),
                             };
-                            (k, u)
+                            (k.clone(), u)
                         })
                         .collect(),
                     textures: ef
                         .textures
-                        .into_iter()
+                        .iter()
                         .map(|t| {
                             let bytes = t.pixels.bind(py);
                             EffectTexture {
-                                name: t.name,
+                                name: t.name.clone(),
                                 key: t.tex_id as usize,
                                 size: t.size,
                                 format: map_format(t.format),
-                                pixels: bytes.as_bytes().to_vec(),
+                                pixels: bytes.as_bytes(),
                             }
                         })
                         .collect(),
@@ -312,9 +315,8 @@ impl Runtime {
 
     fn mix_audio(&self, frames: usize) -> PyResult<Vec<f32>> {
         Python::attach(|py| {
-            self.t2
-                .call_method1(py, "mix_audio", (frames,))?
-                .extract(py)
+            let s = self.session.borrow(py);
+            script::mix_audio_from_iter(py, &s, self.voices.bind(py), frames)
         })
     }
 

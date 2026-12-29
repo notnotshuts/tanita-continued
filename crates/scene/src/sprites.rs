@@ -36,22 +36,32 @@ pub enum EffectUniform {
 }
 
 #[derive(Clone, Debug)]
-pub struct EffectTexture {
+pub struct EffectTexture<'a> {
     pub name: String,
     pub key: usize,
     pub size: [u16; 2],
     pub format: PixelFormat,
-    pub pixels: Vec<u8>,
+    pub pixels: &'a [u8],
 }
 
 #[derive(Clone, Debug)]
-pub struct EffectSpan {
+pub struct EffectSpan<'a> {
     pub start: usize,
     pub end: usize,
     pub key: String,
     pub fragment: String,
     pub uniforms: Vec<(String, EffectUniform)>,
-    pub textures: Vec<EffectTexture>,
+    pub textures: Vec<EffectTexture<'a>>,
+}
+
+#[derive(Clone, Debug)]
+struct PreparedSpan {
+    start: usize,
+    end: usize,
+    key: String,
+    fragment: String,
+    uniforms: Vec<(String, EffectUniform)>,
+    textures: Vec<(String, Texture2D)>,
 }
 
 pub(crate) fn sort_indices(layers: &[i32]) -> Vec<usize> {
@@ -79,7 +89,7 @@ pub struct SpriteBatch {
     max_bytes: usize,
     tick: u64,
     meshes: Vec<DrawMesh>,
-    spans: Vec<EffectSpan>,
+    spans: Vec<PreparedSpan>,
     yuv_material: Option<Material>,
     video_tex: Option<(Texture2D, [u16; 2])>,
     s3tc_supported: Option<bool>,
@@ -130,7 +140,11 @@ fn evict_oldest<T>(
     evicted
 }
 
-fn remap_spans(spans: Vec<EffectSpan>, cmd_to_mesh: &[usize], mesh_len: usize) -> Vec<EffectSpan> {
+fn remap_spans(
+    spans: Vec<PreparedSpan>,
+    cmd_to_mesh: &[usize],
+    mesh_len: usize,
+) -> Vec<PreparedSpan> {
     let max_cmd = cmd_to_mesh.len().saturating_sub(1);
     spans
         .into_iter()
@@ -149,7 +163,7 @@ fn remap_spans(spans: Vec<EffectSpan>, cmd_to_mesh: &[usize], mesh_len: usize) -
 }
 
 fn partition_spans(
-    spans: &[EffectSpan],
+    spans: &[PreparedSpan],
     range_start: usize,
     range_end: usize,
 ) -> Vec<(usize, Vec<usize>)> {
@@ -322,7 +336,11 @@ impl SpriteBatch {
     pub fn prepare(&mut self, commands: Vec<SpriteCmd<'_>>) {
         self.prepare_with_effects(commands, Vec::new());
     }
-    pub fn prepare_with_effects(&mut self, commands: Vec<SpriteCmd<'_>>, spans: Vec<EffectSpan>) {
+    pub fn prepare_with_effects(
+        &mut self,
+        commands: Vec<SpriteCmd<'_>>,
+        spans: Vec<EffectSpan<'_>>,
+    ) {
         self.clear();
         let has_spans = !spans.is_empty();
         // Preserve draw-order ranges when effect spans bracket subtrees.
@@ -390,7 +408,29 @@ impl SpriteBatch {
         }
         cmd_to_mesh.push(self.meshes.len());
         self.spans = if has_spans {
-            remap_spans(spans, &cmd_to_mesh, self.meshes.len())
+            let prepared = spans
+                .into_iter()
+                .map(|sp| {
+                    let textures = sp
+                        .textures
+                        .into_iter()
+                        .map(|et| {
+                            let tex =
+                                self.texture_from_parts(et.key, et.size, et.format, et.pixels);
+                            (et.name, tex)
+                        })
+                        .collect();
+                    PreparedSpan {
+                        start: sp.start,
+                        end: sp.end,
+                        key: sp.key,
+                        fragment: sp.fragment,
+                        uniforms: sp.uniforms,
+                        textures,
+                    }
+                })
+                .collect();
+            remap_spans(prepared, &cmd_to_mesh, self.meshes.len())
         } else {
             Vec::new()
         };
@@ -410,7 +450,7 @@ impl SpriteBatch {
         }
         self.yuv_material.as_ref()
     }
-    fn compile_effect(&mut self, span: &EffectSpan) -> Option<Material> {
+    fn compile_effect(&mut self, span: &PreparedSpan) -> Option<Material> {
         // Both shader source and binding layout can change between draws.
         use std::hash::{Hash, Hasher};
         let mut hash = std::collections::hash_map::DefaultHasher::new();
@@ -422,8 +462,8 @@ impl SpriteBatch {
         let mut cache_key = format!("{}#{:x}", span.key, hash.finish());
         if !span.textures.is_empty() {
             cache_key.push('|');
-            for t in &span.textures {
-                cache_key.push_str(&t.name);
+            for (name, _) in &span.textures {
+                cache_key.push_str(name);
                 cache_key.push(',');
             }
         }
@@ -454,7 +494,7 @@ impl SpriteBatch {
             UniformDesc::new(name, ut)
         }))
         .collect();
-        let textures: Vec<String> = span.textures.iter().map(|t| t.name.clone()).collect();
+        let textures: Vec<String> = span.textures.iter().map(|(n, _)| n.clone()).collect();
         match load_material(
             ShaderSource::Glsl {
                 vertex: include_str!("screen.vert"),
@@ -531,7 +571,7 @@ impl SpriteBatch {
         parent_target: &RenderTarget,
         time: f32,
         dt: f32,
-        spans: &[EffectSpan],
+        spans: &[PreparedSpan],
     ) {
         if depth >= 8 {
             self.draw_range(start, end);
@@ -571,7 +611,7 @@ impl SpriteBatch {
             if children.is_empty() {
                 self.draw_range(sp.start, sp.end);
             } else {
-                let child_spans: Vec<EffectSpan> =
+                let child_spans: Vec<PreparedSpan> =
                     children.iter().map(|&i| spans[i].clone()).collect();
                 self.draw_span_tree(
                     sp.start,
@@ -602,9 +642,8 @@ impl SpriteBatch {
                     EffectUniform::Mat4(v) => mat.set_uniform(name, Mat4::from_cols_array(v)),
                 }
             }
-            for et in &sp.textures {
-                let tex = self.texture_from_parts(et.key, et.size, et.format, &et.pixels);
-                mat.set_texture(&et.name, tex);
+            for (name, tex) in &sp.textures {
+                mat.set_texture(name, tex.clone());
             }
             gl_use_material(&mat);
             draw_texture_ex(
@@ -677,7 +716,7 @@ mod tests {
     }
     #[test]
     fn remap_and_partition_nested_spans() {
-        let mk = |start, end, key: &str| EffectSpan {
+        let mk = |start, end, key: &str| PreparedSpan {
             start,
             end,
             key: key.into(),

@@ -1,70 +1,124 @@
 use super::{Session, Vector};
 use pyo3::{exceptions::PyValueError, prelude::*};
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
 enum Source {
     Buffered(media::Voice),
     Stream(media::StreamVoice),
+    LazyArchive {
+        archive: Arc<resources::Archive>,
+        id: resources::Id,
+        pitch: f32,
+        looped: bool,
+        failed: bool,
+    },
 }
 impl Source {
+    fn materialize(&mut self) -> Option<&mut media::Voice> {
+        if let Self::LazyArchive {
+            archive,
+            id,
+            pitch,
+            looped,
+            failed,
+        } = self
+        {
+            if *failed {
+                return None;
+            }
+            match archive
+                .load(*id)
+                .and_then(resources::wav)
+                .and_then(|wav| media::voice_from_bytes(&wav, 0.))
+            {
+                Ok(mut v) => {
+                    v.pitch = *pitch;
+                    v.looped = *looped;
+                    *self = Self::Buffered(v);
+                }
+                Err(_) => {
+                    *failed = true;
+                    return None;
+                }
+            }
+        }
+        match self {
+            Self::Buffered(v) => Some(v),
+            _ => None,
+        }
+    }
     fn pitch(&self) -> f32 {
         match self {
             Self::Buffered(v) => v.pitch,
             Self::Stream(s) => s.pitch,
+            Self::LazyArchive { pitch, .. } => *pitch,
         }
     }
     fn set_pitch(&mut self, value: f32) {
         match self {
             Self::Buffered(v) => v.pitch = value,
             Self::Stream(s) => s.pitch = value,
+            Self::LazyArchive { pitch, .. } => *pitch = value,
         }
     }
     fn looped(&self) -> bool {
         match self {
             Self::Buffered(v) => v.looped,
             Self::Stream(s) => s.looped,
+            Self::LazyArchive { looped, .. } => *looped,
         }
     }
     fn set_looped(&mut self, value: bool) {
         match self {
             Self::Buffered(v) => v.looped = value,
             Self::Stream(s) => s.looped = value,
+            Self::LazyArchive { looped, .. } => *looped = value,
         }
     }
-    fn frames(&self) -> usize {
+    fn frames(&mut self) -> usize {
         match self {
             Self::Buffered(v) => v.frames(),
             Self::Stream(s) => s.frames(),
+            Self::LazyArchive { .. } => self.materialize().map_or(0, |v| v.frames()),
         }
     }
     fn is_playing(&self) -> bool {
         match self {
             Self::Buffered(v) => v.playing,
             Self::Stream(s) => s.playing,
+            Self::LazyArchive { .. } => false,
         }
     }
     fn is_over(&self) -> bool {
         match self {
             Self::Buffered(v) => v.crossed_end,
             Self::Stream(s) => s.crossed_end,
+            Self::LazyArchive { .. } => false,
         }
     }
     fn play(&mut self) {
         match self {
             Self::Buffered(v) => v.play(),
             Self::Stream(s) => s.play(),
+            Self::LazyArchive { .. } => {
+                if let Some(v) = self.materialize() {
+                    v.play();
+                }
+            }
         }
     }
     fn stop(&mut self) {
         match self {
             Self::Buffered(v) => v.playing = false,
             Self::Stream(s) => s.playing = false,
+            Self::LazyArchive { .. } => {}
         }
     }
     fn rewind(&mut self) {
         match self {
             Self::Buffered(v) => v.rewind(),
             Self::Stream(s) => s.rewind(),
+            Self::LazyArchive { .. } => {}
         }
     }
     fn add_to(&mut self, out: &mut [[f32; 2]], pan: f32, gain: f32, master: f32) {
@@ -79,6 +133,7 @@ impl Source {
                 s.gain = gain;
                 s.add_to(out, master);
             }
+            Self::LazyArchive { .. } => {}
         }
     }
 }
@@ -114,14 +169,10 @@ fn new_sound(py: Python<'_>, source: Source, music: bool) -> PyResult<Sound> {
     })
 }
 
-pub(crate) fn from_samples(py: Python<'_>, samples: Vec<f32>, music: bool) -> PyResult<Sound> {
-    new_sound(py, Source::Buffered(media::Voice::new(samples, 0.)?), music)
-}
-
 #[pyfunction]
 pub fn _load_sound(py: Python<'_>, path: PathBuf, music: bool) -> PyResult<Sound> {
-    let samples = py.detach(|| media::audio(&path))?;
-    from_samples(py, samples, music)
+    let voice = py.detach(|| media::voice_from_path(&path, 0.))?;
+    new_sound(py, Source::Buffered(voice), music)
 }
 
 #[pyfunction]
@@ -138,10 +189,30 @@ pub fn _load_archive_sound(
     frame: Option<u32>,
     music: bool,
 ) -> PyResult<Sound> {
-    let bytes = session.load_archive(directory, frame, 3)?;
-    let wav = resources::wav(bytes)?;
-    let samples = py.detach(|| media::audio_from_bytes(&wav))?;
-    from_samples(py, samples, music)
+    let archive = session
+        .archive
+        .as_ref()
+        .cloned()
+        .ok_or_else(|| PyValueError::new_err("no archive mounted"))?;
+    let id = resources::Id {
+        directory,
+        frame,
+        kind: 3,
+    };
+    if archive.index().entry(id).is_none() {
+        return Err(std::io::Error::from(std::io::ErrorKind::NotFound).into());
+    }
+    new_sound(
+        py,
+        Source::LazyArchive {
+            archive,
+            id,
+            pitch: 1.,
+            looped: false,
+            failed: false,
+        },
+        music,
+    )
 }
 
 #[pymethods]
@@ -195,7 +266,7 @@ impl Sound {
         self.source.set_looped(value)
     }
     #[getter]
-    fn frames(&self) -> usize {
+    fn frames(&mut self) -> usize {
         self.source.frames()
     }
     #[getter]
@@ -224,8 +295,13 @@ impl Sound {
 }
 impl Sound {
     fn accumulate(&mut self, py: Python<'_>, out: &mut [[f32; 2]], levels: [f32; 3]) {
-        if !self.queued && !self.prolonged && self.source.is_playing() {
-            self.rewind()
+        if !self.source.is_playing() {
+            self.queued = false;
+            return;
+        }
+        if !self.queued && !self.prolonged {
+            self.rewind();
+            return;
         }
         self.queued = false;
         let (distance, offset) = if self.nonpositionable {
@@ -243,6 +319,27 @@ impl Sound {
         let gain = self.volume as f32 / 100. * distance;
         self.source.add_to(out, pan, gain, levels[self.group]);
     }
+}
+pub fn mix_audio_from_iter(
+    py: Python<'_>,
+    session: &Session,
+    voices: &Bound<'_, PyAny>,
+    frames: usize,
+) -> PyResult<Vec<f32>> {
+    if frames > media::RATE || frames == 0 {
+        return Err(PyValueError::new_err("expected 1..48000 stereo frames"));
+    }
+    let mut out = vec![[0.; 2]; frames];
+    if !session.paused && !session.quit {
+        for item in voices.try_iter()? {
+            let sound: Py<Sound> = item?.extract()?;
+            sound
+                .try_borrow_mut(py)?
+                .accumulate(py, &mut out, session.mixer.volume);
+        }
+        media::Mixer::finish(&mut out);
+    }
+    Ok(out.into_flattened())
 }
 #[pyfunction]
 pub fn _mix_audio(

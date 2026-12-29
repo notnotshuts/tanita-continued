@@ -6,6 +6,7 @@ import importlib.abc as _abc
 import importlib.util as _util
 import io as _io
 import itertools as _itertools
+import keyword as _keyword
 import math as _math
 import operator as _op
 from pathlib import Path as _Path
@@ -189,6 +190,7 @@ def _py2_chr(n):
 
 
 _FRAME_STACK = []
+_EVAL_CACHE = {}
 
 
 def _py2_eval(expr, glb=None, loc=None):
@@ -197,6 +199,14 @@ def _py2_eval(expr, glb=None, loc=None):
         glb = f_glb
         if loc is None:
             loc = f_loc()
+    if isinstance(expr, str):
+        code = _EVAL_CACHE.get(expr)
+        if code is None:
+            if len(_EVAL_CACHE) >= 2048:
+                _EVAL_CACHE.clear()
+            code = compile(expr, "<py24-eval>", "eval")
+            _EVAL_CACHE[expr] = code
+        expr = code
     if glb is None:
         return eval(expr)
     if loc is None:
@@ -957,12 +967,40 @@ def _raise_varargs(argc, vals):
     raise RuntimeError(f"{typ}: {val}")
 
 
-def _compile_hot(code):
-    """Lower bounded Python 2.4 functions to CPython. No game strings in source.
+def _py2_import_from(mod, nm):
+    if not hasattr(mod, nm):
+        sub = f"{mod.__name__}.{nm}"
+        try:
+            __import__(sub)
+            return _sys.modules[sub]
+        except ImportError:
+            pass
+    return getattr(mod, nm)
 
-    Rejects unsupported code before side effects; never retries a failed call.
-    Uses a linear layout when forward-only and a block dispatcher for loops.
-    """
+
+def _lit_expr(val, fallback):
+    if val is None or isinstance(val, bool):
+        return repr(val)
+    if isinstance(val, int) and -1_000_000_000 <= val <= 1_000_000_000:
+        return repr(val)
+    if isinstance(val, float) and _math.isfinite(val):
+        return repr(val)
+    if isinstance(val, str) and len(val) <= 64 and "\0" not in val:
+        return repr(val)
+    return fallback
+
+
+def _is_direct_attr(aname):
+    return (
+        aname not in _PY2_DICT_ATTRS
+        and aname != "sort"
+        and aname.isidentifier()
+        and not _keyword.iskeyword(aname)
+    )
+
+
+def _compile_hot_regs(code):
+    """Register-based Py2.4 compiler using CPython locals and direct .attr caches."""
     bc = code.co_code
     if not 0 < len(bc) <= 4096 or code.co_cellvars:
         return None
@@ -970,6 +1008,521 @@ def _compile_hot(code):
         return None
     n_pos = code.co_argcount
     n_locals = len(code.co_varnames)
+    consts = code.co_consts
+    names = code.co_names
+    instrs = []
+    targets = {0}
+    has_loop = False
+    ip = 0
+    while ip < len(bc):
+        start = ip
+        op = bc[ip]
+        ip += 1
+        arg = 0
+        if op >= 90:
+            if ip + 2 > len(bc):
+                return None
+            arg = bc[ip] | (bc[ip + 1] << 8)
+            ip += 2
+        if op == 120:
+            target = ip + arg
+            targets.update((target, ip))
+            has_loop = True
+        elif op == 93:
+            target = ip + arg
+            targets.update((target, ip))
+            has_loop = True
+        elif op in (110, 111, 112):
+            target = ip + arg
+            targets.update((target, ip))
+        elif op == 113:
+            if arg <= start:
+                has_loop = True
+            targets.update((arg, ip))
+        elif op == 119:
+            has_loop = True
+            targets.add(arg)
+        instrs.append((start, op, arg, ip))
+
+    # Static stack-depth inference; reject on inconsistent merge depth or unsupported op.
+    idx_by_off = {start: i for i, (start, _, _, _) in enumerate(instrs)}
+    entry_depth = {}
+    break_targets = {}
+    max_depth = 0
+    work = [(0, 0, ())]
+    op_table_simple = (
+        1, 2, 3, 4, 5, 9, 18, 19, 20, 21, 23, 24, 25, 26, 27, 30, 31, 32, 33,
+        60, 61, 68, 80, 83, 87, 92, 93, 95, 97, 99, 100, 102, 103, 104, 105,
+        106, 107, 108, 110, 111, 112, 113, 119, 120, 124, 125, 126, 130, 131,
+        132, 133, 136, 140, 141, 142,
+    )
+    valid_ops = frozenset(op_table_simple) | frozenset(_UNARY) | frozenset(_BINARY) | frozenset(_INPLACE)
+    instr_depth = {}
+    while work:
+        i, d, lstack = work.pop()
+        if i >= len(instrs) or d < 0 or d > 128:
+            return None
+        start, op, arg, nxt_ip = instrs[i]
+        if op not in valid_ops:
+            return None
+        prev_d = instr_depth.get(start)
+        if prev_d is not None:
+            if prev_d != d:
+                return None
+            continue
+        instr_depth[start] = d
+        if start in targets:
+            entry_depth[start] = d
+        if d > max_depth:
+            max_depth = d
+        if op == 83 or op == 130:
+            if d < 1 and op == 83:
+                return None
+            continue
+        if op == 120:
+            work.append((i + 1, d, lstack + ((nxt_ip + arg, d),)))
+            continue
+        if op == 87:
+            if not lstack:
+                return None
+            work.append((i + 1, d, lstack[:-1]))
+            continue
+        if op == 80:
+            if not lstack:
+                return None
+            btgt, bd = lstack[-1]
+            bi = idx_by_off.get(btgt)
+            if bi is None:
+                return None
+            prev_bt = break_targets.get(start)
+            if prev_bt is not None and prev_bt != btgt:
+                return None
+            break_targets[start] = btgt
+            work.append((bi, bd, lstack[:-1]))
+            continue
+        if op == 119:
+            bi = idx_by_off.get(arg)
+            if bi is None:
+                return None
+            work.append((bi, d, lstack))
+            continue
+        if op in (110, 113):
+            tgt = (nxt_ip + arg) if op == 110 else arg
+            bi = idx_by_off.get(tgt)
+            if bi is None:
+                return None
+            work.append((bi, d, lstack))
+            continue
+        if op in (111, 112):
+            if d < 1:
+                return None
+            tgt = nxt_ip + arg
+            bi = idx_by_off.get(tgt)
+            if bi is None:
+                return None
+            work.append((bi, d, lstack))
+            work.append((i + 1, d, lstack))
+            continue
+        if op == 93:
+            if d < 1:
+                return None
+            bi = idx_by_off.get(nxt_ip + arg)
+            if bi is None:
+                return None
+            work.append((bi, d - 1, lstack))
+            if d + 1 > max_depth:
+                max_depth = d + 1
+            work.append((i + 1, d + 1, lstack))
+            continue
+        if op in (124, 136, 100, 116, 104, 108):
+            nd = d + (0 if op == 108 else 1)
+            if op == 108:
+                if d < 1:
+                    return None
+                nd = d + 1
+        elif op in (125, 97, 1):
+            if d < 1:
+                return None
+            nd = d - 1
+        elif op == 126 or op == 9 or op == 68:
+            if op == 68 and d < 1:
+                return None
+            nd = d
+        elif op == 4:
+            if d < 1:
+                return None
+            nd = d + 1
+        elif op == 2:
+            if d < 2:
+                return None
+            nd = d
+        elif op == 3:
+            if d < 3:
+                return None
+            nd = d
+        elif op == 5:
+            if d < 4:
+                return None
+            nd = d
+        elif op == 99:
+            if d < arg or arg == 0:
+                return None
+            nd = d + arg
+        elif op == 92:
+            if d < 1:
+                return None
+            nd = d - 1 + arg
+        elif op == 105 or op == 107:
+            if d < 1:
+                return None
+            nd = d
+        elif op == 95 or op == 61 or op == 18:
+            if d < 2:
+                return None
+            nd = d - 2
+        elif op == 60:
+            if d < 3:
+                return None
+            nd = d - 3
+        elif op in (102, 103):
+            if d < arg:
+                return None
+            nd = d - arg + 1
+        elif op == 133:
+            if arg not in (2, 3) or d < arg:
+                return None
+            nd = d - arg + 1
+        elif 30 <= op <= 33:
+            off = op - 30
+            pops = 1 + (off & 1) + ((off >> 1) & 1)
+            if d < pops:
+                return None
+            nd = d - pops + 1
+        elif op in _UNARY:
+            if d < 1:
+                return None
+            nd = d
+        elif op in (20, 23, 24, 25, 106) or op in _BINARY or op in _INPLACE:
+            if d < 2:
+                return None
+            nd = d - 1
+        elif op in (131, 140, 141, 142):
+            np_ = arg & 0xFF
+            nk_ = (arg >> 8) & 0xFF
+            if np_ > 16 or nk_ > 16:
+                return None
+            extra = {131: 0, 140: 1, 141: 1, 142: 2}[op]
+            pops = 1 + np_ + 2 * nk_ + extra
+            if d < pops:
+                return None
+            nd = d - pops + 1
+        elif op == 132:
+            if d < 1 + arg:
+                return None
+            nd = d - arg
+        else:
+            return None
+        if nd > max_depth:
+            max_depth = nd
+        work.append((i + 1, nd, lstack))
+
+    if not instr_depth:
+        return None
+
+    # Emit basic blocks with direct local registers r0..r{max_depth-1}
+    bblocks = []
+    cur_off = None
+    cur_lines = []
+    for start, op, arg, nxt_ip in instrs:
+        d = instr_depth.get(start)
+        if d is None:
+            continue
+        if cur_off is None or start in targets:
+            if cur_off is not None:
+                last = cur_lines[-1] if cur_lines else ""
+                if not last.startswith(("pc = ", "return ", "else: pc = ")):
+                    cur_lines.append(f"pc = {start}; continue" if has_loop else f"pc = {start}")
+                bblocks.append((cur_off, cur_lines))
+            cur_off = start
+            cur_lines = []
+        if op == 124:
+            if arg < n_pos:
+                cur_lines.append(f"r{d} = v{arg}")
+            else:
+                cur_lines.append(f"r{d} = v{arg} if v{arg} is not _UNSET else _ub(names_local[{arg}])")
+        elif op == 125:
+            cur_lines.append(f"v{arg} = r{d - 1}")
+        elif op == 126:
+            cur_lines.append(f"v{arg} = _UNSET")
+        elif op == 136:
+            cur_lines.append(f"r{d} = freevars[{arg}].value")
+        elif op == 100:
+            cur_lines.append(f"r{d} = {_lit_expr(consts[arg], f'consts[{arg}]')}")
+        elif op == 105:
+            aname = names[arg]
+            if _is_direct_attr(aname):
+                cur_lines.append(f"r{d - 1} = r{d - 1}.{aname}")
+            elif aname in _PY2_DICT_ATTRS or aname == "sort":
+                cur_lines.append(f"r{d - 1} = _la(r{d - 1}, names[{arg}])")
+            else:
+                cur_lines.append(f"r{d - 1} = _ga(r{d - 1}, names[{arg}])")
+        elif op == 95:
+            aname = names[arg]
+            if _is_direct_attr(aname):
+                cur_lines.append(f"r{d - 1}.{aname} = r{d - 2}")
+            else:
+                cur_lines.append(f"_sa(r{d - 1}, names[{arg}], r{d - 2})")
+        elif op == 116:
+            gname = names[arg]
+            glit = _lit_expr(gname, f"names[{arg}]")
+            cur_lines.append(f"_gv = ns_get({glit}, _UNSET); r{d} = _gv if _gv is not _UNSET else _lg(ns, {glit})")
+        elif op == 97:
+            cur_lines.append(f"ns[names[{arg}]] = r{d - 1}")
+        elif op == 107:
+            cur_lines.append(f"r{d - 1} = _imp(names[{arg}], ns, {{}}, r{d - 1})")
+        elif op == 108:
+            cur_lines.append(f"r{d} = _imp_from(r{d - 1}, names[{arg}])")
+        elif op == 131:
+            np_ = arg & 0xFF
+            nk_ = (arg >> 8) & 0xFF
+            base = d - 1 - np_ - 2 * nk_
+            pos_args = [f"r{base + 1 + j}" for j in range(np_)]
+            kw_args = []
+            for j in range(nk_):
+                k_reg = f"r{base + 1 + np_ + 2 * j}"
+                v_reg = f"r{base + 1 + np_ + 2 * j + 1}"
+                kw_args.append(f"{k_reg}: {v_reg}")
+            if nk_ == 0:
+                cur_lines.append(f"r{base} = r{base}({', '.join(pos_args)})")
+            else:
+                kw_lit = "{" + ", ".join(kw_args) + "}"
+                if pos_args:
+                    cur_lines.append(f"r{base} = r{base}({', '.join(pos_args)}, **{kw_lit})")
+                else:
+                    cur_lines.append(f"r{base} = r{base}(**{kw_lit})")
+        elif op in (140, 141, 142):
+            np_ = arg & 0xFF
+            nk_ = (arg >> 8) & 0xFF
+            extra = {140: 1, 141: 1, 142: 2}[op]
+            base = d - 1 - np_ - 2 * nk_ - extra
+            pos_parts = [f"r{base + 1 + j}" for j in range(np_)]
+            if op in (140, 142):
+                var_idx = d - 2 if op == 142 else d - 1
+                pos_parts.append(f"*r{var_idx}")
+            kw_parts = []
+            if nk_:
+                for j in range(nk_):
+                    k_reg = f"r{base + 1 + np_ + 2 * j}"
+                    v_reg = f"r{base + 1 + np_ + 2 * j + 1}"
+                    kw_parts.append(f"{k_reg}: {v_reg}")
+            if op in (141, 142):
+                kw_expr = f"**dict(r{d - 1})"
+                if kw_parts:
+                    kw_expr = f"**{{ {', '.join(kw_parts)}, **dict(r{d - 1}) }}"
+            elif kw_parts:
+                kw_expr = f"**{{{', '.join(kw_parts)}}}"
+            else:
+                kw_expr = ""
+            all_parts = pos_parts + ([kw_expr] if kw_expr else [])
+            cur_lines.append(f"r{base} = r{base}({', '.join(all_parts)})")
+        elif op == 132:
+            fn_reg = f"r{d - 1}"
+            defs = ", ".join(f"r{d - 1 - arg + j}" for j in range(arg))
+            def_expr = f"({defs}{',' if arg == 1 else ''})" if arg else "()"
+            cur_lines.append(f"r{d - 1 - arg} = _Py24Fn({fn_reg}, ns, {def_expr}, ())")
+        elif op == 130:
+            if arg == 0:
+                cur_lines.append("_rv(0, ())")
+            else:
+                vals = ", ".join(f"r{d - arg + j}" for j in range(arg))
+                cur_lines.append(f"_rv({arg}, ({vals}{',' if arg == 1 else ''}))")
+        elif op == 83:
+            cur_lines.append(f"return r{d - 1}")
+        elif op in (9, 1, 87):
+            cur_lines.append("pass")
+        elif op == 2:
+            cur_lines.append(f"r{d - 1}, r{d - 2} = r{d - 2}, r{d - 1}")
+        elif op == 3:
+            cur_lines.append(f"r{d - 1}, r{d - 2}, r{d - 3} = r{d - 2}, r{d - 3}, r{d - 1}")
+        elif op == 5:
+            cur_lines.append(f"r{d - 1}, r{d - 2}, r{d - 3}, r{d - 4} = r{d - 2}, r{d - 3}, r{d - 4}, r{d - 1}")
+        elif op == 4:
+            cur_lines.append(f"r{d} = r{d - 1}")
+        elif op == 99:
+            cur_lines.append("; ".join(f"r{d + j} = r{d - arg + j}" for j in range(arg)))
+        elif op == 92:
+            lhs = ", ".join(f"r{d - 1 + arg - 1 - j}" for j in range(arg))
+            cur_lines.append(f"{lhs} = _unpack_fwd(r{d - 1}, {arg})")
+        elif op == 102:
+            if arg == 0:
+                cur_lines.append(f"r{d} = ()")
+            else:
+                elems = ", ".join(f"r{d - arg + j}" for j in range(arg))
+                cur_lines.append(f"r{d - arg} = ({elems}{',' if arg == 1 else ''})")
+        elif op == 103:
+            if arg == 0:
+                cur_lines.append(f"r{d} = []")
+            else:
+                elems = ", ".join(f"r{d - arg + j}" for j in range(arg))
+                cur_lines.append(f"r{d - arg} = [{elems}]")
+        elif op == 104:
+            cur_lines.append(f"r{d} = {{}}")
+        elif op == 18:
+            cur_lines.append(f"r{d - 2}.append(r{d - 1})")
+        elif op == 133:
+            if arg == 2:
+                cur_lines.append(f"r{d - 2} = slice(r{d - 2}, r{d - 1})")
+            else:
+                cur_lines.append(f"r{d - 3} = slice(r{d - 3}, r{d - 2}, r{d - 1})")
+        elif op == 60:
+            cur_lines.append(f"r{d - 2}[r{d - 1}] = r{d - 3}")
+        elif op == 61:
+            cur_lines.append(f"del r{d - 2}[r{d - 1}]")
+        elif 30 <= op <= 33:
+            off = op - 30
+            if off == 0:
+                cur_lines.append(f"r{d - 1} = _sl(r{d - 1}, None, None)")
+            elif off == 1:
+                cur_lines.append(f"r{d - 2} = _sl(r{d - 2}, r{d - 1}, None)")
+            elif off == 2:
+                cur_lines.append(f"r{d - 2} = _sl(r{d - 2}, None, r{d - 1})")
+            else:
+                cur_lines.append(f"r{d - 3} = _sl(r{d - 3}, r{d - 2}, r{d - 1})")
+        elif op in _UNARY:
+            cur_lines.append(f"r{d - 1} = _UNARY[{op}](r{d - 1})")
+        elif op == 25:
+            cur_lines.append(f"r{d - 2} = r{d - 2}[r{d - 1}]")
+        elif op == 23:
+            cur_lines.append(f"r{d - 2} = r{d - 2} + r{d - 1}")
+        elif op == 24:
+            cur_lines.append(f"r{d - 2} = r{d - 2} - r{d - 1}")
+        elif op == 20:
+            cur_lines.append(f"r{d - 2} = r{d - 2} * r{d - 1}")
+        elif op in _BINARY:
+            cur_lines.append(f"r{d - 2} = _BINARY[{op}](r{d - 2}, r{d - 1})")
+        elif op in _INPLACE:
+            cur_lines.append(f"r{d - 2} = _INPLACE[{op}](r{d - 2}, r{d - 1})")
+        elif op == 106:
+            if arg == 8:
+                cur_lines.append(f"r{d - 2} = r{d - 2} is r{d - 1}")
+            elif arg == 9:
+                cur_lines.append(f"r{d - 2} = r{d - 2} is not r{d - 1}")
+            elif arg == 6:
+                cur_lines.append(f"r{d - 2} = r{d - 2} in r{d - 1}")
+            elif arg == 7:
+                cur_lines.append(f"r{d - 2} = r{d - 2} not in r{d - 1}")
+            elif arg == 2:
+                cur_lines.append(f"r{d - 2} = r{d - 2} == r{d - 1}")
+            elif arg == 3:
+                cur_lines.append(f"r{d - 2} = r{d - 2} != r{d - 1}")
+            else:
+                cur_lines.append(f"r{d - 2} = _cmp({arg}, r{d - 2}, r{d - 1})")
+        elif op == 68:
+            cur_lines.append(f"r{d - 1} = iter(r{d - 1})")
+        elif op == 120:
+            cur_lines.append("pass")
+        elif op == 93:
+            tgt = nxt_ip + arg
+            if has_loop:
+                cur_lines.append(f"try: r{d} = next(r{d - 1})")
+                cur_lines.append(f"except StopIteration: pc = {tgt}; continue")
+            else:
+                return None
+        elif op == 80:
+            btgt = break_targets.get(start)
+            if btgt is None:
+                return None
+            cur_lines.append(f"pc = {btgt}; continue")
+        elif op == 119:
+            cur_lines.append(f"pc = {arg}; continue")
+        elif op in (110, 113):
+            tgt = (nxt_ip + arg) if op == 110 else arg
+            cur_lines.append(f"pc = {tgt}; continue" if has_loop else f"pc = {tgt}")
+        elif op == 111:
+            tgt = nxt_ip + arg
+            if has_loop:
+                cur_lines.append(f"if not r{d - 1}: pc = {tgt}; continue")
+            else:
+                cur_lines.append(f"if not r{d - 1}: pc = {tgt}")
+                cur_lines.append(f"else: pc = {nxt_ip}")
+        elif op == 112:
+            tgt = nxt_ip + arg
+            if has_loop:
+                cur_lines.append(f"if r{d - 1}: pc = {tgt}; continue")
+            else:
+                cur_lines.append(f"if r{d - 1}: pc = {tgt}")
+                cur_lines.append(f"else: pc = {nxt_ip}")
+        else:
+            return None
+    if cur_off is not None:
+        bblocks.append((cur_off, cur_lines))
+
+    params = [f"v{i}" for i in range(n_pos)]
+    extra_locals = [f"v{i}" for i in range(n_pos, n_locals)]
+    helper_sig = (
+        "ns, consts, names, names_local, freevars, "
+        "_lg=_load_global, _la=_load_attr, _ga=getattr, _sa=setattr, _rv=_raise_varargs, "
+        "_cmp=_py2_compare, _UNARY=_UNARY, _BINARY=_BINARY, _INPLACE=_INPLACE, "
+        "_UNSET=_UNSET, _unpack_fwd=_unpack_fwd, _sl=_py2_slice, _ub=_unbound, "
+        "_imp=_py2_import, _imp_from=_py2_import_from, _Py24Fn=Py24Function"
+    )
+    sig = f"({', '.join(params + [helper_sig])})" if params else f"({helper_sig})"
+    lines = [f"def run{sig}:", "    ns_get = ns.get"]
+    for i in range(0, len(extra_locals), 8):
+        chunk = extra_locals[i:i + 8]
+        lines.append(f"    {', '.join(chunk)} = {', '.join(['_UNSET'] * len(chunk))}")
+    if not has_loop:
+        lines.append("    pc = 0")
+        for off, blines in bblocks:
+            lines.append(f"    if pc == {off}:")
+            for bl in blines:
+                lines.append(f"        {bl}")
+    else:
+        lines.append("    pc = 0")
+        lines.append("    while True:")
+        for bi, (off, blines) in enumerate(bblocks):
+            kw = "if" if bi == 0 else "elif"
+            lines.append(f"        {kw} pc == {off}:")
+            for bl in blines:
+                lines.append(f"            {bl}")
+        lines.append("        else:")
+        lines.append("            return None")
+    scope = {}
+    exec(compile("\n".join(lines), "<py24-hot>", "exec"), globals(), scope)
+    return scope["run"]
+
+
+def _unpack_fwd(items, count):
+    values = list(items)
+    if len(values) != count:
+        raise ValueError(f"expected {count} values to unpack, got {len(values)}")
+    return values
+
+
+def _compile_hot(code):
+    """Lower bounded Python 2.4 functions to CPython. No game strings in source.
+
+    Uses register-based CPython locals and direct .attr caches when possible;
+    falls back to a stack dispatcher for cellvars/BREAK_LOOP.
+    """
+    bc = code.co_code
+    if not 0 < len(bc) <= 4096:
+        return None
+    if any(k in code.co_names for k in ("eval", "locals", "globals")):
+        return None
+    if not code.co_cellvars:
+        try:
+            reg_fn = _compile_hot_regs(code)
+            if reg_fn is not None:
+                return reg_fn
+        except Exception:
+            pass
+    n_pos = code.co_argcount
+    n_locals = len(code.co_varnames)
+    cellvars = code.co_cellvars
+    n_cell = len(cellvars)
+    varnames = code.co_varnames
+    cell_init_pairs = [(ci, varnames.index(nm)) for ci, nm in enumerate(cellvars) if nm in varnames]
     blocks = {}
     targets = {0}
     has_loop = False
@@ -993,22 +1546,36 @@ def _compile_hot(code):
             line = f"v{arg} = pop()"
         elif op == 126:
             line = f"v{arg} = _UNSET"
+        elif op == 135:
+            line = f"push(cells[{arg}])"
         elif op == 136:
-            line = f"push(freevars[{arg}].value)"
+            line = f"push(cells[{arg}].value)"
+        elif op == 137:
+            line = f"cells[{arg}].value = pop()"
         elif op == 100:
             line = f"push(consts[{arg}])"
         elif op == 105:
             aname = code.co_names[arg]
-            if aname in _PY2_DICT_ATTRS or aname == "sort":
+            if _is_direct_attr(aname):
+                line = f"s[-1] = s[-1].{aname}"
+            elif aname in _PY2_DICT_ATTRS or aname == "sort":
                 line = f"s[-1] = _la(s[-1], names[{arg}])"
             else:
                 line = f"s[-1] = _ga(s[-1], names[{arg}])"
         elif op == 95:
-            line = f"_sa(pop(), names[{arg}], pop())"
+            aname = code.co_names[arg]
+            if _is_direct_attr(aname):
+                line = f"_t = pop(); _t.{aname} = pop(); del _t"
+            else:
+                line = f"_sa(pop(), names[{arg}], pop())"
         elif op == 116:
-            line = f"_gv = ns.get(names[{arg}], _UNSET); push(_gv if _gv is not _UNSET else _lg(ns, names[{arg}]))"
+            line = f"_gv = ns_get(names[{arg}], _UNSET); push(_gv if _gv is not _UNSET else _lg(ns, names[{arg}]))"
         elif op == 97:
             line = f"ns[names[{arg}]] = pop()"
+        elif op == 107:
+            line = f"_fl = pop(); push(_imp(names[{arg}], ns, {{}}, _fl)); del _fl"
+        elif op == 108:
+            line = f"push(_imp_from(s[-1], names[{arg}]))"
         elif op == 131:
             np_ = arg & 0xFF
             nk_ = (arg >> 8) & 0xFF
@@ -1024,6 +1591,35 @@ def _compile_hot(code):
                         f"[_kw for _ in range({nk_}) for _v in (pop(),) for _k in (pop(),) for _kw in (kw.__setitem__(_k, _v),)]; "
                         + (f"args = s[-{np_}:]; del s[-{np_}:]; push(pop()(*args, **kw)); del args, kw"
                            if np_ else "push(pop()(**kw)); del kw"))
+        elif op in (140, 141, 142):
+            np_ = arg & 0xFF
+            nk_ = (arg >> 8) & 0xFF
+            if np_ > 16 or nk_ > 16:
+                return None
+            line = (
+                f"_kwd = dict(pop()) if {op in (141, 142)} else {{}}; "
+                f"_va = tuple(pop()) if {op in (140, 142)} else (); "
+                f"_kw = {{}}; "
+                f"[_ for _ in range({nk_}) for _v in (pop(),) for _k in (pop(),) for _ in (_kw.__setitem__(_k, _v),)]; "
+                f"_kw.update(_kwd); "
+                + (f"_pa = s[-{np_}:]; del s[-{np_}:]; push(pop()(*_pa, *_va, **_kw)); del _pa, _va, _kw, _kwd"
+                   if np_ else "push(pop()(*_va, **_kw)); del _va, _kw, _kwd")
+            )
+        elif op == 132:
+            line = (
+                f"_fc = pop(); _defs = tuple(pop() for _ in range({arg}))[::-1]; "
+                "push(_Py24Fn(_fc, ns, _defs, ())); del _fc, _defs"
+            )
+        elif op == 134:
+            line = (
+                "_fc = pop(); _nf = len(_fc.co_freevars)\n"
+                "if _nf:\n"
+                "    _cl = tuple(s[-_nf:]); del s[-_nf:]\n"
+                "else:\n"
+                "    _cl = ()\n"
+                f"_defs = tuple(pop() for _ in range({arg}))[::-1]\n"
+                "push(_Py24Fn(_fc, ns, _defs, _cl)); del _fc, _nf, _cl, _defs"
+            )
         elif op == 130:
             if not 0 <= arg <= 3:
                 return None
@@ -1041,6 +1637,8 @@ def _compile_hot(code):
             line = "s[-1], s[-2] = s[-2], s[-1]"
         elif op == 3:
             line = "s[-1], s[-2], s[-3] = s[-2], s[-3], s[-1]"
+        elif op == 5:
+            line = "s[-1], s[-2], s[-3], s[-4] = s[-2], s[-3], s[-4], s[-1]"
         elif op == 4:
             line = "push(s[-1])"
         elif op == 99:
@@ -1053,6 +1651,10 @@ def _compile_hot(code):
             line = f"s[-{arg}:] = [s[-{arg}:]]" if arg else "push([])"
         elif op == 104:
             line = "push({})"
+        elif op == 18:
+            line = "_val = pop(); pop().append(_val); del _val"
+        elif op == 133:
+            line = "_st = pop(); _sp = pop(); _sa_ = pop(); push(slice(_sa_, _sp, _st)); del _st, _sp, _sa_" if arg == 3 else "_sp = pop(); _sa_ = pop(); push(slice(_sa_, _sp)); del _sp, _sa_"
         elif op == 60:
             line = "k = pop(); o = pop(); o[k] = pop(); del k, o"
         elif op == 61:
@@ -1134,13 +1736,20 @@ def _compile_hot(code):
         "ns, consts, names, names_local, freevars, "
         "_lg=_load_global, _la=_load_attr, _ga=getattr, _sa=setattr, _rv=_raise_varargs, "
         "_cmp=_py2_compare, _UNARY=_UNARY, _BINARY=_BINARY, _INPLACE=_INPLACE, "
-        "_UNSET=_UNSET, _unpack=_unpack, _sl=_py2_slice, _ub=_unbound"
+        "_UNSET=_UNSET, _unpack=_unpack, _sl=_py2_slice, _ub=_unbound, "
+        "_imp=_py2_import, _imp_from=_py2_import_from, _Py24Fn=Py24Function, _Cell=_Cell"
     )
     sig = f"({', '.join(params + [helper_sig])})" if params else f"({helper_sig})"
-    lines = [f"def run{sig}:", "    s = []", "    push, pop = s.append, s.pop"]
+    lines = [f"def run{sig}:", "    s = []", "    push, pop = s.append, s.pop", "    ns_get = ns.get"]
     for i in range(0, len(extra_locals), 8):
         chunk = extra_locals[i:i + 8]
         lines.append(f"    {', '.join(chunk)} = {', '.join(['_UNSET'] * len(chunk))}")
+    if n_cell:
+        lines.append(f"    cells = [_Cell() for _ in range({n_cell})] + list(freevars)")
+        for ci, vi in cell_init_pairs:
+            lines.append(f"    if v{vi} is not _UNSET: cells[{ci}].value = v{vi}")
+    else:
+        lines.append("    cells = freevars")
     if not has_loop:
         lines.append("    pc = 0")
         indent = "    "
@@ -1153,12 +1762,12 @@ def _compile_hot(code):
                 test = {110: "", 111: "if not s[-1]: ", 112: "if s[-1]: "}[op]
                 lines.append(f"{indent}{test}pc = {target}")
             else:
-                lines.append(indent + line)
+                for sub in line.splitlines():
+                    lines.append(indent + sub)
     else:
         lines.append("    bstack = []")
         lines.append("    pc = 0")
         ordered = sorted(blocks.items())
-        # Group sequential instructions into basic blocks keyed by start offset.
         bblocks = []
         cur_off = None
         cur_lines = []
@@ -1200,15 +1809,12 @@ def _unbound(name):
 
 class Py24Function:
     def __init__(self, code, globals_ns, defaults=(), closure=()):
-        self._warmup = 6
+        self._warmup = 2
         self._compiled = None
         self._needs_frame = any(k in code.co_names for k in ("eval", "locals", "globals"))
         self._n_pos = code.co_argcount
         self._min_pos = self._n_pos - len(defaults)
-        self._simple = not (
-            code.co_cellvars
-            or (code.co_flags & (_CO_GENERATOR | _CO_VARARGS | _CO_VARKEYWORDS))
-        )
+        self._simple = not (code.co_flags & (_CO_GENERATOR | _CO_VARARGS | _CO_VARKEYWORDS))
         self.__code__ = code
         self.__globals__ = globals_ns
         self.__defaults__ = defaults
@@ -1238,7 +1844,16 @@ class Py24Function:
                 return self._compiled(*args, self.__globals__, code.co_consts, code.co_names, code.co_varnames, self.__closure__)
             varnames = code.co_varnames
             fast = list(args) + [_UNSET] * (len(varnames) - n_pos)
-            return _exec_code(code, self.__globals__, {}, fast, self.__closure__, needs_frame=self._needs_frame)
+            if code.co_cellvars:
+                cells = [_Cell() for _ in range(len(code.co_cellvars))] + list(self.__closure__)
+                for ci, nm in enumerate(code.co_cellvars):
+                    if nm in varnames:
+                        vi = varnames.index(nm)
+                        if fast[vi] is not _UNSET:
+                            cells[ci].value = fast[vi]
+            else:
+                cells = self.__closure__
+            return _exec_code(code, self.__globals__, {}, fast, cells, needs_frame=self._needs_frame)
         varnames = code.co_varnames
         fast = [_UNSET] * len(varnames)
         defaults = self.__defaults__

@@ -1,8 +1,10 @@
 mod fx;
+mod pathfind;
 mod sound;
 use game::{Game, Region, vec2};
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyModule};
-use std::time::Duration;
+pub use sound::mix_audio_from_iter;
+use std::{collections::HashMap, sync::Arc, time::Duration};
 #[pyclass(name = "vec2", module = "Tanita2", get_all, set_all, from_py_object)]
 #[derive(Clone, Copy, PartialEq)]
 struct Vector {
@@ -136,7 +138,8 @@ pub struct Session {
     pub sprites: Vec<Sprite>,
     pub effects: Vec<ScriptEffectSpan>,
     effect_stack: Vec<ScriptEffectSpan>,
-    archive: Option<resources::Archive>,
+    pub(crate) archive: Option<Arc<resources::Archive>>,
+    shader_cache: HashMap<(String, String, Vec<String>), Option<String>>,
     game_root: Option<std::path::PathBuf>,
     cursor_visible: bool,
     cursor_accel: [f32; 2],
@@ -153,6 +156,7 @@ impl Default for Session {
             effects: Vec::new(),
             effect_stack: Vec::new(),
             archive: None,
+            shader_cache: HashMap::new(),
             game_root: None,
             cursor_visible: true,
             cursor_accel: [1.0, 1.0],
@@ -203,11 +207,13 @@ impl Session {
         Self::default()
     }
     fn mount_archive(&mut self, dir: &str) -> PyResult<()> {
-        self.archive = Some(resources::Archive::open(dir)?);
+        self.archive = Some(Arc::new(resources::Archive::open(dir)?));
+        self.shader_cache.clear();
         Ok(())
     }
     fn unmount_archive(&mut self) {
         self.archive = None;
+        self.shader_cache.clear();
     }
     fn set_game_root(&mut self, dir: &str) {
         self.game_root = Some(std::path::PathBuf::from(dir));
@@ -301,12 +307,6 @@ impl Session {
         if !candidate.is_file() {
             return Ok(false);
         }
-        let meta = std::fs::metadata(&candidate)?;
-        if meta.len() > 65_536 {
-            return Err(PyValueError::new_err("effect shader exceeds 64 KiB"));
-        }
-        let raw_bytes = std::fs::read(&candidate)?;
-        let raw_source = String::from_utf8_lossy(&raw_bytes).into_owned();
         let mut uniforms = Vec::new();
         let mut textures = Vec::new();
         let push_seq_tex = |name: String,
@@ -388,17 +388,37 @@ impl Session {
                 }
             }
         }
-        let fragment = if is_fx {
-            let Some(glsl) = fx::translate_fx_to_glsl(
-                &raw_source,
-                technique,
-                &textures.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
-            ) else {
+        let tex_names: Vec<String> = textures.iter().map(|t| t.name.clone()).collect();
+        let cache_key = (path.to_owned(), technique.to_owned(), tex_names);
+        let fragment = if let Some(cached) = self.shader_cache.get(&cache_key) {
+            let Some(glsl) = cached else {
+                return Ok(false);
+            };
+            glsl.clone()
+        } else {
+            let meta = std::fs::metadata(&candidate)?;
+            if meta.len() > 65_536 {
+                return Err(PyValueError::new_err("effect shader exceeds 64 KiB"));
+            }
+            let raw_bytes = std::fs::read(&candidate)?;
+            let raw_source = String::from_utf8_lossy(&raw_bytes).into_owned();
+            let compiled = if is_fx {
+                fx::translate_fx_to_glsl(
+                    &raw_source,
+                    technique,
+                    &cache_key.2.iter().map(String::as_str).collect::<Vec<_>>(),
+                )
+            } else {
+                Some(raw_source)
+            };
+            if self.shader_cache.len() >= 128 {
+                self.shader_cache.clear();
+            }
+            self.shader_cache.insert(cache_key, compiled.clone());
+            let Some(glsl) = compiled else {
                 return Ok(false);
             };
             glsl
-        } else {
-            raw_source
         };
         // D3DX permits a vec2 or a sequence size to feed a four-component uniform.
         for (name, value) in &mut uniforms {
@@ -701,6 +721,7 @@ pub fn tanita2(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(sound::_load_streaming_sound, m)?)?;
     m.add_function(wrap_pyfunction!(sound::_load_archive_sound, m)?)?;
     m.add_function(wrap_pyfunction!(sound::_mix_audio, m)?)?;
+    m.add_function(wrap_pyfunction!(pathfind::_find_path_native, m)?)?;
     m.add_function(wrap_pyfunction!(_hash, m)?)?;
     m.add_function(wrap_pyfunction!(_inside, m)?)?;
     m.add_function(wrap_pyfunction!(_points, m)?)?;
