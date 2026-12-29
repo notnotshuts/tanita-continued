@@ -17,8 +17,9 @@
 ## Windows
 
 1. Download `TanitaContinued.exe` from the [latest release](https://github.com/notnotshuts/tanita-continued/releases/latest).
-2. Place it in your installed game folder next to `anotherworld.exe` and launch it (the original executable can stay in place).
-3. Hotkeys: `F11`/`Alt+Enter` fullscreen (`windowed` from `config.info`), `F2` debug overlay (FPS/ms/RAM/location), `F3`/`F4` pause & step, `F6`/`F7` speed (`0.5x–4x`), `F8` mute, `F12` PNG screenshot (`--no-disclaimer` skips the startup disclaimer). Saves and logs live in `%APPDATA%\Tanita Continued` (any existing `settings.sav` is copied automatically on first launch).
+2. Place it in your installed game folder next to `anotherworld.exe` and launch it (or pick the game folder on first launch; the path is remembered).
+3. Hotkeys: `F1` help overlay, `F2` debug HUD (FPS/ms/RAM/location), `F3`/`F4` pause & step, `F5`/`Shift+F5` quick-save/restore (`settings.sav.quick`, auto `.bak` backup), `F6`/`F7` speed (`0.5x–4x`), `F8` mute, `-`/`+` volume, `F9` regions/path overlay, `F10` filter (Smooth/Crisp), `F11`/`Alt+Enter` fullscreen (`windowed` from `config.info`), `F12` PNG screenshot.
+4. Flags: `--location LocationXX`, `--fps-cap N`, `--crisp`, `--no-auto-pause`, `--no-disclaimer`, `--fullscreen`/`--windowed`. Saves, settings (`player.ini`), and logs (`player.log`, `crash.log`) live in `%APPDATA%\Tanita Continued` (any existing `settings.sav` is copied automatically on first launch).
 
 ## Linux
 

@@ -13,6 +13,7 @@ _voices = _weakref.WeakSet()
 _videos = _weakref.WeakSet()
 _UPDATE_STACK = []
 _NO_DYN = object()
+_last_debug_path = []
 
 
 def mix_audio(frames):
@@ -1849,7 +1850,10 @@ class PathFindRegion(Region):
                     continue
             block_pts.append(pts)
             trapped_mask.append(inside)
-        for rx, ry in _find_path_native(outer_pts, block_pts, trapped_mask, ax, ay, b.x, b.y):
+        pts = _find_path_native(outer_pts, block_pts, trapped_mask, ax, ay, b.x, b.y)
+        global _last_debug_path
+        _last_debug_path = list(pts)
+        for rx, ry in pts:
             result.push(self._route_point(vec2(rx, ry)))
         return result
 

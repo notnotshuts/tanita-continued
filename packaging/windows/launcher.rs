@@ -327,6 +327,143 @@ fn extract_payload(dir: &Path) -> io::Result<()> {
 unsafe extern "system" {
     fn MessageBoxW(hwnd: usize, text: *const u16, title: *const u16, style: u32) -> i32;
 }
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> usize;
+    fn GetExitCodeProcess(handle: usize, code: *mut u32) -> i32;
+    fn CloseHandle(handle: usize) -> i32;
+}
+#[link(name = "ole32")]
+unsafe extern "system" {
+    fn CoInitializeEx(reserved: *mut core::ffi::c_void, coinit: u32) -> i32;
+    fn CoUninitialize();
+    fn CoTaskMemFree(pv: *mut core::ffi::c_void);
+}
+#[repr(C)]
+struct BrowseInfoW {
+    hwnd_owner: usize,
+    pidl_root: *mut core::ffi::c_void,
+    psz_display_name: *mut u16,
+    lpsz_title: *const u16,
+    ul_flags: u32,
+    lpfn: usize,
+    lparam: isize,
+    i_image: i32,
+}
+#[link(name = "shell32")]
+unsafe extern "system" {
+    fn SHBrowseForFolderW(bi: *mut BrowseInfoW) -> *mut core::ffi::c_void;
+    fn SHGetPathFromIDListW(pidl: *const core::ffi::c_void, path: *mut u16) -> i32;
+}
+
+fn is_pid_alive(pid: u32) -> bool {
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if h == 0 {
+        return false;
+    }
+    let mut code = 0u32;
+    let ok = unsafe { GetExitCodeProcess(h, &mut code) };
+    unsafe { CloseHandle(h) };
+    ok != 0 && code == STILL_ACTIVE
+}
+
+fn cleanup_stale_temps() {
+    let my_pid = std::process::id();
+    let Ok(entries) = fs::read_dir(env::temp_dir()) else {
+        return;
+    };
+    for ent in entries.flatten() {
+        let name = ent.file_name();
+        let Some(s) = name.to_str() else {
+            continue;
+        };
+        let Some(rest) = s.strip_prefix("Tanita-") else {
+            continue;
+        };
+        let Some((pid_s, _)) = rest.split_once('-') else {
+            continue;
+        };
+        let Ok(pid) = pid_s.parse::<u32>() else {
+            continue;
+        };
+        if pid == my_pid || is_pid_alive(pid) {
+            continue;
+        }
+        let path = ent.path();
+        if path.is_dir() {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+}
+
+fn pick_game_folder() -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const BIF_RETURNONLYFSDIRS: u32 = 0x0001;
+    const BIF_NEWDIALOGSTYLE: u32 = 0x0040;
+    let title: Vec<u16> = "Выберите папку игры «Смешарики - Параллельные миры»\0"
+        .encode_utf16()
+        .collect();
+    let mut display = [0u16; 260];
+    let hr = unsafe { CoInitializeEx(core::ptr::null_mut(), COINIT_APARTMENTTHREADED) };
+    let mut bi = BrowseInfoW {
+        hwnd_owner: 0,
+        pidl_root: core::ptr::null_mut(),
+        psz_display_name: display.as_mut_ptr(),
+        lpsz_title: title.as_ptr(),
+        ul_flags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
+        lpfn: 0,
+        lparam: 0,
+        i_image: 0,
+    };
+    let pidl = unsafe { SHBrowseForFolderW(&mut bi) };
+    let mut chosen = None;
+    if !pidl.is_null() {
+        let mut buf = [0u16; 32768];
+        if unsafe { SHGetPathFromIDListW(pidl, buf.as_mut_ptr()) } != 0 {
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            let mut p = PathBuf::from(OsString::from_wide(&buf[..len]));
+            if p.join("Resource.toc").is_file() {
+                p.pop();
+            }
+            chosen = Some(p);
+        }
+        unsafe { CoTaskMemFree(pidl) };
+    }
+    if hr >= 0 {
+        unsafe { CoUninitialize() };
+    }
+    chosen
+}
+
+fn check_game_files(root: &Path) -> Result<(), &'static str> {
+    for file in [
+        "Data/Resource.toc",
+        "Data/Scripts2.pak",
+        "Data/Scripts3.pak",
+        "Data/Scripts4.pak",
+        "Music",
+        "Video",
+        "config.info",
+    ] {
+        if !root.join(file).exists() {
+            return Err(file);
+        }
+    }
+    Ok(())
+}
+
+fn tail_lines(path: &Path, count: usize) -> String {
+    let Ok(text) = fs::read_to_string(path) else {
+        return String::new();
+    };
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    let start = lines.len().saturating_sub(count);
+    lines[start..].join("\n")
+}
 struct Runtime(PathBuf);
 impl Drop for Runtime {
     fn drop(&mut self) {
@@ -353,7 +490,8 @@ fn config_windowed(path: &Path) -> bool {
     windowed
 }
 
-fn run(profile: &Path, log: &mut File) -> io::Result<()> {
+fn run(profile: &Path, log_path: &Path, log: &mut File) -> io::Result<()> {
+    cleanup_stale_temps();
     let roaming = profile.parent().unwrap();
     writeln!(log, "Tanita Continued: запуск")?;
     let exe = env::current_exe()?;
@@ -366,23 +504,34 @@ fn run(profile: &Path, log: &mut File) -> io::Result<()> {
         }
         root = env::current_dir()?.join(root);
     }
-    writeln!(log, "Папка игры: {}", root.display())?;
-    for file in [
-        "Data/Resource.toc",
-        "Data/Scripts2.pak",
-        "Data/Scripts3.pak",
-        "Data/Scripts4.pak",
-        "Music",
-        "Video",
-        "config.info",
-    ] {
-        if !root.join(file).exists() {
-            return Err(io::Error::other(format!(
-                "Не найден {file}. Поместите EXE в папку установленной игры рядом с anotherworld.exe.\n{}",
-                root.display()
-            )));
+    let saved_path_file = profile.join("game_dir.txt");
+    if let Err(missing) = check_game_files(&root) {
+        let mut resolved = None;
+        if let Ok(saved) = fs::read_to_string(&saved_path_file) {
+            let cand = PathBuf::from(saved.trim());
+            if check_game_files(&cand).is_ok() {
+                resolved = Some(cand);
+            }
+        }
+        if resolved.is_none()
+            && !args.iter().any(|a| a == "--bench" || a == "--frames")
+            && let Some(picked) = pick_game_folder()
+            && check_game_files(&picked).is_ok()
+        {
+            let _ = fs::write(&saved_path_file, picked.to_string_lossy().as_bytes());
+            resolved = Some(picked);
+        }
+        match resolved {
+            Some(found) => root = found,
+            None => {
+                return Err(io::Error::other(format!(
+                    "Не найден {missing}. Поместите EXE в папку установленной игры рядом с anotherworld.exe.\n{}",
+                    root.display()
+                )));
+            }
         }
     }
+    writeln!(log, "Папка игры: {}", root.display())?;
     writeln!(log, "Файлы игры найдены. Загрузка профиля")?;
     let saves = profile.join(GAME);
     fs::create_dir_all(&saves)?;
@@ -419,6 +568,7 @@ fn run(profile: &Path, log: &mut File) -> io::Result<()> {
         .args(args)
         .current_dir(&root)
         .env("APPDATA", profile)
+        .env("TANITA_LAUNCHER", "1")
         .env_remove("PYTHONHOME")
         .env_remove("PYTHONPATH")
         .stdin(Stdio::null())
@@ -427,10 +577,14 @@ fn run(profile: &Path, log: &mut File) -> io::Result<()> {
         .creation_flags(0x08000000)
         .status()?;
     writeln!(log, "Завершение: {status}")?;
+    let _ = log.flush();
     if !status.success() {
-        return Err(io::Error::other(format!(
-            "Плеер завершился с ошибкой ({status})."
-        )));
+        let tail = tail_lines(log_path, 6);
+        return Err(io::Error::other(if tail.is_empty() {
+            format!("Плеер завершился с ошибкой ({status}).")
+        } else {
+            format!("Плеер завершился с ошибкой ({status}).\n{tail}")
+        }));
     }
     Ok(())
 }
@@ -442,7 +596,7 @@ fn start() -> io::Result<()> {
     fs::create_dir_all(&profile)?;
     let path = profile.join("player.log");
     let mut log = File::create(&path)?;
-    if let Err(e) = run(&profile, &mut log) {
+    if let Err(e) = run(&profile, &path, &mut log) {
         let _ = writeln!(log, "Ошибка: {e}");
         return Err(io::Error::other(format!("{e}\nЖурнал: {}", path.display())));
     }

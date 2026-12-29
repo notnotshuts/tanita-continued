@@ -114,6 +114,28 @@ fn decode(path: &Path, video: bool) -> io::Result<Vec<u8>> {
     Ok(data)
 }
 pub fn audio(path: &Path) -> io::Result<Vec<f32>> {
+    if let Ok(file) = std::fs::File::open(path)
+        && let Ok(meta) = file.metadata()
+        && meta.len() >= 12
+        && meta.len() <= (64 << 20)
+    {
+        let mut head = [0u8; 12];
+        let mut f = file;
+        if f.read_exact(&mut head).is_ok() && is_native_audio_head(&head) {
+            let mut bytes = Vec::with_capacity(meta.len() as usize);
+            bytes.extend_from_slice(&head);
+            f.take((64 << 20) + 1).read_to_end(&mut bytes)?;
+            if bytes.len() <= (64 << 20) {
+                if let Some(res) = decode_wav_pcm(&bytes) {
+                    return res;
+                }
+                if let Some(res) = decode_ogg_vorbis_compact(&bytes) {
+                    let (samples, ch, sr) = res?;
+                    return resample_i16_to_stereo_f32(&samples, ch, sr);
+                }
+            }
+        }
+    }
     let bytes = decode(path, false)?;
     bytes_to_stereo_f32(bytes)
 }
@@ -254,8 +276,95 @@ fn decode_wav_pcm_compact(bytes: &[u8]) -> Option<io::Result<(Vec<i16>, u8, u32)
     };
     Some(Ok((samples, ch as u8, sr)))
 }
+fn is_native_audio_head(head: &[u8; 12]) -> bool {
+    (&head[0..4] == b"RIFF" && &head[8..12] == b"WAVE")
+        || &head[0..4] == b"OggS"
+        || &head[0..5] == b"xOggS"
+}
+fn resample_i16_to_stereo_f32(samples: &[i16], channels: u8, sr: u32) -> io::Result<Vec<f32>> {
+    let ch = usize::from(channels);
+    if !matches!(ch, 1 | 2) || !(1..=384_000).contains(&sr) || !samples.len().is_multiple_of(ch) {
+        return Err(io::Error::other("invalid PCM format"));
+    }
+    let in_frames = samples.len() / ch;
+    if in_frames == 0 {
+        return Err(io::Error::other("empty PCM audio"));
+    }
+    let out_frames = ((in_frames as u64)
+        .checked_mul(RATE as u64)
+        .and_then(|v| v.checked_add(u64::from(sr) - 1))
+        .ok_or_else(|| io::Error::other("audio length overflow"))?
+        / u64::from(sr)) as usize;
+    if out_frames == 0 || out_frames.checked_mul(8).is_none_or(|b| b > (64 << 20)) {
+        return Err(io::Error::other("decoded audio too large or empty"));
+    }
+    const INV_I16: f32 = 1.0 / 32768.0;
+    let ratio = f64::from(sr) / RATE as f64;
+    let mut out = Vec::with_capacity(out_frames * 2);
+    for i in 0..out_frames {
+        let pos = i as f64 * ratio;
+        let a = (pos as usize).min(in_frames - 1);
+        let b = (a + 1).min(in_frames - 1);
+        let frac = pos.fract() as f32;
+        if ch == 1 {
+            let s0 = samples[a] as f32;
+            let s1 = samples[b] as f32;
+            let v = (s0 + (s1 - s0) * frac) * INV_I16;
+            out.push(v);
+            out.push(v);
+        } else {
+            for c in 0..2 {
+                let s0 = samples[a * 2 + c] as f32;
+                let s1 = samples[b * 2 + c] as f32;
+                out.push((s0 + (s1 - s0) * frac) * INV_I16);
+            }
+        }
+    }
+    Ok(out)
+}
+fn decode_ogg_vorbis_compact(bytes: &[u8]) -> Option<io::Result<(Vec<i16>, u8, u32)>> {
+    if bytes.len() < 5 {
+        return None;
+    }
+    let (format, strip_x) = sniff(bytes[..5].try_into().ok()?).ok()?;
+    if format != "ogg" {
+        return None;
+    }
+    let payload = if strip_x { &bytes[1..] } else { bytes };
+    let mut rdr = lewton::inside_ogg::OggStreamReader::new(io::Cursor::new(payload)).ok()?;
+    let ch = rdr.ident_hdr.audio_channels;
+    let sr = rdr.ident_hdr.audio_sample_rate;
+    if !matches!(ch, 1 | 2) || !(1..=384_000).contains(&sr) {
+        return None;
+    }
+    let max_in_frames = ((64u64 << 20) / 8)
+        .saturating_mul(u64::from(sr))
+        .saturating_div(RATE as u64) as usize;
+    let max_samples = max_in_frames.saturating_mul(usize::from(ch));
+    let mut samples = Vec::new();
+    loop {
+        match rdr.read_dec_packet_itl() {
+            Ok(Some(pkt)) => {
+                if samples.len().saturating_add(pkt.len()) > max_samples {
+                    return Some(Err(io::Error::other("decoded Ogg too large")));
+                }
+                samples.extend_from_slice(&pkt);
+            }
+            Ok(None) => break,
+            Err(e) => return Some(Err(io::Error::other(format!("Ogg Vorbis decode: {e}")))),
+        }
+    }
+    if samples.is_empty() {
+        return None;
+    }
+    Some(Ok((samples, ch, sr)))
+}
 pub fn voice_from_bytes(bytes: &[u8], gain: f32) -> io::Result<Voice> {
     if let Some(res) = decode_wav_pcm_compact(bytes) {
+        let (samples, ch, sr) = res?;
+        return Voice::new_i16(samples, ch, sr, gain);
+    }
+    if let Some(res) = decode_ogg_vorbis_compact(bytes) {
         let (samples, ch, sr) = res?;
         return Voice::new_i16(samples, ch, sr, gain);
     }
@@ -269,15 +378,19 @@ pub fn voice_from_path(path: &Path, gain: f32) -> io::Result<Voice> {
     {
         let mut head = [0u8; 12];
         let mut f = file;
-        if f.read_exact(&mut head).is_ok() && &head[0..4] == b"RIFF" && &head[8..12] == b"WAVE" {
+        if f.read_exact(&mut head).is_ok() && is_native_audio_head(&head) {
             let mut bytes = Vec::with_capacity(meta.len() as usize);
             bytes.extend_from_slice(&head);
             f.take((64 << 20) + 1).read_to_end(&mut bytes)?;
-            if bytes.len() <= (64 << 20)
-                && let Some(res) = decode_wav_pcm_compact(&bytes)
-            {
-                let (samples, ch, sr) = res?;
-                return Voice::new_i16(samples, ch, sr, gain);
+            if bytes.len() <= (64 << 20) {
+                if let Some(res) = decode_wav_pcm_compact(&bytes) {
+                    let (samples, ch, sr) = res?;
+                    return Voice::new_i16(samples, ch, sr, gain);
+                }
+                if let Some(res) = decode_ogg_vorbis_compact(&bytes) {
+                    let (samples, ch, sr) = res?;
+                    return Voice::new_i16(samples, ch, sr, gain);
+                }
             }
         }
     }
@@ -286,6 +399,10 @@ pub fn voice_from_path(path: &Path, gain: f32) -> io::Result<Voice> {
 pub fn audio_from_bytes(bytes: &[u8]) -> io::Result<Vec<f32>> {
     if let Some(res) = decode_wav_pcm(bytes) {
         return res;
+    }
+    if let Some(res) = decode_ogg_vorbis_compact(bytes) {
+        let (samples, ch, sr) = res?;
+        return resample_i16_to_stereo_f32(&samples, ch, sr);
     }
     if bytes.len() < 5 {
         return Err(io::Error::other("expected WAV or Ogg"));
@@ -483,6 +600,21 @@ fn mix() {
             16, 128, 200, 255, 80, 128, 200, 255, 140, 128, 200, 255, 235, 128, 200, 255
         ]
     );
+    // Native StreamVoice PCM WAV streaming (no FFmpeg required).
+    let tmp = std::env::temp_dir().join(format!("tanita_stream_test_{}.wav", std::process::id()));
+    std::fs::write(&tmp, &wav).unwrap();
+    let mut sv = StreamVoice::new(tmp.clone(), 1.0).unwrap();
+    sv.play();
+    let mut sbuf = [[0.0f32; 2]; 16];
+    sv.add_to(&mut sbuf, 1.0);
+    assert!(sbuf.iter().any(|f| f[0].abs() > 0.05));
+    sv.playing = false;
+    let mut paused = [[0.0f32; 2]; 8];
+    sv.add_to(&mut paused, 1.0);
+    assert_eq!(paused, [[0.0; 2]; 8]);
+    sv.rewind();
+    assert!(!sv.playing && !sv.crossed_end);
+    let _ = std::fs::remove_file(&tmp);
 }
 #[cfg(feature = "playback")]
 pub mod player;

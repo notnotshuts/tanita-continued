@@ -17,8 +17,9 @@
 ## Windows
 
 1. Скачайте `TanitaContinued.exe` из [последнего релиза](https://github.com/notnotshuts/tanita-continued/releases/latest).
-2. Положите файл в папку установленной игры рядом с `anotherworld.exe` и запустите (оригинал удалять не нужно).
-3. `F11` / `Alt+Enter` — полный экран (`windowed` берётся из `config.info`), `F2` — FPS/ms/RAM/локация, `F3`/`F4` — пауза и шаг кадра, `F6`/`F7` — скорость (`0.5x–4x`), `F8` — звук, `F12` — скриншот PNG (`--no-disclaimer` пропускает экран-дисклеймер). Сохранения и журнал хранятся в `%APPDATA%\Tanita Continued` (существующий `settings.sav` копируется автоматически).
+2. Положите файл в папку установленной игры рядом с `anotherworld.exe` и запустите (либо выберите папку игры при первом запуске; путь запомнится).
+3. Горячие клавиши: `F1` — справка, `F2` — FPS/ms/RAM/локация, `F3`/`F4` — пауза и шаг кадра, `F5`/`Shift+F5` — быстрое сохранение/восстановление (`settings.sav.quick`, автобэкап `.bak`), `F6`/`F7` — скорость (`0.5x–4x`), `F8` — звук, `-`/`+` — громкость, `F9` — регионы/пути, `F10` — сглаживание (Smooth/Crisp), `F11`/`Alt+Enter` — полный экран (`windowed` берётся из `config.info`), `F12` — скриншот PNG.
+4. Флаги: `--location LocationXX`, `--fps-cap N`, `--crisp`, `--no-auto-pause`, `--no-disclaimer`, `--fullscreen`/`--windowed`. Сохранения, настройки (`player.ini`) и логи (`player.log`, `crash.log`) хранятся в `%APPDATA%\Tanita Continued` (существующий `settings.sav` копируется автоматически).
 
 ## Linux
 

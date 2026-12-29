@@ -2162,6 +2162,122 @@ def _restore_positions(core, params, api):
             actor.position = api.vec2(*params[key])
 
 
+def _atomic_copy(src, dst):
+    import os as _os
+    data = _Path(src).read_bytes()
+    tmp = f"{dst}.tmp.{_os.getpid()}"
+    p = _Path(tmp)
+    p.write_bytes(data)
+    _os.replace(tmp, dst)
+
+
+def _get_settings():
+    core = _sys.modules.get("Lib.World.Core")
+    settings = getattr(core, "settings", None)
+    save_file = getattr(settings, "file", None)
+    if not save_file:
+        raise RuntimeError("save file not initialized")
+    return settings, str(save_file)
+
+
+def quick_save_snapshot():
+    settings, save_file = _get_settings()
+    save_fn = getattr(settings, "save", None)
+    if callable(save_fn):
+        save_fn()
+    if not _Path(save_file).is_file():
+        raise RuntimeError("save file missing")
+    _atomic_copy(save_file, save_file + ".quick")
+    return "Quick-saved"
+
+
+def quick_load_snapshot():
+    settings, save_file = _get_settings()
+    quick = save_file + ".quick"
+    if not _Path(quick).is_file():
+        raise RuntimeError("no quick-save yet")
+    if _Path(save_file).is_file() and _Path(save_file).stat().st_size > 0:
+        try:
+            _atomic_copy(save_file, save_file + ".bak")
+        except OSError:
+            pass
+    _atomic_copy(quick, save_file)
+    load_fn = getattr(settings, "load", None)
+    if callable(load_fn):
+        load_fn()
+    return "Quick-save restored (load slot in menu)"
+
+
+def jump_to_location(name):
+    world = _sys.modules.get("Lib.World")
+    runtime = getattr(world, "_engine", None)
+    load = getattr(runtime, "load_location", None)
+    if not callable(load):
+        raise RuntimeError("engine.load_location unavailable")
+    load(name)
+
+
+def collect_debug_geometry():
+    import Tanita2
+
+    world = _sys.modules.get("Lib.World")
+    runtime = getattr(world, "_engine", None)
+    loc = getattr(runtime, "location", None)
+    walk_polys = []
+    block_polys = []
+    region_polys = []
+    seen = set()
+    block_ids = set()
+
+    def poly_of(reg):
+        pts = getattr(reg, "_pts", None)
+        if not pts or len(pts) < 3:
+            return None
+        try:
+            return [(float(x), float(y)) for x, y in reg._world_points_xy(reg._xy_points())]
+        except Exception:
+            return None
+
+    def scan(obj, depth=0):
+        if depth > 10 or obj is None:
+            return
+        oid = id(obj)
+        if oid in seen:
+            return
+        seen.add(oid)
+        if isinstance(obj, Tanita2.PathFindRegion):
+            poly = poly_of(obj)
+            if poly:
+                walk_polys.append(poly)
+            bregs = getattr(obj, "block_regions", None)
+            if bregs is not None:
+                try:
+                    for br in Tanita2._iter_regions(bregs):
+                        block_ids.add(id(br))
+                        bp = poly_of(br)
+                        if bp:
+                            block_polys.append(bp)
+                except Exception:
+                    pass
+        elif isinstance(obj, Tanita2.Region):
+            if oid not in block_ids:
+                rp = poly_of(obj)
+                if rp:
+                    region_polys.append(rp)
+        objs = getattr(obj, "objects", None)
+        if objs is not None:
+            try:
+                children = list(objs.values())
+            except Exception:
+                children = ()
+            for child in children:
+                scan(child, depth + 1)
+
+    scan(loc)
+    path_pts = [(float(x), float(y)) for x, y in getattr(Tanita2, "_last_debug_path", ())]
+    return walk_polys, block_polys, region_polys, path_pts
+
+
 def boot_game(game_dir):
     """Mount game_dir/Data, install Scripts2..4.pak Python 2.4 loader, and call Lib.engine.on_init(0)."""
     import Tanita2
@@ -2195,6 +2311,20 @@ def boot_game(game_dir):
     world = _sys.modules.get("Lib.World")
     runtime = getattr(world, "_engine", None)
     core = _sys.modules.get("Lib.World.Core")
+    settings = getattr(core, "settings", None)
+    orig_save = getattr(settings, "save", None)
+    if callable(orig_save):
+        def _safe_save(*args, **kwargs):
+            save_file = getattr(settings, "file", None)
+            if save_file:
+                p = _Path(save_file)
+                if p.is_file() and p.stat().st_size > 0:
+                    try:
+                        _atomic_copy(save_file, str(save_file) + ".bak")
+                    except OSError:
+                        pass
+            return orig_save(*args, **kwargs)
+        settings.__dict__["save"] = _safe_save
     load = getattr(runtime, "load_game", None)
     if core is not None and callable(load):
         def load_game(params):

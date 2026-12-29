@@ -64,6 +64,7 @@ struct PreparedSpan {
     textures: Vec<(String, Texture2D)>,
 }
 
+#[cfg(test)]
 pub(crate) fn sort_indices(layers: &[i32]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..layers.len()).collect();
     order.sort_by_key(|&i| layers[i]);
@@ -89,7 +90,12 @@ pub struct SpriteBatch {
     max_bytes: usize,
     tick: u64,
     meshes: Vec<DrawMesh>,
+    active_meshes: usize,
     spans: Vec<PreparedSpan>,
+    scratch_layers: Vec<i32>,
+    scratch_order: Vec<usize>,
+    scratch_cmd_to_mesh: Vec<usize>,
+    scratch_boundaries: HashSet<usize>,
     yuv_material: Option<Material>,
     video_tex: Option<(Texture2D, [u16; 2])>,
     s3tc_supported: Option<bool>,
@@ -108,7 +114,12 @@ impl Default for SpriteBatch {
             max_bytes: 48 << 20,
             tick: 0,
             meshes: Vec::new(),
+            active_meshes: 0,
             spans: Vec::new(),
+            scratch_layers: Vec::new(),
+            scratch_order: Vec::new(),
+            scratch_cmd_to_mesh: Vec::new(),
+            scratch_boundaries: HashSet::new(),
             yuv_material: None,
             video_tex: None,
             s3tc_supported: None,
@@ -201,10 +212,13 @@ fn to_resource_fmt(fmt: PixelFormat) -> Option<resources::CompressedFormat> {
 
 impl SpriteBatch {
     pub fn sprite_count(&self) -> usize {
-        self.meshes.len()
+        self.active_meshes
     }
     pub fn clear(&mut self) {
-        self.meshes.clear();
+        for m in &mut self.meshes[..self.active_meshes] {
+            m.mesh.texture = None;
+        }
+        self.active_meshes = 0;
         self.spans.clear();
     }
     fn supports_s3tc(&mut self) -> bool {
@@ -348,68 +362,95 @@ impl SpriteBatch {
         let has_spans = !spans.is_empty();
         // Preserve draw-order ranges when effect spans bracket subtrees.
         let already_sorted = has_spans || commands.windows(2).all(|w| w[0].layer <= w[1].layer);
-        let order = if already_sorted {
-            None
-        } else {
-            let layers: Vec<i32> = commands.iter().map(|c| c.layer).collect();
-            Some(sort_indices(&layers))
-        };
-        let boundaries: HashSet<usize> = if has_spans {
-            spans.iter().flat_map(|sp| [sp.start, sp.end]).collect()
-        } else {
-            HashSet::new()
-        };
+        self.scratch_order.clear();
+        if !already_sorted {
+            self.scratch_layers.clear();
+            self.scratch_layers.extend(commands.iter().map(|c| c.layer));
+            self.scratch_order.extend(0..self.scratch_layers.len());
+            let layers = &self.scratch_layers;
+            self.scratch_order.sort_by_key(|&i| layers[i]);
+        }
+        self.scratch_boundaries.clear();
+        if has_spans {
+            for sp in &spans {
+                self.scratch_boundaries.insert(sp.start);
+                self.scratch_boundaries.insert(sp.end);
+            }
+        }
         let count = commands.len();
-        let mut cmd_to_mesh = Vec::with_capacity(count + 1);
-        self.meshes.reserve(count);
+        let mut cmd_to_mesh = std::mem::take(&mut self.scratch_cmd_to_mesh);
+        cmd_to_mesh.clear();
+        cmd_to_mesh.reserve(count + 1);
         for k in 0..count {
-            let i = order.as_ref().map_or(k, |o| o[k]);
+            let i = if already_sorted {
+                k
+            } else {
+                self.scratch_order[k]
+            };
             let sprite = &commands[i];
             let tex_key = (sprite.key, sprite.size);
             let is_yuv = sprite.format == PixelFormat::Yuv420Rgba;
             let tint = Color::new(1., 1., 1., sprite.opacity);
-            let mesh_count = self.meshes.len();
-            if !is_yuv
-                && !boundaries.contains(&k)
-                && let Some(prev) = self.meshes.last_mut()
-                && !prev.is_yuv
-                && prev.tex_key == tex_key
-                && prev.mesh.vertices.len() + 4 <= u16::MAX as usize
-            {
-                cmd_to_mesh.push(mesh_count - 1);
-                let base = prev.mesh.vertices.len() as u16;
-                prev.mesh.vertices.extend(
-                    sprite
-                        .corners
-                        .iter()
-                        .zip(sprite.uvs)
-                        .map(|(&[x, y], [u, v])| Vertex::new2(vec3(x, y, 0.), vec2(u, v), tint)),
-                );
-                prev.mesh
-                    .indices
-                    .extend([base, base + 1, base + 2, base, base + 2, base + 3]);
-                continue;
+            if !is_yuv && !self.scratch_boundaries.contains(&k) && self.active_meshes > 0 {
+                let prev = &mut self.meshes[self.active_meshes - 1];
+                if !prev.is_yuv
+                    && prev.tex_key == tex_key
+                    && prev.mesh.vertices.len() + 4 <= u16::MAX as usize
+                {
+                    cmd_to_mesh.push(self.active_meshes - 1);
+                    let base = prev.mesh.vertices.len() as u16;
+                    prev.mesh.vertices.extend(
+                        sprite
+                            .corners
+                            .iter()
+                            .zip(sprite.uvs)
+                            .map(|(&[x, y], [u, v])| {
+                                Vertex::new2(vec3(x, y, 0.), vec2(u, v), tint)
+                            }),
+                    );
+                    prev.mesh
+                        .indices
+                        .extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+                    continue;
+                }
             }
-            cmd_to_mesh.push(self.meshes.len());
+            cmd_to_mesh.push(self.active_meshes);
             let texture =
                 self.texture_from_parts(sprite.key, sprite.size, sprite.format, sprite.pixels);
-            let vertices = sprite
+            let iter = sprite
                 .corners
                 .iter()
                 .zip(sprite.uvs)
-                .map(|(&[x, y], [u, v])| Vertex::new2(vec3(x, y, 0.), vec2(u, v), tint))
-                .collect();
-            self.meshes.push(DrawMesh {
-                mesh: Mesh {
-                    vertices,
-                    indices: vec![0, 1, 2, 0, 2, 3],
-                    texture: Some(texture),
-                },
-                tex_key,
-                is_yuv,
-            });
+                .map(|(&[x, y], [u, v])| Vertex::new2(vec3(x, y, 0.), vec2(u, v), tint));
+            if self.active_meshes < self.meshes.len() {
+                let dm = &mut self.meshes[self.active_meshes];
+                dm.mesh.vertices.clear();
+                dm.mesh.vertices.extend(iter);
+                dm.mesh.indices.clear();
+                dm.mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+                dm.mesh.texture = Some(texture);
+                dm.tex_key = tex_key;
+                dm.is_yuv = is_yuv;
+            } else {
+                self.meshes.push(DrawMesh {
+                    mesh: Mesh {
+                        vertices: iter.collect(),
+                        indices: vec![0, 1, 2, 0, 2, 3],
+                        texture: Some(texture),
+                    },
+                    tex_key,
+                    is_yuv,
+                });
+            }
+            self.active_meshes += 1;
         }
-        cmd_to_mesh.push(self.meshes.len());
+        cmd_to_mesh.push(self.active_meshes);
+        for m in &mut self.meshes[self.active_meshes..] {
+            m.mesh.texture = None;
+        }
+        if self.meshes.len() > 256 && self.active_meshes < 64 {
+            self.meshes.truncate(64);
+        }
         self.spans = if has_spans {
             let prepared = spans
                 .into_iter()
@@ -433,10 +474,11 @@ impl SpriteBatch {
                     }
                 })
                 .collect();
-            remap_spans(prepared, &cmd_to_mesh, self.meshes.len())
+            remap_spans(prepared, &cmd_to_mesh, self.active_meshes)
         } else {
             Vec::new()
         };
+        self.scratch_cmd_to_mesh = cmd_to_mesh;
     }
     fn ensure_yuv(&mut self) -> Option<&Material> {
         if self.yuv_material.is_none() {
@@ -548,7 +590,7 @@ impl SpriteBatch {
         }
     }
     pub fn draw(&mut self) {
-        let len = self.meshes.len();
+        let len = self.active_meshes;
         self.draw_range(0, len);
     }
     fn ensure_effect_target(&mut self, depth: usize, target_w: u32, target_h: u32) -> RenderTarget {
@@ -675,7 +717,7 @@ impl SpriteBatch {
         time: f32,
         dt: f32,
     ) {
-        let len = self.meshes.len();
+        let len = self.active_meshes;
         if self.spans.is_empty() {
             self.draw_range(0, len);
             return;

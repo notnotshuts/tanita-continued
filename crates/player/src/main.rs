@@ -17,6 +17,215 @@ struct Args {
     bench: bool,
     fullscreen: Option<bool>,
     no_disclaimer: bool,
+    location: Option<String>,
+    fps_cap: Option<u32>,
+    crisp: Option<bool>,
+    no_auto_pause: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PlayerSettings {
+    fullscreen: Option<bool>,
+    volume: u8,
+    muted: bool,
+    crisp: bool,
+    debug_hud: bool,
+    auto_pause: bool,
+}
+
+impl Default for PlayerSettings {
+    fn default() -> Self {
+        Self {
+            fullscreen: None,
+            volume: 100,
+            muted: false,
+            crisp: false,
+            debug_hud: false,
+            auto_pause: true,
+        }
+    }
+}
+
+impl PlayerSettings {
+    fn to_ini(&self) -> String {
+        let fs = match self.fullscreen {
+            Some(true) => "true",
+            Some(false) => "false",
+            None => "auto",
+        };
+        format!(
+            "fullscreen={fs}\nvolume={}\nmuted={}\ncrisp={}\ndebug_hud={}\nauto_pause={}\n",
+            self.volume.min(100),
+            self.muted,
+            self.crisp,
+            self.debug_hud,
+            self.auto_pause,
+        )
+    }
+
+    fn from_ini(text: &str) -> Self {
+        let mut s = Self::default();
+        for raw in text.lines() {
+            let line = raw.split('#').next().unwrap_or("").trim();
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let key = k.trim();
+            let val = v.trim();
+            match key {
+                "fullscreen" => {
+                    s.fullscreen = match val {
+                        "true" | "1" => Some(true),
+                        "false" | "0" => Some(false),
+                        _ => None,
+                    };
+                }
+                "volume" => {
+                    if let Ok(n) = val.parse::<u8>() {
+                        s.volume = n.min(100);
+                    }
+                }
+                "muted" => s.muted = matches!(val, "true" | "1"),
+                "crisp" => s.crisp = matches!(val, "true" | "1"),
+                "debug_hud" => s.debug_hud = matches!(val, "true" | "1"),
+                "auto_pause" => s.auto_pause = !matches!(val, "false" | "0"),
+                _ => {}
+            }
+        }
+        s
+    }
+
+    fn load() -> Self {
+        let Some(path) = settings_path() else {
+            return Self::default();
+        };
+        std::fs::read_to_string(path)
+            .map(|t| Self::from_ini(&t))
+            .unwrap_or_default()
+    }
+
+    fn save(&self) {
+        let Some(path) = settings_path() else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(path, self.to_ini());
+    }
+}
+
+fn profile_dir() -> Option<PathBuf> {
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        return Some(PathBuf::from(appdata));
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        return Some(PathBuf::from(xdg).join("tanita-continued"));
+    }
+    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config").join("tanita-continued"))
+}
+
+fn settings_path() -> Option<PathBuf> {
+    profile_dir().map(|p| p.join("player.ini"))
+}
+
+fn crash_log_path() -> PathBuf {
+    profile_dir()
+        .map(|p| p.join("crash.log"))
+        .unwrap_or_else(|| PathBuf::from("crash.log"))
+}
+
+fn record_crash(error: &str) -> PathBuf {
+    let path = crash_log_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let line = format!("[{ts}] {error}\n");
+    let _ = std::fs::write(&path, line);
+    path
+}
+
+fn is_app_focused() -> bool {
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn GetForegroundWindow() -> usize;
+            fn GetWindowThreadProcessId(hwnd: usize, pid: *mut u32) -> u32;
+        }
+        let hwnd = unsafe { GetForegroundWindow() };
+        if hwnd == 0 {
+            return true;
+        }
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        pid == std::process::id()
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+fn paint_icon(buf: &mut [u8], size: usize) {
+    // Minimal 5x7 bitmaps for 'T' and '2'.
+    const GLYPH_T: [u8; 7] = [
+        0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100,
+    ];
+    const GLYPH_2: [u8; 7] = [
+        0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111,
+    ];
+    let s = size as f32;
+    let radius = s * 0.18;
+    let border = (s * 0.06).max(1.0);
+    for y in 0..size {
+        for x in 0..size {
+            let fx = x as f32 + 0.5;
+            let fy = y as f32 + 0.5;
+            let dx = (fx - s * 0.5).abs() - (s * 0.5 - radius);
+            let dy = (fy - s * 0.5).abs() - (s * 0.5 - radius);
+            let dist = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy.max(0.0)).min(0.0) - radius;
+            let i = (y * size + x) * 4;
+            if dist > 0.0 {
+                buf[i..i + 4].copy_from_slice(&[0, 0, 0, 0]);
+                continue;
+            }
+            if dist > -border {
+                buf[i..i + 4].copy_from_slice(&[0x60, 0x80, 0xA8, 0xFF]);
+            } else {
+                buf[i..i + 4].copy_from_slice(&[0x19, 0x21, 0x30, 0xFF]);
+            }
+            // Centered 11x7 glyph box ("T" + 1px gap + "2").
+            let gw = 11.0;
+            let gh = 7.0;
+            let scale = (s * 0.068).max(1.0);
+            let ox = (s - gw * scale) * 0.5;
+            let oy = (s - gh * scale) * 0.5;
+            let gx = ((fx - ox) / scale).floor() as i32;
+            let gy = ((fy - oy) / scale).floor() as i32;
+            if (0..7).contains(&gy) {
+                if (0..5).contains(&gx) && (GLYPH_T[gy as usize] >> (4 - gx)) & 1 == 1 {
+                    buf[i..i + 4].copy_from_slice(&[0x5E, 0xD4, 0xFF, 0xFF]);
+                } else if (6..11).contains(&gx) && (GLYPH_2[gy as usize] >> (10 - gx)) & 1 == 1 {
+                    buf[i..i + 4].copy_from_slice(&[0xFF, 0xCF, 0x62, 0xFF]);
+                }
+            }
+        }
+    }
+}
+
+fn build_window_icon() -> macroquad::miniquad::conf::Icon {
+    let mut small = [0u8; 16 * 16 * 4];
+    let mut medium = [0u8; 32 * 32 * 4];
+    let mut big = [0u8; 64 * 64 * 4];
+    paint_icon(&mut small, 16);
+    paint_icon(&mut medium, 32);
+    paint_icon(&mut big, 64);
+    macroquad::miniquad::conf::Icon { small, medium, big }
 }
 
 fn map_format(fmt: script::PixelFormat) -> PixelFormat {
@@ -30,8 +239,12 @@ fn map_format(fmt: script::PixelFormat) -> PixelFormat {
 }
 
 fn parse_args() -> Result<Args, String> {
+    parse_args_from(std::env::args().skip(1))
+}
+
+fn parse_args_from(iter: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let mut args = Args::default();
-    let mut it = std::env::args().skip(1);
+    let mut it = iter.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--frames" => {
@@ -45,8 +258,24 @@ fn parse_args() -> Result<Args, String> {
                 let v = it.next().ok_or("--capture requires a path")?;
                 args.capture = Some(PathBuf::from(v));
             }
+            "--location" => {
+                let v = it.next().ok_or("--location requires a name")?;
+                args.location = Some(v);
+            }
+            "--fps-cap" => {
+                let v = it.next().ok_or("--fps-cap requires a number")?;
+                let n = v
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --fps-cap value: {v}"))?;
+                if !(1..=1000).contains(&n) {
+                    return Err("--fps-cap must be between 1 and 1000".into());
+                }
+                args.fps_cap = Some(n);
+            }
             "--fullscreen" => args.fullscreen = Some(true),
             "--windowed" => args.fullscreen = Some(false),
+            "--crisp" => args.crisp = Some(true),
+            "--no-auto-pause" => args.no_auto_pause = true,
             "--no-disclaimer" => args.no_disclaimer = true,
             "--bench" => args.bench = true,
             _ if a.starts_with('-') => return Err(format!("unknown flag: {a}")),
@@ -383,6 +612,8 @@ struct DebugHud {
     speed: f64,
     paused: bool,
     muted: bool,
+    volume: u8,
+    crisp: bool,
 }
 
 impl DebugHud {
@@ -396,6 +627,7 @@ impl DebugHud {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record(
         &mut self,
         dt: f64,
@@ -403,11 +635,15 @@ impl DebugHud {
         speed: f64,
         paused: bool,
         muted: bool,
+        volume: u8,
+        crisp: bool,
         refresh: impl FnOnce() -> (usize, usize, String),
     ) {
         self.speed = speed;
         self.paused = paused;
         self.muted = muted;
+        self.volume = volume;
+        self.crisp = crisp;
         if !self.visible {
             return;
         }
@@ -452,6 +688,12 @@ impl DebugHud {
         if self.speed != 0.0 && (self.speed - 1.0).abs() > 1e-3 {
             s.push_str(&format!(" | {:.1}x", self.speed));
         }
+        if self.volume < 100 {
+            s.push_str(&format!(" | Vol: {}%", self.volume));
+        }
+        if self.crisp {
+            s.push_str(" | CRISP");
+        }
         if self.paused {
             s.push_str(" | PAUSED");
         }
@@ -489,9 +731,115 @@ impl DebugHud {
     }
 }
 
-fn draw_badges(dest: Rect, paused: bool, muted: bool, speed: f64, toast: Option<&str>) {
+fn draw_help_overlay(dest: Rect) {
+    const ROWS: &[(&str, &str)] = &[
+        ("F1", "Toggle this help overlay"),
+        ("F2", "Toggle debug HUD (FPS / ms / RAM / Loc)"),
+        ("F3 / F4", "Pause / step single frame"),
+        ("F5 / Shift+F5", "Quick-save / restore settings.sav.quick"),
+        ("F6 / F7", "Speed down / up (0.5x - 4.0x)"),
+        ("F8", "Mute / unmute audio"),
+        ("- / +", "Volume down / up (10% steps)"),
+        ("F9", "Toggle regions & pathfind overlay"),
+        ("F10", "Toggle Smooth / Crisp scaling filter"),
+        ("F11 / Alt+Enter", "Toggle fullscreen"),
+        ("F12", "Save PNG screenshot"),
+    ];
+    let card_w = (dest.w * 0.56).clamp(420.0, 560.0);
+    let row_h = 24.0;
+    let card_h = 68.0 + ROWS.len() as f32 * row_h;
+    let cx = dest.x + (dest.w - card_w) * 0.5;
+    let cy = dest.y + (dest.h - card_h) * 0.5;
+    draw_rectangle(cx, cy, card_w, card_h, Color::new(0.06, 0.08, 0.12, 0.88));
+    draw_rectangle_lines(
+        cx,
+        cy,
+        card_w,
+        card_h,
+        1.5,
+        Color::new(0.45, 0.62, 0.85, 0.7),
+    );
+    draw_text("HOTKEYS (F1 to close)", cx + 20.0, cy + 32.0, 22.0, WHITE);
+    draw_line(
+        cx + 18.0,
+        cy + 44.0,
+        cx + card_w - 18.0,
+        cy + 44.0,
+        1.0,
+        Color::new(0.45, 0.62, 0.85, 0.4),
+    );
+    for (i, (key, desc)) in ROWS.iter().enumerate() {
+        let y = cy + 68.0 + i as f32 * row_h;
+        draw_text(key, cx + 22.0, y, 17.0, Color::new(1.0, 0.88, 0.52, 1.0));
+        draw_text(desc, cx + 170.0, y, 17.0, Color::new(0.86, 0.90, 0.95, 1.0));
+    }
+}
+
+type DebugGeom = (
+    Vec<Vec<(f32, f32)>>,
+    Vec<Vec<(f32, f32)>>,
+    Vec<Vec<(f32, f32)>>,
+    Vec<(f32, f32)>,
+);
+
+fn draw_geom_overlay(dest: Rect, geom: &DebugGeom) {
+    let sx = dest.w / GAME_W;
+    let sy = dest.h / GAME_H;
+    let to_scr = |(x, y): (f32, f32)| (dest.x + x * sx, dest.y + y * sy);
+    let draw_poly = |poly: &[(f32, f32)], color: Color, thick: f32| {
+        if poly.len() < 2 {
+            return;
+        }
+        for i in 0..poly.len() {
+            let (x0, y0) = to_scr(poly[i]);
+            let (x1, y1) = to_scr(poly[(i + 1) % poly.len()]);
+            draw_line(x0, y0, x1, y1, thick, color);
+        }
+    };
+    for p in &geom.2 {
+        draw_poly(p, Color::new(0.3, 0.8, 1.0, 0.55), 1.25);
+    }
+    for p in &geom.0 {
+        draw_poly(p, Color::new(0.2, 0.95, 0.4, 0.85), 2.0);
+    }
+    for p in &geom.1 {
+        draw_poly(p, Color::new(0.98, 0.3, 0.3, 0.85), 1.75);
+    }
+    if !geom.3.is_empty() {
+        let path_color = Color::new(1.0, 0.92, 0.2, 0.95);
+        for w in geom.3.windows(2) {
+            let (x0, y0) = to_scr(w[0]);
+            let (x1, y1) = to_scr(w[1]);
+            draw_line(x0, y0, x1, y1, 2.5, path_color);
+        }
+        for &pt in &geom.3 {
+            let (x, y) = to_scr(pt);
+            draw_circle(x, y, 3.5, path_color);
+        }
+    }
+    let label = "F9: Walk (green) | Block (red) | Region (cyan) | Path (yellow)";
+    let d = measure_text(label, None, 15, 1.0);
+    let pad = 6.0;
+    let w = d.width + pad * 2.0;
+    let h = d.height + pad * 2.0;
+    let x = dest.x + dest.w - w - 10.0;
+    let y = dest.y + dest.h - h - 10.0;
+    draw_rectangle(x, y, w, h, Color::new(0.0, 0.0, 0.0, 0.72));
+    draw_text(label, x + pad, y + pad + d.offset_y, 15.0, WHITE);
+}
+
+fn draw_badges(
+    dest: Rect,
+    paused: bool,
+    unfocused: bool,
+    muted: bool,
+    speed: f64,
+    toast: Option<&str>,
+) {
     let mut tags = Vec::new();
-    if paused {
+    if unfocused {
+        tags.push("UNFOCUSED - PAUSED".to_string());
+    } else if paused {
         tags.push("PAUSED (F3: resume, F4: step)".to_string());
     }
     if (speed - 1.0).abs() > 1e-3 {
@@ -543,6 +891,7 @@ fn draw_badges(dest: Rect, paused: bool, muted: bool, speed: f64, toast: Option<
 
 struct Runtime {
     t2: Py<PyModule>,
+    py24: Py<PyModule>,
     voices: Py<PyAny>,
     engine: Py<PyAny>,
     session: Py<script::Session>,
@@ -562,11 +911,44 @@ impl Runtime {
             let vec2 = t2.getattr("vec2")?;
             Ok(Self {
                 t2: t2.unbind(),
+                py24: py24.unbind(),
                 voices: voices.unbind(),
                 engine: engine.unbind(),
                 session,
                 vec2: vec2.unbind(),
             })
+        })
+    }
+
+    fn quick_save(&self) -> PyResult<String> {
+        Python::attach(|py| {
+            self.py24
+                .call_method0(py, "quick_save_snapshot")?
+                .extract(py)
+        })
+    }
+
+    fn quick_load(&self) -> PyResult<String> {
+        Python::attach(|py| {
+            self.py24
+                .call_method0(py, "quick_load_snapshot")?
+                .extract(py)
+        })
+    }
+
+    fn jump_to_location(&self, name: &str) -> PyResult<()> {
+        Python::attach(|py| {
+            self.py24.call_method1(py, "jump_to_location", (name,))?;
+            Ok(())
+        })
+    }
+
+    fn debug_geometry(&self) -> DebugGeom {
+        Python::attach(|py| {
+            self.py24
+                .call_method0(py, "collect_debug_geometry")
+                .and_then(|r| r.extract::<DebugGeom>(py))
+                .unwrap_or_default()
         })
     }
 
@@ -729,6 +1111,7 @@ fn window() -> Conf {
         window_height: GAME_H as i32,
         window_resizable: true,
         high_dpi: true,
+        icon: Some(build_window_icon()),
         ..Default::default()
     }
 }
@@ -736,7 +1119,32 @@ fn window() -> Conf {
 #[macroquad::main(window)]
 async fn main() {
     if let Err(error) = run_player().await {
-        eprintln!("Player error: {error:?}");
+        let msg = format!("{error:?}");
+        eprintln!("Player error: {msg}");
+        let log_path = record_crash(&msg);
+        #[cfg(windows)]
+        {
+            let headless = std::env::args_os().any(|a| a == "--bench" || a == "--frames");
+            if !headless && std::env::var_os("TANITA_LAUNCHER").is_none() {
+                #[link(name = "user32")]
+                unsafe extern "system" {
+                    fn MessageBoxW(
+                        hwnd: usize,
+                        text: *const u16,
+                        title: *const u16,
+                        style: u32,
+                    ) -> i32;
+                }
+                let text: Vec<u16> = format!("{error}\nLog: {}\0", log_path.display())
+                    .encode_utf16()
+                    .collect();
+                let title: Vec<u16> = "Tanita Continued\0".encode_utf16().collect();
+                unsafe {
+                    MessageBoxW(0, text.as_ptr(), title.as_ptr(), 0x10010);
+                }
+            }
+        }
+        let _ = log_path;
         std::process::exit(1);
     }
 }
@@ -744,28 +1152,54 @@ async fn main() {
 async fn run_player() -> Result<(), Box<dyn std::error::Error>> {
     let args = parse_args()?;
     let game_dir = resolve_game_dir(args.game_dir)?;
-    let mut fullscreen = args.fullscreen.unwrap_or(false);
+    let headless = args.bench || args.frames.is_some();
+    let mut settings = if headless {
+        PlayerSettings::default()
+    } else {
+        PlayerSettings::load()
+    };
+    let mut fullscreen = args.fullscreen.or(settings.fullscreen).unwrap_or(false);
+    let mut crisp = args.crisp.unwrap_or(settings.crisp);
+    let mut muted = settings.muted;
+    let mut volume = settings.volume.min(100);
+    let auto_pause = !args.no_auto_pause && settings.auto_pause;
     if fullscreen {
         set_fullscreen(true);
     }
-    if !args.no_disclaimer && !args.bench && args.frames.is_none() {
+    if !args.no_disclaimer && !headless {
         show_disclaimer().await;
     }
     let rt = Runtime::boot(&game_dir)?;
+    if let Some(loc) = &args.location {
+        rt.jump_to_location(loc)?;
+    }
     #[cfg(feature = "audio")]
     let audio = open_audio();
     let target = render_target(GAME_W as u32, GAME_H as u32);
-    target.texture.set_filter(FilterMode::Linear);
+    target.texture.set_filter(if crisp {
+        FilterMode::Nearest
+    } else {
+        FilterMode::Linear
+    });
     let mut batch = SpriteBatch::default();
-    let mut debug_hud = DebugHud::default();
+    let mut debug_hud = DebugHud {
+        visible: !headless && settings.debug_hud,
+        ..Default::default()
+    };
+    let mut help_visible = false;
+    let mut geom_overlay = false;
     let mut paused = false;
-    let mut muted = false;
     let mut speed_idx: usize = 1;
     let mut toast: Option<(String, f32)> = None;
     let mut frame: u64 = 0;
     let mut elapsed_time: f32 = 0.0;
     let mut step_ms = Vec::new();
     let mut total_ms = Vec::new();
+    let save_prefs = |s: &PlayerSettings| {
+        if !headless {
+            s.save();
+        }
+    };
 
     loop {
         let frame_start = std::time::Instant::now();
@@ -792,8 +1226,14 @@ async fn run_player() -> Result<(), Box<dyn std::error::Error>> {
         let mut step_once = false;
         let mut take_shot = false;
         for k in get_keys_pressed() {
+            if k == KeyCode::F1 {
+                help_visible = !help_visible;
+                continue;
+            }
             if k == KeyCode::F2 {
                 debug_hud.toggle();
+                settings.debug_hud = debug_hud.visible;
+                save_prefs(&settings);
                 continue;
             }
             if k == KeyCode::F3 {
@@ -803,6 +1243,19 @@ async fn run_player() -> Result<(), Box<dyn std::error::Error>> {
             if k == KeyCode::F4 {
                 if paused {
                     step_once = true;
+                }
+                continue;
+            }
+            if k == KeyCode::F5 {
+                let shift = is_key_down(KeyCode::LeftShift) || is_key_down(KeyCode::RightShift);
+                let res = if shift {
+                    rt.quick_load()
+                } else {
+                    rt.quick_save()
+                };
+                match res {
+                    Ok(msg) => toast = Some((msg, 2.5)),
+                    Err(e) => toast = Some((format!("Save error: {e}"), 2.5)),
                 }
                 continue;
             }
@@ -816,6 +1269,51 @@ async fn run_player() -> Result<(), Box<dyn std::error::Error>> {
             }
             if k == KeyCode::F8 {
                 muted = !muted;
+                settings.muted = muted;
+                save_prefs(&settings);
+                toast = Some((if muted { "Audio: Muted" } else { "Audio: On" }.into(), 1.8));
+                continue;
+            }
+            if k == KeyCode::Minus || k == KeyCode::KpSubtract {
+                volume = volume.saturating_sub(10);
+                settings.volume = volume;
+                save_prefs(&settings);
+                toast = Some((format!("Volume: {volume}%"), 1.8));
+                continue;
+            }
+            if k == KeyCode::Equal || k == KeyCode::KpAdd {
+                volume = (volume + 10).min(100);
+                if muted && volume > 0 {
+                    muted = false;
+                    settings.muted = false;
+                }
+                settings.volume = volume;
+                save_prefs(&settings);
+                toast = Some((format!("Volume: {volume}%"), 1.8));
+                continue;
+            }
+            if k == KeyCode::F9 {
+                geom_overlay = !geom_overlay;
+                continue;
+            }
+            if k == KeyCode::F10 {
+                crisp = !crisp;
+                target.texture.set_filter(if crisp {
+                    FilterMode::Nearest
+                } else {
+                    FilterMode::Linear
+                });
+                settings.crisp = crisp;
+                save_prefs(&settings);
+                toast = Some((
+                    if crisp {
+                        "Filter: Crisp"
+                    } else {
+                        "Filter: Smooth"
+                    }
+                    .into(),
+                    1.8,
+                ));
                 continue;
             }
             if k == KeyCode::F12 {
@@ -827,6 +1325,8 @@ async fn run_player() -> Result<(), Box<dyn std::error::Error>> {
                     && (is_key_down(KeyCode::LeftAlt) || is_key_down(KeyCode::RightAlt)))
             {
                 fullscreen = !fullscreen;
+                settings.fullscreen = Some(fullscreen);
+                save_prefs(&settings);
                 set_fullscreen(fullscreen);
                 continue;
             }
@@ -834,6 +1334,8 @@ async fn run_player() -> Result<(), Box<dyn std::error::Error>> {
                 rt.key(vk)?;
             }
         }
+        let unfocused = auto_pause && !headless && !is_app_focused();
+        let sim_paused = paused || unfocused;
         let raw_dt = (get_frame_time() as f64).clamp(1e-4, 0.1);
         let speed = SPEED_STEPS[speed_idx];
         let mut quit = false;
@@ -843,7 +1345,7 @@ async fn run_player() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             raw_dt * speed
         };
-        if !paused || step_once {
+        if !sim_paused || step_once {
             let substeps = if step_once {
                 1
             } else {
@@ -869,8 +1371,14 @@ async fn run_player() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     audio_frames
                 };
-                let pcm = rt.mix_audio(mix_n)?;
-                if !muted && q.size() < 9600 * 8 {
+                let mut pcm = rt.mix_audio(mix_n)?;
+                if volume < 100 {
+                    let gain = f32::from(volume) / 100.0;
+                    for s in &mut pcm {
+                        *s *= gain;
+                    }
+                }
+                if !muted && volume > 0 && q.size() < 9600 * 8 {
                     q.queue_audio(&pcm)?;
                 }
             } else {
@@ -881,10 +1389,19 @@ async fn run_player() -> Result<(), Box<dyn std::error::Error>> {
             elapsed_time += sim_dt as f32;
         }
         let sprite_count = batch.sprite_count();
-        debug_hud.record(raw_dt, step_elapsed_ms, speed, paused, muted, || {
-            let (voices, loc) = rt.debug_stats();
-            (sprite_count, voices, loc)
-        });
+        debug_hud.record(
+            raw_dt,
+            step_elapsed_ms,
+            speed,
+            sim_paused,
+            muted,
+            volume,
+            crisp,
+            || {
+                let (voices, loc) = rt.debug_stats();
+                (sprite_count, voices, loc)
+            },
+        );
 
         let mut cam = Camera2D::from_display_rect(Rect::new(0.0, 0.0, GAME_W, GAME_H));
         cam.render_target = Some(target.clone());
@@ -947,10 +1464,18 @@ async fn run_player() -> Result<(), Box<dyn std::error::Error>> {
                 ..Default::default()
             },
         );
+        if geom_overlay {
+            let geom = rt.debug_geometry();
+            draw_geom_overlay(dest, &geom);
+        }
         debug_hud.draw(dest);
+        if help_visible {
+            draw_help_overlay(dest);
+        }
         draw_badges(
             dest,
             paused,
+            unfocused,
             muted,
             speed,
             toast.as_ref().map(|(s, _)| s.as_str()),
@@ -979,6 +1504,17 @@ async fn run_player() -> Result<(), Box<dyn std::error::Error>> {
             }
             next_frame().await;
             break;
+        }
+        if unfocused {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        } else if paused && !step_once && !headless {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        } else if let Some(cap) = args.fps_cap {
+            let target_dur = std::time::Duration::from_secs_f64(1.0 / f64::from(cap));
+            let spent = frame_start.elapsed();
+            if target_dur > spent + std::time::Duration::from_millis(1) {
+                std::thread::sleep(target_dur - spent);
+            }
         }
         next_frame().await;
     }
@@ -1013,7 +1549,7 @@ fn debug_hud_formats_and_reads_rss() {
     assert!(!hud.visible);
     hud.toggle();
     assert!(hud.visible);
-    hud.record(1.0 / 60.0, 2.5, 2.0, false, true, || {
+    hud.record(1.0 / 60.0, 2.5, 2.0, false, true, 70, true, || {
         (48, 12, "Location00".into())
     });
     let line = hud.format_line();
@@ -1024,6 +1560,8 @@ fn debug_hud_formats_and_reads_rss() {
             && detail.contains("Sprites: 48")
             && detail.contains("Voices: 12")
             && detail.contains("2.0x")
+            && detail.contains("Vol: 70%")
+            && detail.contains("CRISP")
             && detail.contains("MUTED")
     );
     assert_eq!(SPEED_STEPS[step_speed(1, 1)], 2.0);
@@ -1036,4 +1574,45 @@ fn debug_hud_formats_and_reads_rss() {
     }
     hud.toggle();
     assert!(!hud.visible);
+}
+
+#[test]
+fn settings_args_and_icon() {
+    let orig = PlayerSettings {
+        fullscreen: Some(true),
+        volume: 60,
+        muted: true,
+        crisp: true,
+        debug_hud: true,
+        auto_pause: false,
+    };
+    assert_eq!(PlayerSettings::from_ini(&orig.to_ini()), orig);
+    assert_eq!(
+        PlayerSettings::from_ini("volume=200\nfullscreen=wat\n").volume,
+        100
+    );
+    let args = parse_args_from(
+        [
+            "--location",
+            "Location04",
+            "--fps-cap",
+            "60",
+            "--crisp",
+            "--no-auto-pause",
+            "C:/game",
+        ]
+        .into_iter()
+        .map(String::from),
+    )
+    .unwrap();
+    assert_eq!(args.location.as_deref(), Some("Location04"));
+    assert_eq!(args.fps_cap, Some(60));
+    assert_eq!(args.crisp, Some(true));
+    assert!(args.no_auto_pause);
+    assert_eq!(args.game_dir.as_deref(), Some(Path::new("C:/game")));
+    assert!(parse_args_from(["--fps-cap".into(), "0".into()]).is_err());
+    let icon = build_window_icon();
+    assert!(icon.small.iter().any(|&b| b != 0));
+    assert!(icon.medium.iter().any(|&b| b != 0));
+    assert!(icon.big.iter().any(|&b| b != 0));
 }
