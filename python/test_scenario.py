@@ -649,9 +649,9 @@ route = floor.find_path(walker.position, t.vec2(8, 70))
 assert route and route[-1].x == 8 and 39 <= route[-1].y < 40
 floor.block_regions["static"] = _rect_rgn(0, 0, 8, 8)
 escape = floor.find_path(walker.position, t.vec2(10, 4))
-assert len(escape) == 2 and escape[0] == walker.position
-assert 8 < escape[-1].x < 8.1 and floor.is_point_inside(escape[-1])
-assert floor.find_path(escape[-1], t.vec2(10, 4))[-1] == t.vec2(10, 4)
+assert len(escape) >= 2 and escape[0] == walker.position and escape[-1] == t.vec2(10, 4)
+assert all(floor.is_point_inside(p) for p in list(escape)[1:])
+assert not _hits_rect(list(escape)[1:], 0, 8, 0, 8)
 
 narrow = _make_walk()
 narrow.block_regions["north"] = _rect_rgn(16, 0, 24, 17)
@@ -669,7 +669,8 @@ overlap.block_regions["one"] = _rect_rgn(1, 1, 10, 10)
 overlap.block_regions["two"] = _rect_rgn(2, 1, 14, 11)
 overlap.block_regions["wall"] = _rect_rgn(0.5, 0, 1.5, 40)
 exit_path = overlap.find_path(t.vec2(3, 5), t.vec2(38, 5))
-assert len(exit_path) == 2 and overlap.is_point_inside(exit_path[-1])
+assert len(exit_path) >= 2 and exit_path[0] == t.vec2(3, 5) and exit_path[-1] == t.vec2(38, 5)
+assert all(overlap.is_point_inside(p) for p in list(exit_path)[1:])
 assert not _hits_rect(exit_path, 0.5, 1.5, 0, 40)
 overlap.block_regions["all"] = _rect_rgn(0, 0, 40, 40)
 assert not overlap.find_path(t.vec2(3, 5), t.vec2(38, 5))
@@ -902,7 +903,19 @@ _trap_walk = t.PathFindRegion()
 _trap_walk.extend([t.vec2(0, 0), t.vec2(60, 0), t.vec2(60, 40), t.vec2(0, 40)])
 _trap_walk.block_regions["b"] = _rect_rgn(10, 10, 20, 20)
 _esc = list(_trap_walk.find_path(t.vec2(15, 15), t.vec2(50, 15)))
-assert len(_esc) == 2 and not _trap_walk.block_regions["b"].is_point_inside(_esc[-1])
+assert len(_esc) >= 2 and _esc[0] == t.vec2(15, 15) and _esc[-1] == t.vec2(50, 15)
+assert all(not _trap_walk.block_regions["b"].is_point_inside(p) for p in _esc[1:])
+assert all(int(q.x - p.x) != 0 or int(q.y - p.y) != 0 for p, q in zip(_esc, _esc[1:]))
+_trap_walk.block_regions["seal"] = _rect_rgn(25, 0, 26, 40)
+_sealed_esc = list(_trap_walk.find_path(t.vec2(15, 15), t.vec2(50, 15)))
+assert len(_sealed_esc) == 2 and _sealed_esc[0] == t.vec2(15, 15) and not _trap_walk.block_regions["b"].is_point_inside(_sealed_esc[-1])
+del _trap_walk.block_regions["seal"]
+_shallow_trap = list(_trap_walk.find_path(t.vec2(19.5, 15), t.vec2(50, 15)))
+assert len(_shallow_trap) >= 2 and _shallow_trap[0] == t.vec2(19.5, 15) and _shallow_trap[-1] == t.vec2(50, 15) and not _hits_rect(_shallow_trap[1:], 10, 20, 10, 20)
+assert all(int(q.x - p.x) != 0 or int(q.y - p.y) != 0 for p, q in zip(_shallow_trap, _shallow_trap[1:]))
+_shallow_corner = list(_trap_walk.find_path(t.vec2(10.2, 15), t.vec2(50, 15)))
+assert len(_shallow_corner) >= 3 and _shallow_corner[0] == t.vec2(10.2, 15) and _shallow_corner[-1] == t.vec2(50, 15)
+assert all(int(q.x - p.x) != 0 or int(q.y - p.y) != 0 for p, q in zip(_shallow_corner, _shallow_corner[1:]))
 _gap_walk = t.PathFindRegion()
 _gap_walk.extend([t.vec2(0, 0), t.vec2(60, 0), t.vec2(60, 40), t.vec2(0, 40)])
 _gap_walk.block_regions["top"] = _rect_rgn(20, 0, 26, 19)
@@ -991,7 +1004,11 @@ assert _tf_cnt == [1, 2]
 _out_walk = t.PathFindRegion()
 _out_walk.extend([t.vec2(0, 0), t.vec2(60, 0), t.vec2(60, 40), t.vec2(0, 40)])
 _out_esc = list(_out_walk.find_path(t.vec2(-5, 20), t.vec2(50, 20)))
-assert len(_out_esc) == 2 and _out_walk.is_point_inside(_out_esc[-1])
+assert len(_out_esc) >= 2 and _out_esc[0] == t.vec2(-5, 20) and _out_esc[-1] == t.vec2(50, 20) and _out_walk.is_point_inside(_out_esc[1])
+assert all(int(q.x - p.x) != 0 or int(q.y - p.y) != 0 for p, q in zip(_out_esc, _out_esc[1:]))
+_shallow_out = list(_out_walk.find_path(t.vec2(-0.5, 20), t.vec2(50, 20)))
+assert len(_shallow_out) >= 2 and _shallow_out[0] == t.vec2(-0.5, 20) and _shallow_out[-1] == t.vec2(50, 20)
+assert all(int(q.x - p.x) != 0 or int(q.y - p.y) != 0 for p, q in zip(_shallow_out, _shallow_out[1:]))
 _zero_walk = t.PathFindRegion()
 _zero_walk.scale = t.vec2(0, 1)
 assert _zero_walk._route_point(t.vec2(10, 20)) == t.vec2(10, 20)
@@ -1110,3 +1127,80 @@ _loc_snd = _snd_parent.sounds["loc"]
 _loc_snd.position = t.vec2(10, 20)
 _snd_parent.update_sounds(0.016)
 assert _loc_snd.position == t.vec2(10, 20)
+
+# Py2 eager builtins (map/filter/zip/range) and dict list methods in interpreter and _compile_hot.
+_py2_seen = []
+def _py2_mark(x):
+    _py2_seen.append(x)
+    return x
+
+_py2_bc_fn = py24.Py24Function(
+    py24.Py24Code(
+        1, 1, 8, 0,
+        bytes([
+            116, 0, 0, 116, 1, 0, 124, 0, 0, 131, 2, 0, 1,
+            116, 0, 0, 100, 0, 0, 100, 1, 0, 100, 2, 0, 103, 2, 0, 100, 3, 0, 103, 1, 0, 131, 3, 0,
+            116, 2, 0, 100, 0, 0, 100, 4, 0, 100, 1, 0, 100, 2, 0, 103, 3, 0, 131, 2, 0,
+            116, 2, 0, 100, 0, 0, 100, 4, 0, 100, 1, 0, 102, 2, 0, 131, 2, 0,
+            116, 2, 0, 116, 3, 0, 100, 5, 0, 131, 2, 0,
+            116, 4, 0, 100, 1, 0, 100, 2, 0, 103, 2, 0, 100, 3, 0, 100, 6, 0, 103, 2, 0, 131, 2, 0,
+            116, 5, 0, 100, 3, 0, 131, 1, 0,
+            116, 6, 0, 105, 7, 0, 131, 0, 0,
+            116, 6, 0, 105, 8, 0, 131, 0, 0,
+            116, 6, 0, 105, 9, 0, 131, 0, 0,
+            116, 10, 0, 105, 7, 0, 131, 0, 0,
+            116, 10, 0, 105, 8, 0, 131, 0, 0,
+            116, 10, 0, 105, 9, 0, 131, 0, 0,
+            102, 12, 0, 83,
+        ]),
+        (None, 1, 2, 3, 0, "aba", 4),
+        ("map", "mark", "filter", "nota", "zip", "range", "d", "keys", "values", "items", "td"),
+        ("g",), (), (), "t", "py2_builtins_test", 1, b"",
+    ),
+    {
+        "mark": _py2_mark,
+        "nota": lambda c: c != "a",
+        "d": {"k": 1},
+        "td": t.tanita2_dict({"k": 2}),
+    },
+    {},
+)
+for _i in range(10):
+    _py2_seen.clear()
+    _res = _py2_bc_fn((x for x in (10, 20)))
+    assert _py2_seen == [10, 20]
+    assert _res == (
+        [(1, 3), (2, None)],
+        [1, 2],
+        (1,),
+        "b",
+        [(1, 3), (2, 4)],
+        [0, 1, 2],
+        ["k"],
+        [1],
+        [("k", 1)],
+        ["k"],
+        [2],
+        [("k", 2)],
+    )
+    assert all(isinstance(_res[j], list) for j in (4, 5, 6, 7, 8, 9, 10, 11))
+assert _py2_bc_fn._compiled is not None
+
+# Transform stack: custom update() skipping begin_update() must not apply wrapper's transform.
+_ts_layer = t.GameObject()
+_ts_layer.position = t.vec2(10, 20)
+_ts_wrapper = t.GameObject()
+_ts_wrapper.position = t.vec2(0, -211)
+_ts_wrapper.update = lambda dt: [c.update(dt) for c in _ts_wrapper.objects.values()]
+_ts_actor = t.GameObject()
+_ts_actor.position = t.vec2(5, 6)
+_ts_rgn = _rect_rgn(-2, -2, 2, 2)
+_ts_actor.objects["r"] = _ts_rgn
+_ts_layer.objects["w"] = _ts_wrapper
+_ts_wrapper.objects["a"] = _ts_actor
+assert _ts_actor.absolute_position == t.vec2(15, -185)
+_ts_layer.update(0.016)
+assert _ts_actor.parent is _ts_wrapper
+assert _ts_actor.absolute_position == t.vec2(15, 26)
+assert _ts_rgn.is_point_inside(t.vec2(15, 26))
+assert not _ts_rgn.is_point_inside(t.vec2(15, -185))

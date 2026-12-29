@@ -5,6 +5,7 @@ import importlib as _importlib
 import importlib.abc as _abc
 import importlib.util as _util
 import io as _io
+import itertools as _itertools
 import math as _math
 import operator as _op
 from pathlib import Path as _Path
@@ -215,6 +216,32 @@ def _py2_locals():
     return locals()
 
 
+def _py2_map(func, *iterables):
+    if not iterables:
+        raise TypeError("map() requires at least two args")
+    if len(iterables) == 1:
+        it = iterables[0]
+        return list(it) if func is None else [func(x) for x in it]
+    zipped = _itertools.zip_longest(*iterables, fillvalue=None)
+    return list(zipped) if func is None else [func(*args) for args in zipped]
+
+
+def _py2_filter(func, iterable):
+    if isinstance(iterable, str):
+        return "".join(c for c in iterable if (c if func is None else func(c)))
+    if isinstance(iterable, tuple):
+        return tuple(x for x in iterable if (x if func is None else func(x)))
+    return [x for x in iterable if (x if func is None else func(x))]
+
+
+def _py2_zip(*iterables):
+    return list(zip(*iterables))
+
+
+def _py2_range(*args):
+    return list(range(*args))
+
+
 _PY2_BUILTINS = {
     "ord": _py2_ord,
     "chr": _py2_chr,
@@ -222,6 +249,10 @@ _PY2_BUILTINS = {
     "eval": _py2_eval,
     "globals": _py2_globals,
     "locals": _py2_locals,
+    "map": _py2_map,
+    "filter": _py2_filter,
+    "zip": _py2_zip,
+    "range": _py2_range,
     "xrange": range,
     "unicode": str,
     "basestring": str,
@@ -334,6 +365,10 @@ def _py2_list_sort(lst):
 
 
 def _py2_dict_attr(d, name):
+    if name in ("keys", "values", "items"):
+        if getattr(type(d), name, None) is getattr(dict, name, None):
+            return lambda: list(getattr(d, name)())
+        return getattr(d, name)
     if hasattr(d, name):
         return getattr(d, name)
     if name == "has_key":
@@ -884,7 +919,7 @@ def _load_global(ns, name):
         raise NameError(f"global name {name!r} is not defined") from None
 
 
-_PY2_DICT_ATTRS = frozenset(("has_key", "iterkeys", "iteritems", "itervalues"))
+_PY2_DICT_ATTRS = frozenset(("has_key", "iterkeys", "iteritems", "itervalues", "keys", "values", "items"))
 
 
 def _load_attr(obj, name):
@@ -1326,6 +1361,10 @@ def _install_py2_shims():
     if "__builtin__" not in _sys.modules:
         b = _types.ModuleType("__builtin__")
         b.__dict__.update(_builtins.__dict__)
+        b.map = _py2_map
+        b.filter = _py2_filter
+        b.zip = _py2_zip
+        b.range = _py2_range
         b.xrange = range
         b.unicode = str
         b.basestring = str

@@ -12,6 +12,7 @@ session = Session()
 _voices = _weakref.WeakSet()
 _videos = _weakref.WeakSet()
 _UPDATE_STACK = []
+_NO_DYN = object()
 
 
 def mix_audio(frames):
@@ -272,6 +273,7 @@ class objects_dict(tanita2_dict):
         if self.get(key) is obj:
             return
         obj._parent = self.owner
+        obj._dyn_parent = _NO_DYN
         obj._c_name = key
         try:
             construct = getattr(obj, "construct", None)
@@ -332,7 +334,7 @@ class GameObject:
 
     def __init__(self):
         self._parent = None
-        self._dyn_parent = None
+        self._dyn_parent = _NO_DYN
         self._updating = False
         self._c_name = ""
         self._c_objects = objects_dict(self)
@@ -399,9 +401,9 @@ class GameObject:
             self._effect_params[str(name)] = seq
 
     def begin_update(self):
-        if self._parent is None:
-            top = _UPDATE_STACK[-1] if _UPDATE_STACK else None
-            self._dyn_parent = _weakref.ref(top) if top is not None and top is not self else None
+        top = _UPDATE_STACK[-1] if _UPDATE_STACK else None
+        if top is not self:
+            self._dyn_parent = _weakref.ref(top) if top is not None else None
         _UPDATE_STACK.append(self)
         if self._effect_enabled and self._effect:
             self._effect_active = session._begin_effect(
@@ -441,7 +443,7 @@ class GameObject:
             c, s = _math.cos(rad), _math.sin(rad)
             x, y = p.x * scale.x, p.y * scale.y
             q = pos + vec2(c*x-s*y, s*x+c*y)
-        parent_ref = self._parent or self._dyn_parent
+        parent_ref = self._parent if self._dyn_parent is _NO_DYN else self._dyn_parent
         parent = parent_ref() if parent_ref is not None else None
         return parent._world(q) if parent is not None else q
 
@@ -462,7 +464,7 @@ class GameObject:
                 c, s = _math.cos(rad), _math.sin(rad)
                 points = [pos + vec2(c*x-s*y, s*x+c*y)
                           for x, y in ((p.x*sx, p.y*sy) for p in points)]
-            parent_ref = node._parent or node._dyn_parent
+            parent_ref = node._parent if node._dyn_parent is _NO_DYN else node._dyn_parent
             node = parent_ref() if parent_ref is not None else None
         return points
 
@@ -495,7 +497,7 @@ class GameObject:
                 c, s = cos_fn(rad), sin_fn(rad)
                 points = [(px + c * (x * sx) - s * (y * sy), py + s * (x * sx) + c * (y * sy))
                           for x, y in points]
-            parent_ref = node._parent or node._dyn_parent
+            parent_ref = node._parent if node._dyn_parent is _NO_DYN else node._dyn_parent
             node = parent_ref() if parent_ref is not None else None
         if ox != 0.0 or oy != 0.0:
             return [(x + ox, y + oy) for x, y in points]
@@ -1788,7 +1790,8 @@ class PathFindRegion(Region):
         node = self
         while node is not None:
             chain.append(node)
-            node = node.parent
+            parent_ref = node._parent if node._dyn_parent is _NO_DYN else node._dyn_parent
+            node = parent_ref() if parent_ref is not None else None
         for node in reversed(chain):
             q = p - node.position
             rad = _math.radians(node.rotation)
@@ -1819,32 +1822,50 @@ class PathFindRegion(Region):
                     continue
                 trapped.append(block)
             blocks.append(block)
+        start_a = a
         if not _point_in_poly(a.x, a.y, outer):
             exit_point = _escape_outside(a, outer, blocks)
-            if exit_point is not None:
-                result.push(self._route_point(a))
-                result.push(self._route_point(exit_point))
-            return result
-        if trapped:
+            if exit_point is None:
+                return result
+            start_a = exit_point
+        elif trapped:
             exit_point = _escape_block(a, b, outer, blocks, trapped)
-            if exit_point is not None:
-                result.push(self._route_point(a))
-                result.push(self._route_point(exit_point))
-            return result
+            if exit_point is None:
+                return result
+            start_a = exit_point
         if not _point_in_poly(b.x, b.y, outer) or any(_point_in_poly(b.x, b.y, blk) for blk in blocks):
-            b = _project_goal(a, b, outer, blocks)
+            b = _project_goal(start_a, b, outer, blocks)
             if b is None:
+                if start_a != a:
+                    result.push(self._route_point(a))
+                    result.push(self._route_point(start_a))
                 return result
 
         def clear(p, q):
             return _segment_clear(p.x, p.y, q.x, q.y, outer, blocks)
 
-        if clear(a, b):
-            result.push(self._route_point(a))
-            result.push(self._route_point(b))
+        def emit(points):
+            if start_a != a:
+                points = [a, *points]
+            filtered = [points[0]]
+            for p in points[1:-1]:
+                prev_p = filtered[-1]
+                if int(p.x - prev_p.x) != 0 or int(p.y - prev_p.y) != 0:
+                    filtered.append(p)
+            if len(points) >= 2:
+                end_p = points[-1]
+                if len(filtered) >= 2 and int(end_p.x - filtered[-1].x) == 0 and int(end_p.y - filtered[-1].y) == 0:
+                    filtered[-1] = end_p
+                else:
+                    filtered.append(end_p)
+            for p in filtered:
+                result.push(self._route_point(p))
+
+        if clear(start_a, b):
+            emit([start_a, b])
             return result
         step = 4
-        gx, gy = round((b.x - a.x) / step), round((b.y - a.y) / step)
+        gx, gy = round((b.x - start_a.x) / step), round((b.y - start_a.y) / step)
         # 8-directional A* matching PathFindRegion_.cpp (MicroPather costs).
         moves = (
             (1, 0, 1.0), (-1, 0, 1.0),
@@ -1854,7 +1875,7 @@ class PathFindRegion(Region):
         start = (0, 0)
         g_cost = {start: 0.0}
         prev = {start: None}
-        pts = {start: a}
+        pts = {start: start_a}
         closed = set()
         open_heap = [(max(abs(gx), abs(gy)), 0.0, start)]
         while open_heap and len(prev) <= 65536:
@@ -1873,8 +1894,7 @@ class PathFindRegion(Region):
                 chain.reverse()
                 if chain[-1] != b:
                     chain.append(b)
-                for p in _straighten(chain, clear):
-                    result.push(self._route_point(p))
+                emit(_straighten(chain, clear))
                 break
             for dx, dy, move_cost in moves:
                 nxt = (cx + dx, cy + dy)
@@ -1886,7 +1906,7 @@ class PathFindRegion(Region):
                     continue
                 np = pts.get(nxt)
                 if np is None:
-                    np = a + vec2(nxt[0] * step, nxt[1] * step)
+                    np = start_a + vec2(nxt[0] * step, nxt[1] * step)
                     if not _point_in_poly(np.x, np.y, outer) or any(_point_in_poly(np.x, np.y, blk) for blk in blocks):
                         continue
                     pts[nxt] = np
@@ -1897,8 +1917,12 @@ class PathFindRegion(Region):
                 h = max(abs(nxt[0] - gx), abs(nxt[1] - gy))
                 _heapq.heappush(open_heap, (ng + h, ng, nxt))
         if not result:
-            for p in _corner_route(a, b, outer, blocks, clear):
-                result.push(self._route_point(p))
+            corner = _corner_route(start_a, b, outer, blocks, clear)
+            if corner:
+                emit(corner)
+            elif start_a != a:
+                result.push(self._route_point(a))
+                result.push(self._route_point(start_a))
         return result
 
 
